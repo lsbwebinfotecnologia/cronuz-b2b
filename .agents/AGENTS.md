@@ -185,6 +185,11 @@ git push origin --delete feature/nome-da-funcionalidade
    - Botões, campos de entrada e áreas clicáveis devem ter dimensões adequadas para toque em telas de celular.
 4. **Tabelas e Listagens**:
    - Todas as tabelas de dados no dashboard ou loja devem ser contidas em elementos com `overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800` para evitar estouros de tela em celulares.
+5. **Padrão Oficial de Escala Tipográfica e Legibilidade (Sem Fontes Micro)**:
+   - **Proibição de Fontes Micro (`text-[9px]` / `text-[10px]`) em Dados e Menus**: Nunca utilize `text-[9px]` ou `text-[10px]` para células de tabelas, inputs, filtros, botões ou abas de navegação. O texto deve ser imediatamente legível em monitores desktop e notebooks sem forçar a vista, mantendo elegância e alta densidade sem exagero:
+     - **Cabeçalhos de Tabelas (`<thead>`), Rótulos de Campo (`label`) e Badges**: Utilizar **`text-xs` (`12px`)** com `font-semibold` ou `font-bold`.
+     - **Corpo de Tabelas/Grades (`<tbody>`), Botões, Abas de Navegação, Filtros e Inputs**: Utilizar **`text-[13px]` (`13px`)** ou **`text-sm` (`14px`)** como padrão oficial.
+     - **Títulos de Seções / Cards**: Utilizar `text-sm` (`14px`) a `text-base` (`16px`) com `font-bold`.
 
 ---
 
@@ -224,7 +229,7 @@ git push origin --delete feature/nome-da-funcionalidade
 >      - Cada ação primária (como `Novo Orçamento`, `Nova Empresa`, `Novo Produto`) deve existir em **um único ponto claro no topo da tela**, mantendo a interface enxuta, intuitiva e livre de poluição visual.
 >    - **Experiência 100% Excel / Planilha de Alta Produtividade**:
 >      - **Navegação Fluida por Teclado**: Uso intensivo de setas (`↑`, `↓`, `←`, `→`), `Home`, `End`, `Enter` (para avançar campo ou abrir ficha), `Tab`, `Duplo Clique`, `F2` (atalho de salvamento rápido) e `Esc` (retorno instantâneo à planilha).
->      - **Grades de Alta Densidade (`Spreadsheet View`)**: Colunas alinhadas com fontes monoespaçadas para ISBNs, códigos Horus, saldos e preços, edição inline rápida na grade ou em sub-planilhas (como a planilha de **Tiragens & Custos**), filtros instantâneos e barra inferior de navegação rápida de registros (`|< < Registro X de N > >|`).
+>      - **Grades de Alta Densidade (`Spreadsheet View`)**: Colunas alinhadas com fontes monoespaçadas para ISBNs, códigos Horus, saldos e preços, tipografia confortável e legível (**cabeçalhos e badges em `text-xs` / `12px` e células de dados, filtros e botões em `text-[13px]` / `13px` ou `text-sm` / `14px`**, sem fontes micro de `10px`), edição inline rápida na grade ou em sub-planilhas (como a planilha de **Tiragens & Custos**), filtros instantâneos e barra inferior de navegação rápida de registros (`|< < Registro X de N > >|`).
 >      - **Enriquecimento Híbrido Horus (API REST + SQL Direct)**: Aproveitar ao máximo os metadados ricos já disponíveis no Horus (Preço de Capa, Saldo Disponível, Saldo Consignado, Giro, Autor, Editora, Gênero/Assunto, Unidades por Caixa, Peso, Dimensões e Data de Lançamento) evitando campos redundantes ou nomenclaturas legadas confusas.
 > 3. **Isolamento Exclusivo do DBM da EO Editora (Olhares) vs. Módulo `Análise de Itens` (`/horus-direct/analise-itens`)**:
 >    - As telas originais do DBM (`/dbm/products`, `/dbm/companies`, `/dbm/proposals` e `/proposals/desk`) são de **uso dedicado e exclusivo da EO Editora (Olhares)** em produção e **NUNCA devem ser descaracterizadas ou modificadas** por demandas multi-filial de outros sellers.

@@ -686,7 +686,7 @@ function EventDetailWorkspaceContent() {
 
   if (loading || !event) {
     return (
-      <div className="w-full space-y-2.5 pb-12 font-sans text-xs">
+      <div className="w-full space-y-2.5 pb-12 font-sans text-sm">
         <EventManagementPinnedNavBar activeTab="EVENT_DETAIL" />
         <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-8 text-center text-slate-500">
           <RefreshCw className="w-4 h-4 animate-spin inline mr-2 text-indigo-600" />
@@ -697,7 +697,7 @@ function EventDetailWorkspaceContent() {
   }
 
   return (
-    <div className="w-full space-y-2.5 pb-14 font-sans text-xs">
+    <div className="w-full space-y-2.5 pb-14 font-sans text-sm">
       {/* MENU FIXO NO TOPO */}
       <EventManagementPinnedNavBar activeTab="EVENT_DETAIL" />
 
@@ -708,7 +708,7 @@ function EventDetailWorkspaceContent() {
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Link
             href="/event-management"
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 text-[13px] font-bold text-slate-700 dark:text-slate-200"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             Eventos
@@ -724,13 +724,13 @@ function EventDetailWorkspaceContent() {
             {event.title}
           </h1>
 
-          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[13px] text-slate-700 dark:text-slate-300">
             {formatDateBr(event.event_date)}
             {event.doors_open_time ? ` • ${event.doors_open_time}` : ''}
           </span>
 
           {event.location_display_name && (
-            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 truncate max-w-[220px]">
+            <span className="inline-flex items-center gap-1 text-[13px] text-slate-500 truncate max-w-[220px]">
               <MapPin className="w-3 h-3 text-indigo-500 shrink-0" />
               {event.location_display_name}
             </span>
@@ -752,7 +752,7 @@ function EventDetailWorkspaceContent() {
                   key={st.code}
                   type="button"
                   onClick={() => !isCur && handleQuickChangeEventStatus(st.code)}
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition cursor-pointer ${
+                  className={`px-2 py-0.5 rounded text-xs font-bold transition cursor-pointer ${
                     isCur
                       ? 'bg-slate-900 text-white dark:bg-indigo-600'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
@@ -767,7 +767,7 @@ function EventDetailWorkspaceContent() {
           <button
             type="button"
             onClick={() => handleDownloadExcel('ALL')}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800 text-[11px] font-bold cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800 text-[13px] font-bold cursor-pointer"
             title="Exportar planilha Excel completa do evento"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -784,7 +784,7 @@ function EventDetailWorkspaceContent() {
           <button
             type="button"
             onClick={() => setSubTab('GUESTS')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-bold shrink-0 cursor-pointer ${
               subTab === 'GUESTS'
                 ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-2xs border border-slate-200 dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -797,7 +797,7 @@ function EventDetailWorkspaceContent() {
           <button
             type="button"
             onClick={() => setSubTab('PORTARIA')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-bold shrink-0 cursor-pointer ${
               subTab === 'PORTARIA'
                 ? 'bg-emerald-600 text-white shadow-2xs border border-emerald-700'
                 : 'text-emerald-700 dark:text-emerald-400 hover:bg-white dark:hover:bg-slate-800'
@@ -810,7 +810,7 @@ function EventDetailWorkspaceContent() {
           <button
             type="button"
             onClick={() => setSubTab('VAULT')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-bold shrink-0 cursor-pointer ${
               subTab === 'VAULT'
                 ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-2xs border border-slate-200 dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -823,7 +823,7 @@ function EventDetailWorkspaceContent() {
           <button
             type="button"
             onClick={() => setSubTab('DETAILS')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-bold shrink-0 cursor-pointer ${
               subTab === 'DETAILS'
                 ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-2xs border border-slate-200 dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -836,7 +836,7 @@ function EventDetailWorkspaceContent() {
           <button
             type="button"
             onClick={() => setSubTab('LOGS')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-bold shrink-0 cursor-pointer ${
               subTab === 'LOGS'
                 ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-2xs border border-slate-200 dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -847,7 +847,7 @@ function EventDetailWorkspaceContent() {
           </button>
         </div>
 
-        <div className="hidden lg:flex items-center gap-3 font-mono text-[11px] text-slate-600 dark:text-slate-300 shrink-0">
+        <div className="hidden lg:flex items-center gap-3 font-mono text-[13px] text-slate-600 dark:text-slate-300 shrink-0">
           <span>
             Pessoas c/ Acomp.: <strong>{guestCounters.totalPeople}</strong>
           </span>
@@ -875,26 +875,26 @@ function EventDetailWorkspaceContent() {
                   value={quickPhone}
                   onChange={(e) => setQuickPhone(formatBrPhoneMask(e.target.value))}
                   placeholder="DDD + Celular *"
-                  className="w-full sm:w-36 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-[11px]"
+                  className="w-full sm:w-36 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-[13px]"
                 />
                 <input
                   type="text"
                   value={quickName}
                   onChange={(e) => setQuickName(e.target.value)}
                   placeholder="Nome Completo do Convidado *"
-                  className="col-span-2 sm:w-52 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                  className="col-span-2 sm:w-52 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
                 />
                 <input
                   type="text"
                   value={quickCpf}
                   onChange={(e) => setQuickCpf(formatCpfMask(e.target.value))}
                   placeholder="CPF (opcional)"
-                  className="w-full sm:w-32 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11px]"
+                  className="w-full sm:w-32 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[13px]"
                 />
                 <select
                   value={quickSector}
                   onChange={(e) => setQuickSector(e.target.value)}
-                  className="w-full sm:w-28 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-[11px]"
+                  className="w-full sm:w-28 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-[13px]"
                 >
                   {eventSectors.map((s: any) => (
                     <option key={s.key} value={s.key}>
@@ -910,9 +910,9 @@ function EventDetailWorkspaceContent() {
                   onChange={(e) => setQuickCompanions(Math.max(0, Number(e.target.value) || 0))}
                   title="Quantidade de acompanhantes (+N)"
                   placeholder="+Acomp"
-                  className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-center text-[11px]"
+                  className="w-16 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-center text-[13px]"
                 />
-                <label className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-400 px-1 cursor-pointer">
+                <label className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-400 px-1 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={quickConfirmedNow}
@@ -923,7 +923,7 @@ function EventDetailWorkspaceContent() {
                 <button
                   type="submit"
                   disabled={addingQuickGuest}
-                  className="col-span-2 sm:col-span-1 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                  className="col-span-2 sm:col-span-1 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-[13px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
                   {addingQuickGuest ? '...' : 'Inserir'}
@@ -934,7 +934,7 @@ function EventDetailWorkspaceContent() {
                 <button
                   type="button"
                   onClick={() => setInlineActionPanel((p) => (p === 'SHEET' ? 'NONE' : 'SHEET'))}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[13px] font-bold cursor-pointer ${
                     inlineActionPanel === 'SHEET'
                       ? 'bg-indigo-600 text-white border-indigo-700'
                       : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
@@ -947,7 +947,7 @@ function EventDetailWorkspaceContent() {
                 <button
                   type="button"
                   onClick={() => setInlineActionPanel((p) => (p === 'PASTE' ? 'NONE' : 'PASTE'))}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[13px] font-bold cursor-pointer ${
                     inlineActionPanel === 'PASTE'
                       ? 'bg-indigo-600 text-white border-indigo-700'
                       : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
@@ -961,7 +961,7 @@ function EventDetailWorkspaceContent() {
                   <button
                     type="button"
                     onClick={() => setInlineActionPanel((p) => (p === 'DISPATCH' ? 'NONE' : 'DISPATCH'))}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[13px] font-bold cursor-pointer"
                   >
                     <Send className="w-3.5 h-3.5" />
                     Enviar Whats ({selectedGuestIds.length})
@@ -971,7 +971,7 @@ function EventDetailWorkspaceContent() {
             </div>
 
             {phoneLookupHint?.exists && phoneLookupHint.contact && (
-              <div className="px-2.5 py-1 rounded bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-200 flex items-center justify-between">
+              <div className="px-2.5 py-1 rounded bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-[13px] text-indigo-800 dark:text-indigo-200 flex items-center justify-between">
                 <span>
                   ✓ Contato já conhecido no CRM: <strong>{phoneLookupHint.contact.full_name}</strong> ({phoneLookupHint.contact.total_events_invited} evento(s) no histórico) — basta clicar em Inserir para vincular!
                 </span>
@@ -998,7 +998,7 @@ function EventDetailWorkspaceContent() {
                       setSheetFile(e.target.files?.[0] || null);
                       setSheetPreview(null);
                     }}
-                    className="text-[11px]"
+                    className="text-[13px]"
                   />
                   <select
                     value={sheetSector}
@@ -1032,7 +1032,7 @@ function EventDetailWorkspaceContent() {
                 </div>
 
                 {sheetPreview && (
-                  <div className="text-[11px] flex flex-wrap gap-4 pt-1 font-mono">
+                  <div className="text-[13px] flex flex-wrap gap-4 pt-1 font-mono">
                     <span>Lidos: <strong>{sheetPreview.summary.total_rows_read}</strong></span>
                     <span className="text-emerald-700">Novos no CRM: <strong>{sheetPreview.summary.new_in_crm}</strong></span>
                     <span className="text-indigo-700">Reaproveitados CRM: <strong>{sheetPreview.summary.existing_in_crm}</strong></span>
@@ -1146,7 +1146,7 @@ function EventDetailWorkspaceContent() {
                       setGuestQuickView(f.id);
                       setSelectedGuestIdx(0);
                     }}
-                    className={`px-2 py-1 rounded-md text-[10px] font-bold border transition cursor-pointer ${
+                    className={`px-2 py-1 rounded-md text-xs font-bold border transition cursor-pointer ${
                       guestQuickView === f.id
                         ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500'
                         : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
@@ -1161,7 +1161,7 @@ function EventDetailWorkspaceContent() {
                 <select
                   value={sectorFilter}
                   onChange={(e) => setSectorFilter(e.target.value)}
-                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-[11px]"
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-[13px]"
                 >
                   <option value="ALL">Todos Setores</option>
                   {eventSectors.map((s: any) => (
@@ -1178,7 +1178,7 @@ function EventDetailWorkspaceContent() {
                     value={guestSearch}
                     onChange={(e) => setGuestSearch(e.target.value)}
                     placeholder="Filtrar nome, celular ou CPF..."
-                    className="w-full pl-8 pr-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                    className="w-full pl-8 pr-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
                   />
                 </div>
               </div>
@@ -1187,9 +1187,9 @@ function EventDetailWorkspaceContent() {
 
           {/* Grade Datasheet da Lista de Convidados */}
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[11px]">
+            <table className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                   <th className="py-1.5 px-2.5 w-8">
                     <input
                       type="checkbox"
@@ -1247,7 +1247,7 @@ function EventDetailWorkspaceContent() {
                         <td className="py-1.5 px-2.5 font-semibold text-slate-900 dark:text-white">
                           {g.contact?.full_name}
                           {g.promoter_name && (
-                            <span className="block text-[10px] font-normal text-slate-400">
+                            <span className="block text-xs font-normal text-slate-400">
                               Ind.: {g.promoter_name}
                             </span>
                           )}
@@ -1262,7 +1262,7 @@ function EventDetailWorkspaceContent() {
                           <select
                             value={g.sector_key}
                             onChange={(e) => handleInlineGuestPatch(g.id, { sector_key: e.target.value })}
-                            className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-[10px]"
+                            className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-xs"
                           >
                             {eventSectors.map((s: any) => (
                               <option key={s.key} value={s.key}>
@@ -1278,7 +1278,7 @@ function EventDetailWorkspaceContent() {
                           <select
                             value={g.invite_status}
                             onChange={(e) => handleInlineGuestPatch(g.id, { invite_status: e.target.value })}
-                            className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                            className={`px-2 py-0.5 rounded border text-xs font-bold ${
                               g.invite_status === 'CONFIRMED'
                                 ? 'bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-emerald-950/50 dark:text-emerald-300'
                                 : g.invite_status === 'DECLINED'
@@ -1293,7 +1293,7 @@ function EventDetailWorkspaceContent() {
                             <option value="CANCELLED">Cancelado</option>
                           </select>
                         </td>
-                        <td className="py-1.5 px-2.5 font-mono text-[10px]">
+                        <td className="py-1.5 px-2.5 font-mono text-xs">
                           {g.ticket_delivery_status === 'SENT' ? (
                             <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200 font-bold">
                               ENVIADO ({g.ticket?.ticket_number || 'PDF'})
@@ -1310,7 +1310,7 @@ function EventDetailWorkspaceContent() {
                           <button
                             type="button"
                             onClick={() => handleConfirmPortariaCheckin(g, isEntered, 'LIST')}
-                            className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer ${
+                            className={`px-2 py-0.5 rounded border text-xs font-bold cursor-pointer ${
                               isEntered
                                 ? 'bg-emerald-600 text-white border-emerald-700'
                                 : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 hover:border-emerald-500 text-slate-700 dark:text-slate-200'
@@ -1361,7 +1361,7 @@ function EventDetailWorkspaceContent() {
             </table>
           </div>
 
-          <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+          <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-slate-600 dark:text-slate-400">
             <div className="flex items-center gap-1 font-mono">
               <ChevronsLeft className="w-3.5 h-3.5 cursor-pointer" onClick={() => setSelectedGuestIdx(0)} />
               <ChevronLeft className="w-3.5 h-3.5 cursor-pointer" onClick={() => setSelectedGuestIdx((p) => Math.max(0, p - 1))} />
@@ -1375,7 +1375,7 @@ function EventDetailWorkspaceContent() {
               <button
                 type="button"
                 onClick={() => handleDownloadExcel('CONFIRMED')}
-                className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 underline cursor-pointer"
+                className="text-xs font-bold text-emerald-700 dark:text-emerald-400 underline cursor-pointer"
               >
                 Baixar Excel Só Confirmados ({guestCounters.confirmed})
               </button>
@@ -1392,24 +1392,24 @@ function EventDetailWorkspaceContent() {
           {/* Faixa de Ocupação por Setor + Contadores da Portaria */}
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
             <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-2.5">
-              <div className="text-[10px] uppercase font-bold text-slate-500">Total na Lista</div>
+              <div className="text-xs uppercase font-bold text-slate-500">Total na Lista</div>
               <div className="text-lg font-mono font-bold text-slate-900 dark:text-white">{guestCounters.all}</div>
             </div>
             <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-2.5">
-              <div className="text-[10px] uppercase font-bold text-indigo-600">Confirmaram RSVP</div>
+              <div className="text-xs uppercase font-bold text-indigo-600">Confirmaram RSVP</div>
               <div className="text-lg font-mono font-bold text-indigo-700 dark:text-indigo-300">{guestCounters.confirmed}</div>
             </div>
             <div className="bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 rounded-xl p-2.5">
-              <div className="text-[10px] uppercase font-bold text-emerald-800 dark:text-emerald-300">Já Entraram</div>
+              <div className="text-xs uppercase font-bold text-emerald-800 dark:text-emerald-300">Já Entraram</div>
               <div className="text-lg font-mono font-bold text-emerald-700 dark:text-emerald-300">{guestCounters.checkedIn}</div>
             </div>
             <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-2.5">
-              <div className="text-[10px] uppercase font-bold text-amber-600">Faltam Entrar</div>
+              <div className="text-xs uppercase font-bold text-amber-600">Faltam Entrar</div>
               <div className="text-lg font-mono font-bold text-amber-700 dark:text-amber-400">{guestCounters.notEntered}</div>
             </div>
             {Object.entries(event.sector_stats || {}).slice(0, 2).map(([sKey, st]: any) => (
               <div key={sKey} className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-2.5">
-                <div className="text-[10px] uppercase font-bold text-slate-500">Setor {sKey}</div>
+                <div className="text-xs uppercase font-bold text-slate-500">Setor {sKey}</div>
                 <div className="text-sm font-mono font-bold text-slate-900 dark:text-white mt-0.5">
                   {st.checked_in} / {st.guests} entraram
                 </div>
@@ -1421,18 +1421,18 @@ function EventDetailWorkspaceContent() {
           <div className="bg-white dark:bg-slate-900 border-2 border-indigo-500/70 dark:border-indigo-500/60 rounded-xl p-3.5 space-y-3 shadow-xs">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
+                <div className="text-[13px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4" />
                   Validador de Portaria em Tempo Real — Celular ou CPF
                 </div>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[13px] text-slate-500">
                   Digite o <strong>Celular (DDD + Número)</strong>, o <strong>CPF</strong> ou o <strong>Nome</strong> para conferir se a pessoa está na lista deste evento e liberar a entrada.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={toggleQrScanner}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[13px] font-bold shrink-0 cursor-pointer"
               >
                 <Camera className="w-4 h-4 text-emerald-400" />
                 {scanningQr ? 'Fechar Câmera' : 'Ler QR Code'}
@@ -1479,7 +1479,7 @@ function EventDetailWorkspaceContent() {
               <button
                 type="submit"
                 disabled={portariaLoading}
-                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold cursor-pointer"
               >
                 {portariaLoading ? 'Conferindo...' : 'Conferir na Lista'}
               </button>
@@ -1495,11 +1495,11 @@ function EventDetailWorkspaceContent() {
                         <Ban className="w-4 h-4" />
                         NÃO CONSTA NA LISTA DESTE EVENTO
                       </div>
-                      <p className="text-xs text-rose-700 dark:text-rose-200">
+                      <p className="text-sm text-rose-700 dark:text-rose-200">
                         Nenhum convidado cadastrado na lista de <strong>{event.title}</strong> com &ldquo;{portariaResult.query}&rdquo;.
                       </p>
                       {portariaResult.not_in_list_crm_contact && (
-                        <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 pt-1">
+                        <p className="text-[13px] font-semibold text-amber-800 dark:text-amber-300 pt-1">
                           Obs.: Encontrado no cadastro geral de outros eventos: <strong>{portariaResult.not_in_list_crm_contact.full_name}</strong> ({portariaResult.not_in_list_crm_contact.phone_display}).
                         </p>
                       )}
@@ -1509,7 +1509,7 @@ function EventDetailWorkspaceContent() {
                       <button
                         type="button"
                         onClick={() => handleAddCrmContactOnSpotAndCheckin(portariaResult.not_in_list_crm_contact)}
-                        className="px-3 py-2 rounded-lg bg-slate-900 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                        className="px-3 py-2 rounded-lg bg-slate-900 text-white text-[13px] font-bold shrink-0 cursor-pointer"
                       >
                         Incluir Extra ({quickSector}) & Liberar
                       </button>
@@ -1541,20 +1541,20 @@ function EventDetailWorkspaceContent() {
                       >
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="px-2 py-0.5 rounded bg-slate-900 text-white font-mono text-[10px] font-bold">
+                            <span className="px-2 py-0.5 rounded bg-slate-900 text-white font-mono text-xs font-bold">
                               SETOR {m.sector_key}
                             </span>
                             {m.companions_count > 0 && (
-                              <span className="px-2 py-0.5 rounded bg-indigo-600 text-white font-bold text-[10px]">
+                              <span className="px-2 py-0.5 rounded bg-indigo-600 text-white font-bold text-xs">
                                 +{m.companions_count} ACOMPANHANTE(S)
                               </span>
                             )}
                             {m.invite_status === 'CONFIRMED' ? (
-                              <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px]">
+                              <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-xs">
                                 CONFIRMOU PRESENÇA ✓
                               </span>
                             ) : (
-                              <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-[10px]">
+                              <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-xs">
                                 NA LISTA (RSVP: {m.invite_status})
                               </span>
                             )}
@@ -1564,7 +1564,7 @@ function EventDetailWorkspaceContent() {
                             {c.full_name}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+                          <div className="flex flex-wrap items-center gap-3 font-mono text-sm text-slate-700 dark:text-slate-300">
                             <span>Celular: <strong>{c.phone_display}</strong></span>
                             <span>•</span>
                             <span className="inline-flex items-center gap-1.5">
@@ -1579,13 +1579,13 @@ function EventDetailWorkspaceContent() {
                                   }))
                                 }
                                 placeholder="Confirmar/digitar CPF"
-                                className="w-36 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-xs"
+                                className="w-36 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-sm"
                               />
                             </span>
                           </div>
 
                           {isAlready && (
-                            <div className="text-xs font-bold text-amber-900 dark:text-amber-300 pt-1 flex items-center gap-1.5">
+                            <div className="text-sm font-bold text-amber-900 dark:text-amber-300 pt-1 flex items-center gap-1.5">
                               <AlertTriangle className="w-4 h-4 shrink-0" />
                               ATENÇÃO: JÁ ENTROU ÀS{' '}
                               {m.checked_in_at ? new Date(m.checked_in_at).toLocaleTimeString('pt-BR') : ''}
@@ -1594,7 +1594,7 @@ function EventDetailWorkspaceContent() {
                           )}
 
                           {isBlocked && (
-                            <div className="text-xs font-bold text-rose-700 pt-1">
+                            <div className="text-sm font-bold text-rose-700 pt-1">
                               ENTRADA BLOQUEADA: {c.block_reason || 'Convite cancelado ou restrição ativa.'}
                             </div>
                           )}
@@ -1602,7 +1602,7 @@ function EventDetailWorkspaceContent() {
 
                         <div className="flex items-center gap-2 shrink-0">
                           {isBlocked ? (
-                            <span className="px-4 py-2.5 rounded-xl bg-rose-600 text-white font-bold text-xs">
+                            <span className="px-4 py-2.5 rounded-xl bg-rose-600 text-white font-bold text-sm">
                               BLOQUEADO
                             </span>
                           ) : isAlready ? (
@@ -1610,7 +1610,7 @@ function EventDetailWorkspaceContent() {
                               type="button"
                               disabled={checkingInId === m.id}
                               onClick={() => handleConfirmPortariaCheckin(m, true)}
-                              className="px-3 py-2 rounded-xl border border-amber-400 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-300 text-[11px] font-bold cursor-pointer"
+                              className="px-3 py-2 rounded-xl border border-amber-400 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-300 text-[13px] font-bold cursor-pointer"
                             >
                               Estornar Entrada
                             </button>
@@ -1619,7 +1619,7 @@ function EventDetailWorkspaceContent() {
                               type="button"
                               disabled={checkingInId === m.id}
                               onClick={() => handleConfirmPortariaCheckin(m, false)}
-                              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm shadow-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
                             >
                               <UserCheck className="w-4 h-4" />
                               {checkingInId === m.id ? 'Confirmando...' : 'CONFIRMAR ENTRADA'}
@@ -1637,21 +1637,21 @@ function EventDetailWorkspaceContent() {
           {/* Grade Ao Vivo dos Convidados que Já Entraram na Portaria */}
           <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
             <div className="px-3 py-2 bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                 Últimas Entradas Confirmadas na Portaria ({recentCheckins.length})
               </span>
               <button
                 type="button"
                 onClick={() => handleDownloadExcel('CHECKED_IN')}
-                className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 cursor-pointer"
+                className="text-xs font-bold text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 cursor-pointer"
               >
                 <Download className="w-3 h-3" /> Exportar Presentes
               </button>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[11px]">
+              <table className="w-full text-left border-collapse text-[13px]">
                 <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                  <tr className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs font-bold uppercase text-slate-500">
                     <th className="py-1.5 px-2.5 w-28">Horário</th>
                     <th className="py-1.5 px-2.5">Convidado</th>
                     <th className="py-1.5 px-2.5 w-36">Celular</th>
@@ -1711,7 +1711,7 @@ function EventDetailWorkspaceContent() {
                     key={f.id}
                     type="button"
                     onClick={() => setVaultStatusFilter(f.id)}
-                    className={`px-2.5 py-1 rounded-md text-[10px] font-bold border cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-md text-xs font-bold border cursor-pointer ${
                       vaultStatusFilter === f.id
                         ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600'
                         : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-600'
@@ -1725,7 +1725,7 @@ function EventDetailWorkspaceContent() {
               <button
                 type="button"
                 onClick={() => setShowVaultUploadBar((v) => !v)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[11px] font-bold cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[13px] font-bold cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
                 {showVaultUploadBar ? 'Fechar Anexo PDF/ZIP' : 'Anexar Ingressos PDF / ZIP'}
@@ -1738,7 +1738,7 @@ function EventDetailWorkspaceContent() {
                   type="file"
                   accept=".pdf,.zip"
                   onChange={(e) => setVaultFile(e.target.files?.[0] || null)}
-                  className="md:col-span-4 text-[11px]"
+                  className="md:col-span-4 text-[13px]"
                 />
                 <select
                   value={vaultSector}
@@ -1759,7 +1759,7 @@ function EventDetailWorkspaceContent() {
                     className="w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-mono text-right"
                   />
                 </div>
-                <label className="md:col-span-2 inline-flex items-center gap-1 text-[10px] font-semibold">
+                <label className="md:col-span-2 inline-flex items-center gap-1 text-xs font-semibold">
                   <input
                     type="checkbox"
                     checked={vaultSplitPages}
@@ -1779,9 +1779,9 @@ function EventDetailWorkspaceContent() {
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[11px]">
+            <table className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
                   <th className="py-1.5 px-2.5">Ingresso #</th>
                   <th className="py-1.5 px-2.5">Setor</th>
                   <th className="py-1.5 px-2.5">Arquivo / Página</th>
@@ -1822,7 +1822,7 @@ function EventDetailWorkspaceContent() {
                               window.open(URL.createObjectURL(blob), '_blank');
                             }
                           }}
-                          className="px-2 py-0.5 rounded border border-slate-300 text-[10px] font-bold cursor-pointer"
+                          className="px-2 py-0.5 rounded border border-slate-300 text-xs font-bold cursor-pointer"
                         >
                           Abrir PDF
                         </button>
@@ -1853,9 +1853,9 @@ function EventDetailWorkspaceContent() {
       {subTab === 'LOGS' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[11px]">
+            <table className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase">
+                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase">
                   <th className="py-1.5 px-2.5 w-40">Data / Hora</th>
                   <th className="py-1.5 px-2.5 w-44">Ação</th>
                   <th className="py-1.5 px-2.5 w-40">Operador</th>
@@ -2071,7 +2071,7 @@ function InlineEventDetailsEditor({ event, venues, authHeaders, onSaved }: any) 
 
 export default function EventDetailDedicatedPage() {
   return (
-    <Suspense fallback={<div className="p-6 text-xs text-slate-500">Abrindo evento...</div>}>
+    <Suspense fallback={<div className="p-6 text-sm text-slate-500">Abrindo evento...</div>}>
       <EventDetailWorkspaceContent />
     </Suspense>
   );

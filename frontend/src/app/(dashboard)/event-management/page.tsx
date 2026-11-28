@@ -275,7 +275,7 @@ function EventManagementMainContent() {
   }, [filteredEvents]);
 
   return (
-    <div className="w-full space-y-2.5 pb-12 font-sans text-xs">
+    <div className="w-full space-y-2.5 pb-12 font-sans text-sm">
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {/* BARRA SUPERIOR FIXA ESTILO ACCESS MODERNO (IGUAL HORUS COMPRAS)        */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
@@ -308,7 +308,7 @@ function EventManagementMainContent() {
                     setSelectedEventIdx(0);
                   }}
                   placeholder="Código, nome do evento, casa ou cidade..."
-                  className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] focus:outline-none focus:border-indigo-500"
+                  className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] focus:outline-none focus:border-indigo-500"
                 />
               </div>
 
@@ -328,7 +328,7 @@ function EventManagementMainContent() {
                       setEventStatusFilter(st.id);
                       setSelectedEventIdx(0);
                     }}
-                    className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                    className={`px-2 py-1 rounded-md text-[13px] font-semibold border transition cursor-pointer ${
                       eventStatusFilter === st.id
                         ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500 font-bold'
                         : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
@@ -345,7 +345,7 @@ function EventManagementMainContent() {
                 type="button"
                 onClick={fetchBaseData}
                 disabled={loadingEvents}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingEvents ? 'animate-spin text-indigo-600' : ''}`} />
                 Atualizar
@@ -353,7 +353,7 @@ function EventManagementMainContent() {
               <button
                 type="button"
                 onClick={() => setActiveMainTab('NEW_EVENT')}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold shadow-2xs cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[13px] font-bold shadow-2xs cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Novo Evento
@@ -364,9 +364,9 @@ function EventManagementMainContent() {
           {/* Grade Datasheet Estilo Access Moderno */}
           <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[11px]">
+              <table className="w-full text-left border-collapse text-[13px]">
                 <thead>
-                  <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                     <th className="py-1.5 px-2.5 w-28">Código</th>
                     <th className="py-1.5 px-2.5 w-32">Data / Hora</th>
                     <th className="py-1.5 px-2.5">Nome do Evento</th>
@@ -439,7 +439,7 @@ function EventManagementMainContent() {
                             <span className="text-slate-700 dark:text-slate-300">{ev.stats?.tickets_sent || 0}</span>
                           </td>
                           <td className="py-1.5 px-2.5 text-center">
-                            <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold ${badge.cls}`}>
+                            <span className={`inline-block px-2 py-0.5 rounded border text-xs font-bold ${badge.cls}`}>
                               {badge.label}
                             </span>
                           </td>
@@ -448,14 +448,14 @@ function EventManagementMainContent() {
                               <Link
                                 href={`/event-management/${ev.id}`}
                                 onClick={(e) => e.stopPropagation()}
-                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-indigo-500 hover:text-indigo-700 text-[10px] font-bold"
+                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-indigo-500 hover:text-indigo-700 text-xs font-bold"
                               >
                                 Abrir Ficha
                               </Link>
                               <Link
                                 href={`/event-management/${ev.id}?tab=PORTARIA`}
                                 onClick={(e) => e.stopPropagation()}
-                                className="px-2 py-0.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800 text-[10px] font-bold inline-flex items-center gap-1"
+                                className="px-2 py-0.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800 text-xs font-bold inline-flex items-center gap-1"
                                 title="Abrir controle de Portaria por Celular e CPF"
                               >
                                 <DoorOpen className="w-3 h-3" />
@@ -472,7 +472,7 @@ function EventManagementMainContent() {
             </div>
 
             {/* Rodapé de Navegação Access */}
-            <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+            <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-slate-600 dark:text-slate-400">
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -509,7 +509,7 @@ function EventManagementMainContent() {
                 >
                   <ChevronsRight className="w-3.5 h-3.5" />
                 </button>
-                <span className="text-[10px] text-slate-400 ml-2 hidden sm:inline">
+                <span className="text-xs text-slate-400 ml-2 hidden sm:inline">
                   Enter ou duplo clique abre a tela dedicada do evento
                 </span>
               </div>
@@ -559,7 +559,7 @@ function EventManagementMainContent() {
                 value={venueSearch}
                 onChange={(e) => setVenueSearch(e.target.value)}
                 placeholder="Pesquisar casa de show, bairro ou cidade..."
-                className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px]"
+                className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
               />
             </div>
 
@@ -569,7 +569,7 @@ function EventManagementMainContent() {
                 setEditingVenue(null);
                 setVenueFormOpen((v) => !v);
               }}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[13px] font-bold cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               {venueFormOpen && !editingVenue ? 'Fechar Cadastro' : 'Nova Casa de Show'}
@@ -594,9 +594,9 @@ function EventManagementMainContent() {
 
           <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[11px]">
+              <table className="w-full text-left border-collapse text-[13px]">
                 <thead>
-                  <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                     <th className="py-1.5 px-2.5">Casa de Show / Espaço</th>
                     <th className="py-1.5 px-2.5">Endereço</th>
                     <th className="py-1.5 px-2.5">Cidade / UF</th>
@@ -649,7 +649,7 @@ function EventManagementMainContent() {
                               setEditingVenue(v);
                               setVenueFormOpen(true);
                             }}
-                            className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-indigo-500 text-[10px] font-bold cursor-pointer"
+                            className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-indigo-500 text-xs font-bold cursor-pointer"
                           >
                             Editar
                           </button>
@@ -661,11 +661,11 @@ function EventManagementMainContent() {
               </table>
             </div>
 
-            <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between text-[11px] text-slate-600">
+            <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between text-[13px] text-slate-600">
               <span className="font-mono">
                 Registro {filteredVenues.length === 0 ? 0 : selectedVenueIdx + 1} de {filteredVenues.length}
               </span>
-              <span className="text-[10px] text-slate-400">Duplo clique edita a casa na própria tela</span>
+              <span className="text-xs text-slate-400">Duplo clique edita a casa na própria tela</span>
             </div>
           </div>
         </div>
@@ -696,7 +696,7 @@ function EventManagementMainContent() {
                         fetchContacts(e.target.value, crmCategoryFilter);
                       }}
                       placeholder="Nome, DDD + Celular, CPF ou @instagram..."
-                      className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px]"
+                      className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
                     />
                   </form>
 
@@ -706,7 +706,7 @@ function EventManagementMainContent() {
                         key={cat}
                         type="button"
                         onClick={() => setCrmCategoryFilter(cat)}
-                        className={`px-2 py-1 rounded-md text-[10px] font-bold border cursor-pointer ${
+                        className={`px-2 py-1 rounded-md text-xs font-bold border cursor-pointer ${
                           crmCategoryFilter === cat
                             ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500'
                             : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
@@ -724,7 +724,7 @@ function EventManagementMainContent() {
                     setEditingContact(null);
                     setContactFormOpen((v) => !v);
                   }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[13px] font-bold cursor-pointer shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   {contactFormOpen && !editingContact ? 'Fechar Ficha' : 'Novo Contato CRM'}
@@ -750,9 +750,9 @@ function EventManagementMainContent() {
 
               <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-[11px]">
+                  <table className="w-full text-left border-collapse text-[13px]">
                     <thead>
-                      <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      <tr className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                         <th className="py-1.5 px-2.5">Convidado</th>
                         <th className="py-1.5 px-2.5 w-36">DDD + Celular</th>
                         <th className="py-1.5 px-2.5 w-32">CPF</th>
@@ -788,7 +788,7 @@ function EventManagementMainContent() {
                             <td className="py-1.5 px-2.5 font-semibold text-slate-900 dark:text-white">
                               {c.full_name}
                               {c.is_blocked && (
-                                <span className="ml-1.5 px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 text-[9px] font-bold">
+                                <span className="ml-1.5 px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 text-[11px] font-bold">
                                   BLOQUEADO
                                 </span>
                               )}
@@ -800,7 +800,7 @@ function EventManagementMainContent() {
                               {c.cpf || '—'}
                             </td>
                             <td className="py-1.5 px-2.5">
-                              <span className="px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
+                              <span className="px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-xs font-bold">
                                 {c.category_tag}
                               </span>
                             </td>
@@ -821,7 +821,7 @@ function EventManagementMainContent() {
                                   e.stopPropagation();
                                   openContactHistoryInline(c.id);
                                 }}
-                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-indigo-500 text-[10px] font-bold cursor-pointer"
+                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-indigo-500 text-xs font-bold cursor-pointer"
                               >
                                 Histórico
                               </button>
@@ -832,7 +832,7 @@ function EventManagementMainContent() {
                                   setEditingContact(c);
                                   setContactFormOpen(true);
                                 }}
-                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-bold cursor-pointer"
+                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold cursor-pointer"
                               >
                                 Editar
                               </button>
@@ -844,11 +844,11 @@ function EventManagementMainContent() {
                   </table>
                 </div>
 
-                <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between text-[11px] text-slate-600">
+                <div className="bg-slate-100 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between text-[13px] text-slate-600">
                   <span className="font-mono">
                     Registro {contacts.length === 0 ? 0 : selectedContactIdx + 1} de {contacts.length} (Base Total: {contactsTotal})
                   </span>
-                  <span className="text-[10px] text-slate-400">
+                  <span className="text-xs text-slate-400">
                     Validador único de DDD + Telefone ativo por Seller
                   </span>
                 </div>
@@ -862,7 +862,7 @@ function EventManagementMainContent() {
                   <button
                     type="button"
                     onClick={() => setInlineContactHistory(null)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 text-[11px] font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 text-[13px] font-bold cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" /> Voltar ao CRM
                   </button>
@@ -878,7 +878,7 @@ function EventManagementMainContent() {
                   )}
                 </div>
 
-                <div className="flex items-center gap-3 font-mono text-[11px]">
+                <div className="flex items-center gap-3 font-mono text-[13px]">
                   <span>Convites: <strong>{inlineContactHistory.contact.total_events_invited}</strong></span>
                   <span>Confirmados: <strong className="text-indigo-700">{inlineContactHistory.contact.total_events_confirmed}</strong></span>
                   <span>Presenças na Portaria: <strong className="text-emerald-700">{inlineContactHistory.contact.total_checkins}</strong></span>
@@ -886,13 +886,13 @@ function EventManagementMainContent() {
               </div>
 
               <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
-                <div className="px-3 py-2 bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 font-bold text-[10px] uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                <div className="px-3 py-2 bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 font-bold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300">
                   Histórico de Eventos deste Contato
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-[11px]">
+                  <table className="w-full text-left border-collapse text-[13px]">
                     <thead>
-                      <tr className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                      <tr className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs font-bold uppercase text-slate-500">
                         <th className="py-1.5 px-2.5">Data</th>
                         <th className="py-1.5 px-2.5">Evento</th>
                         <th className="py-1.5 px-2.5">Setor</th>
@@ -916,7 +916,7 @@ function EventManagementMainContent() {
                           <td className="py-1.5 px-2.5 text-right">
                             <Link
                               href={`/event-management/${p.event_id}`}
-                              className="px-2 py-0.5 rounded border border-slate-300 text-[10px] font-bold"
+                              className="px-2 py-0.5 rounded border border-slate-300 text-xs font-bold"
                             >
                               Ver Evento
                             </Link>
@@ -949,7 +949,7 @@ function EventManagementMainContent() {
                   key={st.id}
                   type="button"
                   onClick={() => setDispatchSubTab(st.id)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-lg text-[13px] font-bold cursor-pointer ${
                     dispatchSubTab === st.id
                       ? 'bg-slate-900 text-white dark:bg-indigo-600'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -967,7 +967,7 @@ function EventManagementMainContent() {
                   setEditingTemplate(null);
                   setTemplateFormOpen((v) => !v);
                 }}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 text-white text-[13px] font-bold cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {templateFormOpen ? 'Fechar Editor' : 'Novo Modelo'}
@@ -1006,9 +1006,9 @@ function EventManagementMainContent() {
               )}
 
               <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
-                <table className="w-full text-left border-collapse text-[11px]">
+                <table className="w-full text-left border-collapse text-[13px]">
                   <thead>
-                    <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                    <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
                       <th className="py-1.5 px-2.5 w-48">Nome do Modelo</th>
                       <th className="py-1.5 px-2.5 w-40">Finalidade</th>
                       <th className="py-1.5 px-2.5">Texto Base</th>
@@ -1027,7 +1027,7 @@ function EventManagementMainContent() {
                       templates.map((tpl) => (
                         <tr key={tpl.id}>
                           <td className="py-1.5 px-2.5 font-bold">{tpl.name}</td>
-                          <td className="py-1.5 px-2.5 font-mono text-[10px]">{tpl.template_purpose}</td>
+                          <td className="py-1.5 px-2.5 font-mono text-xs">{tpl.template_purpose}</td>
                           <td className="py-1.5 px-2.5 text-slate-600 dark:text-slate-300 max-w-md truncate">
                             {tpl.message_body}
                           </td>
@@ -1052,7 +1052,7 @@ function EventManagementMainContent() {
                                 setEditingTemplate(tpl);
                                 setTemplateFormOpen(true);
                               }}
-                              className="px-2 py-0.5 rounded border border-slate-300 text-[10px] font-bold cursor-pointer"
+                              className="px-2 py-0.5 rounded border border-slate-300 text-xs font-bold cursor-pointer"
                             >
                               Editar
                             </button>
@@ -1066,7 +1066,7 @@ function EventManagementMainContent() {
                                 });
                                 fetchDispatchHub();
                               }}
-                              className="px-2 py-0.5 rounded border border-rose-200 text-rose-600 text-[10px] font-bold cursor-pointer"
+                              className="px-2 py-0.5 rounded border border-rose-200 text-rose-600 text-xs font-bold cursor-pointer"
                             >
                               Excluir
                             </button>
@@ -1083,14 +1083,14 @@ function EventManagementMainContent() {
           {dispatchSubTab === 'QUEUE' && (
             <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
               <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                <span className="text-[13px] text-slate-600 dark:text-slate-300">
                   Cadência Anti-Bloqueio: <strong>{waConfig?.min_delay_seconds || 25}s a {waConfig?.max_delay_seconds || 55}s</strong> entre envios.
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={fetchDispatchHub}
-                    className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white dark:bg-slate-800 text-[11px] font-semibold cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white dark:bg-slate-800 text-[13px] font-semibold cursor-pointer"
                   >
                     Atualizar
                   </button>
@@ -1104,7 +1104,7 @@ function EventManagementMainContent() {
                       });
                       fetchDispatchHub();
                     }}
-                    className={`px-3 py-1 rounded-lg text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                    className={`px-3 py-1 rounded-lg text-white text-[13px] font-bold inline-flex items-center gap-1 cursor-pointer ${
                       waConfig?.queue_paused ? 'bg-emerald-600' : 'bg-amber-600'
                     }`}
                   >
@@ -1115,9 +1115,9 @@ function EventManagementMainContent() {
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-[11px]">
+                <table className="w-full text-left border-collapse text-[13px]">
                   <thead>
-                    <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase">
+                    <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase">
                       <th className="py-1.5 px-2.5">Convidado</th>
                       <th className="py-1.5 px-2.5">Telefone</th>
                       <th className="py-1.5 px-2.5">Modo</th>
@@ -1132,7 +1132,7 @@ function EventManagementMainContent() {
                       <tr key={item.id}>
                         <td className="py-1.5 px-2.5 font-semibold">{item.recipient_name}</td>
                         <td className="py-1.5 px-2.5 font-mono">{item.recipient_phone}</td>
-                        <td className="py-1.5 px-2.5 font-mono text-[10px]">{item.dispatch_mode}</td>
+                        <td className="py-1.5 px-2.5 font-mono text-xs">{item.dispatch_mode}</td>
                         <td className="py-1.5 px-2.5 font-mono text-slate-500">
                           {item.scheduled_for ? new Date(item.scheduled_for).toLocaleString('pt-BR') : '—'}
                         </td>
@@ -1168,9 +1168,9 @@ function EventManagementMainContent() {
           {dispatchSubTab === 'AUDIT' && (
             <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden shadow-2xs">
               <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-[11px]">
+                <table className="w-full text-left border-collapse text-[13px]">
                   <thead>
-                    <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-[10px] font-bold uppercase">
+                    <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold uppercase">
                       <th className="py-1.5 px-2.5 w-40">Data / Hora</th>
                       <th className="py-1.5 px-2.5 w-44">Ação</th>
                       <th className="py-1.5 px-2.5 w-40">Operador</th>
@@ -1292,7 +1292,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-bold cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px] font-bold cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" /> Voltar
           </button>
@@ -1304,7 +1304,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
         <button
           type="submit"
           disabled={saving}
-          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[13px] font-bold cursor-pointer"
         >
           <Save className="w-3.5 h-3.5" />
           {saving ? 'Gravando...' : 'Gravar e Abrir Evento'}
@@ -1313,7 +1313,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
         <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3.5 space-y-3 shadow-2xs">
-          <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-600">
+          <div className="text-xs font-bold uppercase tracking-wider text-indigo-600">
             1. Dados Principais, Data e Local
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -1392,13 +1392,13 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
 
         <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3.5 space-y-3 shadow-2xs">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-600">
+            <span className="text-xs font-bold uppercase tracking-wider text-indigo-600">
               2. Setores, Cotas & Arte
             </span>
             <button
               type="button"
               onClick={() => setSectors([...sectors, { key: `SETOR_${sectors.length + 1}`, name: 'Novo Setor', courtesy_quota: 50, face_value: 0 }])}
-              className="text-[11px] font-bold text-indigo-600 cursor-pointer"
+              className="text-[13px] font-bold text-indigo-600 cursor-pointer"
             >
               + Setor
             </button>
@@ -1415,7 +1415,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
                     cp[i] = { ...cp[i], key: e.target.value.toUpperCase().replace(/\s+/g, '_') };
                     setSectors(cp);
                   }}
-                  className="col-span-3 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 font-mono font-bold text-[11px]"
+                  className="col-span-3 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 font-mono font-bold text-[13px]"
                 />
                 <input
                   type="text"
@@ -1425,7 +1425,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
                     cp[i] = { ...cp[i], name: e.target.value };
                     setSectors(cp);
                   }}
-                  className="col-span-4 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px]"
+                  className="col-span-4 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[13px]"
                 />
                 <input
                   type="number"
@@ -1435,7 +1435,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
                     cp[i] = { ...cp[i], courtesy_quota: Number(e.target.value) };
                     setSectors(cp);
                   }}
-                  className="col-span-2 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 font-mono text-[11px]"
+                  className="col-span-2 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 font-mono text-[13px]"
                 />
                 <div className="col-span-3">
                   <CurrencyInput
@@ -1446,7 +1446,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
                       cp[i] = { ...cp[i], face_value: v };
                       setSectors(cp);
                     }}
-                    className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 font-mono text-right text-[11px]"
+                    className="w-full px-2 py-1 rounded border border-slate-300 dark:border-slate-700 font-mono text-right text-[13px]"
                   />
                 </div>
               </div>
@@ -1476,7 +1476,7 @@ function InlineNewEventDesk({ venues, authHeaders, uploadImageHelper, onCancel, 
                     toast.success('Arte anexada!');
                   }
                 }}
-                className="text-[10px]"
+                className="text-xs"
               />
             </div>
           </div>
@@ -1628,7 +1628,7 @@ function InlineContactFormBar({ initial, authHeaders, onCancel, onSaved }: any) 
           <option value="PATROCINADOR">PATROCINADOR</option>
         </select>
         <div className="flex items-center gap-2">
-          <label className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-600 shrink-0">
+          <label className="inline-flex items-center gap-1 text-xs font-bold text-rose-600 shrink-0">
             <input type="checkbox" checked={isBlocked} onChange={(e) => setIsBlocked(e.target.checked)} />
             Restrito
           </label>
@@ -1693,7 +1693,7 @@ function InlineTemplateFormBar({ initial, authHeaders, uploadImageHelper, onCanc
             const u = await uploadImageHelper(f, 'templates');
             if (u) setImageUrl(u);
           }}
-          className="text-[10px]"
+          className="text-xs"
         />
       </div>
       <textarea rows={3} value={body} onChange={(e) => setBody(e.target.value)} className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-700" />
@@ -1776,9 +1776,9 @@ function InlineWhatsAppConfigPanel({ waConfig, setWaConfig, waQrInfo, setWaQrInf
         </div>
 
         <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
-          <div className="text-[10px] font-bold uppercase text-indigo-600">Webhook Receptor de vCard & RSVP</div>
+          <div className="text-xs font-bold uppercase text-indigo-600">Webhook Receptor de vCard & RSVP</div>
           <div className="flex items-center gap-1.5">
-            <input type="text" readOnly value={waConfig.webhook_url} className="flex-1 px-2 py-1 rounded border border-slate-200 bg-white dark:bg-slate-900 font-mono text-[10px]" />
+            <input type="text" readOnly value={waConfig.webhook_url} className="flex-1 px-2 py-1 rounded border border-slate-200 bg-white dark:bg-slate-900 font-mono text-xs" />
             <button
               type="button"
               onClick={() => {
@@ -1816,24 +1816,24 @@ function InlineWhatsAppConfigPanel({ waConfig, setWaConfig, waQrInfo, setWaQrInf
         <span className="font-bold text-slate-900 dark:text-white block">Cadência Anti-Bloqueio & Números Autorizados</span>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <div>
-            <label className="text-[10px] font-bold block">Delay Mín (s)</label>
+            <label className="text-xs font-bold block">Delay Mín (s)</label>
             <input type="number" value={waConfig.min_delay_seconds} onChange={(e) => setWaConfig({ ...waConfig, min_delay_seconds: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 font-mono" />
           </div>
           <div>
-            <label className="text-[10px] font-bold block">Delay Máx (s)</label>
+            <label className="text-xs font-bold block">Delay Máx (s)</label>
             <input type="number" value={waConfig.max_delay_seconds} onChange={(e) => setWaConfig({ ...waConfig, max_delay_seconds: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 font-mono" />
           </div>
           <div>
-            <label className="text-[10px] font-bold block">Lote Pausa</label>
+            <label className="text-xs font-bold block">Lote Pausa</label>
             <input type="number" value={waConfig.batch_size_before_pause} onChange={(e) => setWaConfig({ ...waConfig, batch_size_before_pause: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 font-mono" />
           </div>
           <div>
-            <label className="text-[10px] font-bold block">Pausa (s)</label>
+            <label className="text-xs font-bold block">Pausa (s)</label>
             <input type="number" value={waConfig.batch_pause_seconds} onChange={(e) => setWaConfig({ ...waConfig, batch_pause_seconds: Number(e.target.value) })} className="w-full px-2 py-1 rounded border border-slate-300 font-mono" />
           </div>
         </div>
         <div>
-          <label className="text-[10px] font-bold block mb-1">Promoters/Admins autorizados a encaminhar contatos vCard (1 por linha):</label>
+          <label className="text-xs font-bold block mb-1">Promoters/Admins autorizados a encaminhar contatos vCard (1 por linha):</label>
           <textarea rows={3} value={authPhonesText} onChange={(e) => setAuthPhonesText(e.target.value)} placeholder={'11 99999-8888\n21 98888-7777'} className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-700 font-mono" />
         </div>
       </div>
@@ -1843,7 +1843,7 @@ function InlineWhatsAppConfigPanel({ waConfig, setWaConfig, waQrInfo, setWaQrInf
 
 export default function EventManagementWorkspacePage() {
   return (
-    <Suspense fallback={<div className="p-6 text-xs text-slate-500">Carregando Gestão de Eventos...</div>}>
+    <Suspense fallback={<div className="p-6 text-sm text-slate-500">Carregando Gestão de Eventos...</div>}>
       <EventManagementMainContent />
     </Suspense>
   );

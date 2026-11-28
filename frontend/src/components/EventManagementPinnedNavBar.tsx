@@ -221,7 +221,7 @@ export default function EventManagementPinnedNavBar({
     <>
       <div className="flex items-center justify-between gap-2 bg-slate-100/90 dark:bg-slate-900 border border-slate-300/90 dark:border-slate-800 rounded-xl px-2.5 py-1.5 shadow-2xs overflow-x-auto scrollbar-none">
         <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
-          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 shrink-0">
+          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 shrink-0">
             <Pin className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
             Gestão Eventos
           </span>
@@ -238,7 +238,7 @@ export default function EventManagementPinnedNavBar({
                   key={opt.id}
                   type="button"
                   onClick={() => handleTabClick(opt.internalTab!)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] transition-all shrink-0 cursor-pointer border ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] transition-all shrink-0 cursor-pointer border ${
                     isActive
                       ? 'bg-indigo-600 border-indigo-700 text-white font-bold shadow-2xs'
                       : 'bg-white/80 dark:bg-slate-900 border-transparent hover:border-slate-300 dark:hover:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold hover:bg-white dark:hover:bg-slate-800'
@@ -248,7 +248,7 @@ export default function EventManagementPinnedNavBar({
                   <span>{opt.label}</span>
                   {opt.internalTab === 'EVENTS' && eventsCount > 0 && (
                     <span
-                      className={`px-1.5 py-0.2 rounded font-mono text-[10px] font-bold ${
+                      className={`px-1.5 py-0.2 rounded font-mono text-xs font-bold ${
                         isActive
                           ? 'bg-white/20 text-white'
                           : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
@@ -259,7 +259,7 @@ export default function EventManagementPinnedNavBar({
                   )}
                   {opt.internalTab === 'CRM' && contactsCount > 0 && (
                     <span
-                      className={`px-1.5 py-0.2 rounded font-mono text-[10px] font-bold ${
+                      className={`px-1.5 py-0.2 rounded font-mono text-xs font-bold ${
                         isActive
                           ? 'bg-white/20 text-white'
                           : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
@@ -270,7 +270,7 @@ export default function EventManagementPinnedNavBar({
                   )}
                   {opt.internalTab === 'DISPATCH' && pendingQueueCount > 0 && (
                     <span
-                      className={`px-1.5 py-0.2 rounded font-mono text-[10px] font-bold ${
+                      className={`px-1.5 py-0.2 rounded font-mono text-xs font-bold ${
                         isActive ? 'bg-amber-300 text-slate-950' : 'bg-amber-100 text-amber-800'
                       }`}
                     >
@@ -285,7 +285,7 @@ export default function EventManagementPinnedNavBar({
               <Link
                 key={opt.id}
                 href={opt.href || '/event-management'}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-800 border border-transparent hover:border-slate-300 transition-all shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-800 border border-transparent hover:border-slate-300 transition-all shrink-0"
               >
                 {renderIcon(opt.iconName, 'w-3.5 h-3.5 text-slate-400')}
                 <span>{opt.label}</span>
@@ -301,7 +301,7 @@ export default function EventManagementPinnedNavBar({
             setDraftList(configList.map((c) => ({ ...c })));
             setIsModalOpen(true);
           }}
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white hover:bg-indigo-50 dark:bg-slate-800 dark:hover:bg-indigo-950/50 text-[11px] font-semibold text-slate-600 hover:text-indigo-700 dark:text-slate-300 transition-colors shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white hover:bg-indigo-50 dark:bg-slate-800 dark:hover:bg-indigo-950/50 text-[13px] font-semibold text-slate-600 hover:text-indigo-700 dark:text-slate-300 transition-colors shrink-0 cursor-pointer"
           title="Escolher e ordenar menus fixos do topo"
         >
           <Pin className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
@@ -316,10 +316,10 @@ export default function EventManagementPinnedNavBar({
               <div className="flex items-center gap-2">
                 <Pin className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <div>
-                  <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     Menus Fixos do Topo — Gestão de Eventos
                   </h3>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[13px] text-slate-500">
                     Marque e ordene os menus exibidos na barra superior.
                   </p>
                 </div>
@@ -374,7 +374,7 @@ export default function EventManagementPinnedNavBar({
                       />
                       <div className="flex items-center gap-1.5 min-w-0">
                         {renderIcon(meta.iconName, 'w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0')}
-                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                        <span className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
                           {meta.label}
                         </span>
                       </div>
@@ -414,7 +414,7 @@ export default function EventManagementPinnedNavBar({
                     }))
                   )
                 }
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                className="inline-flex items-center gap-1 text-[13px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" />
                 Padrão
@@ -424,14 +424,14 @@ export default function EventManagementPinnedNavBar({
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm font-semibold cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="button"
                   onClick={handleSaveConfig}
-                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Check className="w-3.5 h-3.5" />
                   Salvar
