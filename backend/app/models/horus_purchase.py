@@ -163,8 +163,10 @@ class HorusPurchaseOrder(Base):
     nome_fornecedor = Column(String(150), nullable=False)
     email_fornecedor = Column(String(255), nullable=True)
 
-    # Identificador gerado em PEDIDOS_COMPRA no Horus SQL
+    # Identificador gerado em PEDIDOS_COMPRA no Horus SQL e rastreio de origem (CRONUZ, HORUS_PENDENCIA, HORUS_EXTERNO)
     horus_cod_pedido = Column(Integer, nullable=True, index=True)
+    horus_cod_pedido_origem = Column(Integer, nullable=True, index=True)
+    order_origin = Column(String(25), nullable=False, default="CRONUZ", server_default="CRONUZ", index=True)
     compra_consig = Column(String(1), nullable=False, default="N")  # 'N'=Compra Firme, 'S'=Consignação
     gerar_pendencia = Column(String(1), nullable=False, default="S", server_default="S")  # 'S'=SIM, 'N'=NÃO (GERAR_PEND)
 

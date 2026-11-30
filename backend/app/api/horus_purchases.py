@@ -2855,6 +2855,454 @@ class UpdatePurchaseOrderPayload(BaseModel):
     items: List[CreatePurchaseOrderItemInput]
 
 
+def _sync_and_import_active_horus_orders(
+    db: Session,
+    seller_id: int,
+    branch_id: Optional[int] = None,
+    max_import_per_branch: int = 120,
+) -> int:
+    """
+    Sincroniza em lote e com alta performance (zero N+1):
+      1. Status e GERAR_PEND dos pedidos já registrados no Cronuz (movendo encerrados EE/FE para Finalizados).
+      2. Importa automaticamente para o Cronuz quaisquer pedidos em andamento no Horus
+         (STATUS_PEDIDO_COMPRA IN ('AB', 'AP', 'AE') sem encerramento/cancelamento) que tenham sido gerados
+         pelo próprio Horus — incluindo Pedidos de Pendência (COD_PEDIDO_ORIGEM) e pedidos digitados no Horus.
+    Retorna a quantidade de novos pedidos importados do Horus nesta execução.
+    """
+    imported_count = 0
+    try:
+        sql_client = HorusSQLClient(db, seller_id)
+    except Exception:
+        return 0
+
+    # Fase 1: Atualiza status e GERAR_PEND dos pedidos não finalizados já existentes no Cronuz
+    try:
+        open_orders = (
+            db.query(HorusPurchaseOrder)
+            .filter(
+                HorusPurchaseOrder.company_id == seller_id,
+                HorusPurchaseOrder.horus_status.notin_(["EE", "FE"]),
+                *(
+                    [HorusPurchaseOrder.branch_id == int(branch_id)]
+                    if branch_id is not None
+                    else []
+                ),
+            )
+            .order_by(HorusPurchaseOrder.created_at.desc())
+            .limit(180)
+            .all()
+        )
+        if open_orders:
+            by_pair: Dict[Tuple[int, int], List[HorusPurchaseOrder]] = {}
+            for o in open_orders:
+                if o.horus_cod_pedido:
+                    by_pair.setdefault((int(o.cod_empresa), int(o.cod_filial)), []).append(o)
+
+            changed_any = False
+            for (emp, fil), o_list in by_pair.items():
+                peds_in = ", ".join(str(int(o.horus_cod_pedido)) for o in o_list)
+                st_rows = sql_client.query(
+                    f"""
+                    SELECT
+                        COD_PEDIDO AS cod_pedido,
+                        RTRIM(LTRIM(ISNULL(STATUS_PEDIDO_COMPRA, ''))) AS st,
+                        RTRIM(LTRIM(ISNULL(GERAR_PEND, 'S'))) AS gp,
+                        COD_PEDIDO_ORIGEM AS cod_ped_origem
+                    FROM PEDIDOS_COMPRA WITH (NOLOCK)
+                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_PEDIDO IN ({peds_in})
+                    """,
+                    (emp, fil),
+                    max_rows=len(o_list) + 5,
+                )
+                live_map = {int(r["cod_pedido"]): r for r in (st_rows or [])}
+                for o in o_list:
+                    lr = live_map.get(int(o.horus_cod_pedido or 0))
+                    if not lr:
+                        continue
+                    live_hs = str(lr.get("st") or "").strip().upper()
+                    live_gp = "N" if str(lr.get("gp") or "S").strip().upper() == "N" else "S"
+                    orig_raw = lr.get("cod_ped_origem")
+                    orig_int = int(orig_raw) if orig_raw not in (None, 0, "") else None
+                    if orig_int and getattr(o, "horus_cod_pedido_origem", None) != orig_int:
+                        o.horus_cod_pedido_origem = orig_int
+                        if getattr(o, "order_origin", "CRONUZ") == "HORUS_EXTERNO":
+                            o.order_origin = "HORUS_PENDENCIA"
+                        changed_any = True
+                    if getattr(o, "gerar_pendencia", None) != live_gp:
+                        o.gerar_pendencia = live_gp
+                        changed_any = True
+                    if live_hs and live_hs != o.horus_status:
+                        old_hs = o.horus_status
+                        old_st = o.status
+                        if live_hs not in ("EE", "FE", "CA") and o.status in (
+                            "XML_OK",
+                            "XML_DIVERGENT",
+                            "XML_ACCEPTED_DIV",
+                            "XML_REJECTED",
+                        ):
+                            new_st = o.status
+                        else:
+                            new_st = HORUS_TO_CRONUZ_STATUS.get(live_hs, o.status)
+                        o.horus_status = live_hs
+                        o.status = new_st
+                        db.add(HorusPurchaseOrderLog(
+                            order_id=o.id,
+                            action="STATUS_SYNCED_FROM_HORUS",
+                            old_status=old_st,
+                            new_status=new_st,
+                            old_horus_status=old_hs,
+                            new_horus_status=live_hs,
+                            details=f"Status sincronizado automaticamente do Horus SQL ({old_hs} -> {live_hs}).",
+                            user_name="Horus Sync",
+                        ))
+                        changed_any = True
+            if changed_any:
+                db.commit()
+    except Exception as e:
+        log.debug(f"[HorusPurchases] Aviso ao sincronizar status de pedidos com Horus: {e}")
+
+    # Fase 2: Descobre e importa automaticamente pedidos não finalizados (AB, AP, AE) gerados no Horus / Pendências
+    try:
+        branches = _load_configured_branches(db, seller_id)
+        if branch_id is not None:
+            branches = [b for b in branches if int(b["id"]) == int(branch_id)]
+
+        branch_by_pair: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        for b in branches:
+            pair = (int(b["cod_empresa"]), int(b["cod_filial"]))
+            if pair not in branch_by_pair:
+                branch_by_pair[pair] = b
+
+        for (emp, fil), b_info in branch_by_pair.items():
+            cand_rows = sql_client.query(
+                f"""
+                SELECT TOP {int(max_import_per_branch)}
+                    PC.COD_PEDIDO AS cod_pedido
+                FROM PEDIDOS_COMPRA PC WITH (NOLOCK)
+                WHERE PC.COD_EMPRESA = %s
+                  AND PC.COD_FILIAL = %s
+                  AND PC.STATUS_PEDIDO_COMPRA IN ('AB', 'AP', 'AE')
+                  AND PC.DAT_ENCERRAMENTO IS NULL
+                  AND PC.DAT_CANCELAMENTO IS NULL
+                ORDER BY PC.DAT_PEDIDO DESC, PC.COD_PEDIDO DESC
+                """,
+                (emp, fil),
+                max_rows=int(max_import_per_branch) + 5,
+            )
+            active_peds = [int(r["cod_pedido"]) for r in (cand_rows or []) if r.get("cod_pedido")]
+            if not active_peds:
+                continue
+
+            existing_rows = (
+                db.query(HorusPurchaseOrder.horus_cod_pedido)
+                .filter(
+                    HorusPurchaseOrder.company_id == seller_id,
+                    HorusPurchaseOrder.cod_empresa == emp,
+                    HorusPurchaseOrder.cod_filial == fil,
+                    HorusPurchaseOrder.horus_cod_pedido.in_(active_peds),
+                )
+                .all()
+            )
+            existing_set = {int(r[0]) for r in existing_rows if r[0] is not None}
+            missing_peds = [p for p in active_peds if p not in existing_set]
+            if not missing_peds:
+                continue
+
+            for idx in range(0, len(missing_peds), 80):
+                chunk_peds = missing_peds[idx:idx + 80]
+                miss_in = ", ".join(str(int(p)) for p in chunk_peds)
+
+                hdr_rows = sql_client.query(
+                    f"""
+                    SELECT
+                        PC.COD_PEDIDO AS cod_pedido,
+                        ISNULL(PC.COD_GRP_FORNECEDOR, 1) AS cod_grp_fornecedor,
+                        ISNULL(PC.COD_FORNECEDOR, 0) AS cod_fornecedor,
+                        PC.COD_LOCAL AS cod_local,
+                        PC.COD_DEPARTAMENTO AS cod_departamento,
+                        PC.COD_CENTRO_CUSTO AS cod_centro_custo,
+                        PC.DAT_PEDIDO AS dat_pedido,
+                        ISNULL(PC.QTD_ITENS, 0) AS qtd_itens,
+                        ISNULL(PC.VLR_TOTAL_PEDIDO, 0) AS vlr_bruto,
+                        ISNULL(PC.VLR_TOTAL_DESCONTO, 0) AS vlr_desconto,
+                        ISNULL(PC.PER_TOTAL_DESCONTO, 0) AS per_desconto,
+                        RTRIM(LTRIM(ISNULL(PC.STATUS_PEDIDO_COMPRA, 'AP'))) AS st,
+                        RTRIM(LTRIM(ISNULL(PC.COMPRA_CONSIG, 'N'))) AS compra_consig,
+                        RTRIM(LTRIM(ISNULL(PC.GERAR_PEND, 'S'))) AS gerar_pend,
+                        RTRIM(LTRIM(ISNULL(PC.NOM_USUARIO, 'HORUS'))) AS nom_usuario,
+                        PC.COD_PEDIDO_ORIGEM AS cod_pedido_origem,
+                        RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, ''))) AS nom_fornecedor,
+                        RTRIM(LTRIM(ISNULL(FG.CNPF_CNPJ, ISNULL(FG.CPF, '')))) AS cnpj_fornecedor,
+                        RTRIM(LTRIM(ISNULL(FG.END_EMAIL_PED_COMPRAS, ISNULL(FG.END_EMAIL, '')))) AS email_fornecedor,
+                        (
+                            SELECT TOP 1 RTRIM(LTRIM(ISNULL(OP.OBS, '')))
+                            FROM OBS_PEDIDO_COMPRA OP WITH (NOLOCK)
+                            WHERE OP.COD_EMPRESA = PC.COD_EMPRESA
+                              AND OP.COD_FILIAL = PC.COD_FILIAL
+                              AND OP.COD_PEDIDO = PC.COD_PEDIDO
+                            ORDER BY OP.DAT_OBS DESC
+                        ) AS obs
+                    FROM PEDIDOS_COMPRA PC WITH (NOLOCK)
+                    LEFT JOIN FORNECEDORES_GERAL FG WITH (NOLOCK)
+                        ON FG.COD_EMPRESA = PC.COD_EMPRESA
+                        AND FG.COD_FILIAL = PC.COD_FILIAL
+                        AND FG.COD_GRP_FORNECEDOR = PC.COD_GRP_FORNECEDOR
+                        AND FG.COD_FORNECEDOR = PC.COD_FORNECEDOR
+                    WHERE PC.COD_EMPRESA = %s
+                      AND PC.COD_FILIAL = %s
+                      AND PC.COD_PEDIDO IN ({miss_in})
+                    """,
+                    (emp, fil),
+                    max_rows=len(chunk_peds) + 5,
+                )
+                if not hdr_rows:
+                    continue
+
+                itm_rows = sql_client.query(
+                    f"""
+                    SELECT
+                        IPC.COD_PEDIDO AS cod_pedido,
+                        IPC.COD_ITEM AS cod_item,
+                        ISNULL(IPC.QT_PEDIDA, 0) AS qt_pedida,
+                        ISNULL(IPC.VLR_PRECO, 0) AS vlr_preco,
+                        ISNULL(IPC.VLR_DESCONTO, 0) AS vlr_desconto,
+                        ISNULL(IPC.VLR_LIQUIDO, 0) AS vlr_liquido,
+                        RTRIM(LTRIM(ISNULL(IE.COD_BARRA_ITEM, ISNULL(IE.COD_ISBN_ITEM, '')))) AS isbn,
+                        RTRIM(LTRIM(ISNULL(IE.NOM_ITEM, ''))) AS nome_item,
+                        IE.COD_EDITORA AS cod_editora,
+                        RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS nome_editora,
+                        ISNULL(TS.SALDO_VENDAVEL, 0) - ISNULL(TS.SALDO_RESERVADO_VENDA, 0) AS saldo_disp,
+                        ISNULL(TS.SALDO_CONSIGNADO_RECEBIDO, 0) AS consig_recebido
+                    FROM ITENS_PEDIDO_COMPRA IPC WITH (NOLOCK)
+                    LEFT JOIN ITENS_ESTOQUE_GERAL IE WITH (NOLOCK)
+                        ON IE.COD_ITEM = IPC.COD_ITEM
+                    LEFT JOIN EDITORA ED WITH (NOLOCK)
+                        ON ED.COD_EDITORA = IE.COD_EDITORA
+                    LEFT JOIN TABELA_SALDO_ITENS_GERAL TS WITH (NOLOCK)
+                        ON TS.COD_ITEM = IPC.COD_ITEM
+                        AND TS.COD_EMPRESA = IPC.COD_EMPRESA
+                        AND TS.COD_FILIAL = IPC.COD_FILIAL
+                    WHERE IPC.COD_EMPRESA = %s
+                      AND IPC.COD_FILIAL = %s
+                      AND IPC.COD_PEDIDO IN ({miss_in})
+                    ORDER BY IPC.COD_PEDIDO, IPC.COD_ITEM
+                    """,
+                    (emp, fil),
+                    max_rows=max(2000, len(chunk_peds) * 200),
+                )
+                items_by_ped: Dict[int, List[Dict[str, Any]]] = {}
+                for ir in (itm_rows or []):
+                    items_by_ped.setdefault(int(ir["cod_pedido"]), []).append(ir)
+
+                for hr in hdr_rows:
+                    c_ped = int(hr["cod_pedido"])
+                    # Checagem defensiva anti-concorrência
+                    already = (
+                        db.query(HorusPurchaseOrder.id)
+                        .filter(
+                            HorusPurchaseOrder.company_id == seller_id,
+                            HorusPurchaseOrder.cod_empresa == emp,
+                            HorusPurchaseOrder.cod_filial == fil,
+                            HorusPurchaseOrder.horus_cod_pedido == c_ped,
+                        )
+                        .first()
+                    )
+                    if already:
+                        continue
+
+                    hs_code = str(hr.get("st") or "AP").strip().upper() or "AP"
+                    if hs_code in ("EE", "FE", "CA"):
+                        continue
+                    cronuz_st = HORUS_TO_CRONUZ_STATUS.get(hs_code, "APPROVED")
+                    consig_flag = "S" if str(hr.get("compra_consig") or "N").strip().upper() == "S" else "N"
+                    gp_flag = "N" if str(hr.get("gerar_pend") or "S").strip().upper() == "N" else "S"
+                    orig_raw = hr.get("cod_pedido_origem")
+                    orig_ped_int = int(orig_raw) if orig_raw not in (None, 0, "") else None
+                    obs_txt = str(hr.get("obs") or "").strip() or None
+                    is_pendencia = bool(orig_ped_int) or (
+                        bool(obs_txt)
+                        and any(k in obs_txt.upper() for k in ("PENDENCIA", "PENDÊNCIA", "SALDO PED"))
+                    )
+                    origin_type = "HORUS_PENDENCIA" if is_pendencia else "HORUS_EXTERNO"
+
+                    ped_items = items_by_ped.get(c_ped, [])
+                    calc_qty = 0
+                    calc_gross = Decimal("0.00")
+                    calc_net = Decimal("0.00")
+                    prepared_item_objs: List[HorusPurchaseOrderItem] = []
+
+                    for ir in ped_items:
+                        ci = int(ir["cod_item"])
+                        qty = max(1, int(round(float(ir.get("qt_pedida") or 1))))
+                        cover_dec = Decimal(str(ir.get("vlr_preco") or 0)).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        raw_disc = Decimal(str(ir.get("vlr_desconto") or 0))
+                        raw_liq = Decimal(str(ir.get("vlr_liquido") or 0))
+
+                        if Decimal("0") <= raw_disc <= Decimal("100") and (
+                            raw_disc > 0 or raw_liq <= 0 or cover_dec <= 0
+                        ):
+                            disc_pct = raw_disc.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        elif cover_dec > 0 and Decimal("0") < raw_liq < cover_dec:
+                            disc_pct = (((cover_dec - raw_liq) / cover_dec) * Decimal("100")).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                        else:
+                            disc_pct = Decimal("0.00")
+
+                        unit_net_dec = (
+                            raw_liq.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                            if raw_liq > 0
+                            else (cover_dec * (Decimal("100") - disc_pct) / Decimal("100")).quantize(
+                                Decimal("0.0001"), rounding=ROUND_HALF_UP
+                            )
+                        )
+                        line_gross = (cover_dec * Decimal(qty)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        line_net = (unit_net_dec * Decimal(qty)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+                        calc_qty += qty
+                        calc_gross += line_gross
+                        calc_net += line_net
+
+                        prepared_item_objs.append(
+                            HorusPurchaseOrderItem(
+                                cod_item=ci,
+                                isbn=str(ir.get("isbn") or "")[:30] or None,
+                                nome_item=(str(ir.get("nome_item") or f"ITEM #{ci}"))[:255],
+                                cod_editora=int(ir["cod_editora"]) if ir.get("cod_editora") is not None else None,
+                                nome_editora=(str(ir.get("nome_editora") or ""))[:150] or None,
+                                quantity=qty,
+                                unit_cover_price=cover_dec,
+                                discount_pct=disc_pct,
+                                unit_net_price=unit_net_dec,
+                                subtotal_gross=line_gross,
+                                subtotal_net=line_net,
+                                stock_at_order=int(float(ir.get("saldo_disp") or 0)),
+                                consignado_dummy=None,
+                            )
+                            if False
+                            else HorusPurchaseOrderItem(
+                                cod_item=ci,
+                                isbn=str(ir.get("isbn") or "")[:30] or None,
+                                nome_item=(str(ir.get("nome_item") or f"ITEM #{ci}"))[:255],
+                                cod_editora=int(ir["cod_editora"]) if ir.get("cod_editora") is not None else None,
+                                nome_editora=(str(ir.get("nome_editora") or ""))[:150] or None,
+                                quantity=qty,
+                                unit_cover_price=cover_dec,
+                                discount_pct=disc_pct,
+                                unit_net_price=unit_net_dec,
+                                subtotal_gross=line_gross,
+                                subtotal_net=line_net,
+                                stock_at_order=int(float(ir.get("saldo_disp") or 0)),
+                                consigned_at_order=int(float(ir.get("consig_recebido") or 0)),
+                            )
+                        )
+
+                    if not prepared_item_objs:
+                        hdr_gross = Decimal(str(hr.get("vlr_bruto") or 0)).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        hdr_disc = Decimal(str(hr.get("vlr_desconto") or 0)).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        calc_qty = max(0, int(float(hr.get("qtd_itens") or 0)))
+                        calc_gross = hdr_gross
+                        calc_net = max(Decimal("0.00"), hdr_gross - hdr_disc)
+
+                    calc_disc = max(Decimal("0.00"), (calc_gross - calc_net).quantize(Decimal("0.01")))
+                    avg_disc = (
+                        ((calc_disc / calc_gross) * Decimal("100")).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        if calc_gross > 0
+                        else Decimal("0.00")
+                    )
+
+                    sup_code = int(hr.get("cod_fornecedor") or 0)
+                    sup_name = (
+                        str(hr.get("nom_fornecedor") or "").strip()[:150]
+                        or f"FORNECEDOR #{sup_code}"
+                    )
+                    horus_usr = str(hr.get("nom_usuario") or "HORUS").strip() or "HORUS"
+                    dt_ped = hr.get("dat_pedido")
+                    created_dt = dt_ped if isinstance(dt_ped, datetime) else datetime.utcnow()
+
+                    new_ord = HorusPurchaseOrder(
+                        company_id=seller_id,
+                        branch_id=int(b_info["id"]),
+                        branch_name=str(b_info.get("nome") or "")[:150],
+                        branch_cnpj=_clean_digits(b_info.get("cnpj"))[:20] or None,
+                        cod_empresa=emp,
+                        cod_filial=fil,
+                        cod_local=int(hr["cod_local"]) if hr.get("cod_local") is not None else b_info.get("cod_local"),
+                        cod_departamento=int(hr["cod_departamento"]) if hr.get("cod_departamento") is not None else None,
+                        cod_centro_custo=int(hr["cod_centro_custo"]) if hr.get("cod_centro_custo") is not None else None,
+                        cod_grp_fornecedor=int(hr.get("cod_grp_fornecedor") or 1),
+                        cod_fornecedor=sup_code,
+                        cnpj_fornecedor=_clean_digits(hr.get("cnpj_fornecedor"))[:20] or None,
+                        nome_fornecedor=sup_name,
+                        email_fornecedor=str(hr.get("email_fornecedor") or "").strip()[:255] or None,
+                        horus_cod_pedido=c_ped,
+                        horus_cod_pedido_origem=orig_ped_int,
+                        order_origin=origin_type,
+                        compra_consig=consig_flag,
+                        gerar_pendencia=gp_flag,
+                        status=cronuz_st,
+                        horus_status=hs_code,
+                        xml_status="NONE",
+                        total_skus=len(prepared_item_objs),
+                        total_quantity=calc_qty,
+                        total_gross=calc_gross,
+                        total_discount=calc_disc,
+                        total_net=calc_net,
+                        avg_discount_pct=avg_disc,
+                        observations=obs_txt,
+                        created_by_name=f"Horus ({horus_usr})"[:150],
+                        created_at=created_dt,
+                        updated_at=datetime.utcnow(),
+                    )
+                    db.add(new_ord)
+                    db.flush()
+
+                    for it_obj in prepared_item_objs:
+                        it_obj.order_id = new_ord.id
+                        db.add(it_obj)
+
+                    log_msg = (
+                        f"Pedido de Pendência #{c_ped}"
+                        + (f" (gerado a partir do Pedido #{orig_ped_int})" if orig_ped_int else "")
+                        + f" importado automaticamente do Horus SQL (Status {hs_code}, usuário {horus_usr})."
+                        if origin_type == "HORUS_PENDENCIA"
+                        else f"Pedido #{c_ped} gerado diretamente no Horus (usuário {horus_usr}) sincronizado para o Cronuz (Status {hs_code})."
+                    )
+                    db.add(
+                        HorusPurchaseOrderLog(
+                            order_id=new_ord.id,
+                            action=(
+                                "IMPORTED_HORUS_PENDENCIA"
+                                if origin_type == "HORUS_PENDENCIA"
+                                else "IMPORTED_FROM_HORUS"
+                            ),
+                            old_status=None,
+                            new_status=cronuz_st,
+                            old_horus_status=None,
+                            new_horus_status=hs_code,
+                            details=log_msg,
+                            user_name="Horus Sync",
+                        )
+                    )
+                    imported_count += 1
+
+                if imported_count > 0:
+                    db.commit()
+    except Exception as e:
+        db.rollback()
+        log.warning(f"[HorusPurchases] Aviso ao importar pedidos ativos AB/AP/AE do Horus: {e}")
+
+    return imported_count
+
+
 @router.get("/orders")
 def list_horus_purchase_orders(
     branch_id: Optional[int] = Query(None),
@@ -2868,86 +3316,14 @@ def list_horus_purchase_orders(
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
 
-    # 1. Sincroniza primeiro pedidos em andamento com PEDIDOS_COMPRA no Horus para que pedidos já
-    #    encerrados/finalizados (EE) no Horus mudem imediatamente para Finalizado e saiam da fila ativa!
+    imported_from_horus = 0
     if sync_horus_status:
-        open_orders = (
-            db.query(HorusPurchaseOrder)
-            .filter(
-                HorusPurchaseOrder.company_id == seller_id,
-                HorusPurchaseOrder.horus_status.notin_(["EE", "FE"]),
-                *(
-                    [HorusPurchaseOrder.branch_id == int(branch_id)]
-                    if branch_id is not None
-                    else []
-                ),
-            )
-            .order_by(HorusPurchaseOrder.created_at.desc())
-            .limit(120)
-            .all()
+        imported_from_horus = _sync_and_import_active_horus_orders(
+            db=db,
+            seller_id=seller_id,
+            branch_id=branch_id,
+            max_import_per_branch=120,
         )
-        if open_orders:
-            try:
-                sql_client = HorusSQLClient(db, seller_id)
-                by_pair: Dict[Tuple[int, int], List[HorusPurchaseOrder]] = {}
-                for o in open_orders:
-                    if o.horus_cod_pedido:
-                        by_pair.setdefault((int(o.cod_empresa), int(o.cod_filial)), []).append(o)
-
-                changed_any = False
-                for (emp, fil), o_list in by_pair.items():
-                    peds_in = ", ".join(str(int(o.horus_cod_pedido)) for o in o_list)
-                    st_rows = sql_client.query(
-                        f"""
-                        SELECT
-                            COD_PEDIDO AS cod_pedido,
-                            RTRIM(LTRIM(ISNULL(STATUS_PEDIDO_COMPRA, ''))) AS st,
-                            RTRIM(LTRIM(ISNULL(GERAR_PEND, 'S'))) AS gp
-                        FROM PEDIDOS_COMPRA WITH (NOLOCK)
-                        WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_PEDIDO IN ({peds_in})
-                        """,
-                        (emp, fil),
-                        max_rows=len(o_list) + 5,
-                    )
-                    live_map = {int(r["cod_pedido"]): r for r in (st_rows or [])}
-                    for o in o_list:
-                        lr = live_map.get(int(o.horus_cod_pedido or 0))
-                        if not lr:
-                            continue
-                        live_hs = str(lr.get("st") or "").strip().upper()
-                        live_gp = "N" if str(lr.get("gp") or "S").strip().upper() == "N" else "S"
-                        if getattr(o, "gerar_pendencia", None) != live_gp:
-                            o.gerar_pendencia = live_gp
-                            changed_any = True
-                        if live_hs and live_hs != o.horus_status:
-                            old_hs = o.horus_status
-                            old_st = o.status
-                            if live_hs not in ("EE", "FE", "CA") and o.status in (
-                                "XML_OK",
-                                "XML_DIVERGENT",
-                                "XML_ACCEPTED_DIV",
-                                "XML_REJECTED",
-                            ):
-                                new_st = o.status
-                            else:
-                                new_st = HORUS_TO_CRONUZ_STATUS.get(live_hs, o.status)
-                            o.horus_status = live_hs
-                            o.status = new_st
-                            db.add(HorusPurchaseOrderLog(
-                                order_id=o.id,
-                                action="STATUS_SYNCED_FROM_HORUS",
-                                old_status=old_st,
-                                new_status=new_st,
-                                old_horus_status=old_hs,
-                                new_horus_status=live_hs,
-                                details=f"Status sincronizado automaticamente do Horus SQL ({old_hs} -> {live_hs}).",
-                                user_name="Horus Sync",
-                            ))
-                            changed_any = True
-                if changed_any:
-                    db.commit()
-            except Exception as e:
-                log.debug(f"[HorusPurchases] Aviso ao sincronizar status de pedidos com Horus: {e}")
 
     q_db = db.query(HorusPurchaseOrder).filter(HorusPurchaseOrder.company_id == seller_id)
     if branch_id is not None:
@@ -2955,8 +3331,18 @@ def list_horus_purchase_orders(
 
     st_up = (status or "ACTIVE").strip().upper()
     if st_up == "ACTIVE":
-        # Por padrão exibe apenas pedidos ativos (oculta Finalizados EE/FE e Cancelados CA)
+        # Por padrão exibe todos os pedidos não finalizados (AB, AP, AE — Cronuz + Pendências + Horus)
         q_db = q_db.filter(HorusPurchaseOrder.horus_status.notin_(["EE", "FE", "CA"]))
+    elif st_up == "HORUS_ORIGIN":
+        q_db = q_db.filter(
+            HorusPurchaseOrder.order_origin.in_(["HORUS_PENDENCIA", "HORUS_EXTERNO"]),
+            HorusPurchaseOrder.horus_status.notin_(["EE", "FE", "CA"]),
+        )
+    elif st_up == "HORUS_PENDENCIA":
+        q_db = q_db.filter(
+            HorusPurchaseOrder.order_origin == "HORUS_PENDENCIA",
+            HorusPurchaseOrder.horus_status.notin_(["EE", "FE", "CA"]),
+        )
     elif st_up in ("FINALIZED", "EE"):
         q_db = q_db.filter(HorusPurchaseOrder.horus_status.in_(["EE", "FE"]))
     elif st_up in ("CANCELLED", "CA"):
@@ -2971,8 +3357,10 @@ def list_horus_purchase_orders(
     if search and search.strip():
         term = f"%{search.strip()}%"
         if search.strip().isdigit():
+            num_val = int(search.strip())
             q_db = q_db.filter(
-                (HorusPurchaseOrder.horus_cod_pedido == int(search.strip()))
+                (HorusPurchaseOrder.horus_cod_pedido == num_val)
+                | (HorusPurchaseOrder.horus_cod_pedido_origem == num_val)
                 | (HorusPurchaseOrder.nome_fornecedor.ilike(term))
                 | (HorusPurchaseOrder.cnpj_fornecedor.ilike(term))
                 | (HorusPurchaseOrder.last_nfe_number.ilike(term))
@@ -2983,9 +3371,10 @@ def list_horus_purchase_orders(
                 | (HorusPurchaseOrder.last_nfe_key.ilike(term))
             )
 
-    orders = q_db.order_by(HorusPurchaseOrder.created_at.desc()).limit(limit).all()
+    orders = q_db.order_by(HorusPurchaseOrder.created_at.desc(), HorusPurchaseOrder.id.desc()).limit(limit).all()
 
     return {
+        "imported_from_horus": imported_from_horus,
         "orders": [
             {
                 "id": o.id,
@@ -2999,6 +3388,8 @@ def list_horus_purchase_orders(
                 "nome_fornecedor": o.nome_fornecedor,
                 "email_fornecedor": o.email_fornecedor,
                 "horus_cod_pedido": o.horus_cod_pedido,
+                "horus_cod_pedido_origem": getattr(o, "horus_cod_pedido_origem", None),
+                "order_origin": getattr(o, "order_origin", "CRONUZ") or "CRONUZ",
                 "compra_consig": o.compra_consig,
                 "gerar_pendencia": getattr(o, "gerar_pendencia", "S") or "S",
                 "status": o.status,
@@ -3027,7 +3418,7 @@ def list_horus_purchase_orders(
                 "updated_at": _fmt_dt(o.updated_at),
             }
             for o in orders
-        ]
+        ],
     }
 
 
@@ -3042,10 +3433,19 @@ def list_open_mergeable_orders_for_supplier(
 ):
     """
     Detecta pedidos em aberto (AB), aprovados (AP), aguardando entrega (AE) ou em conferência (AC)
-    do mesmo Fornecedor + Filial que NÃO possuam itens conferidos nem NF vinculada no Horus,
-    permitindo ao comprador escolher acrescentar os novos itens a um pedido existente ou criar novo pedido.
+    do mesmo Fornecedor + Filial (inclusive Pedidos de Pendência ou gerados direto no Horus!)
+    que NÃO possuam itens conferidos nem NF vinculada no Horus, permitindo ao comprador escolher
+    acrescentar os novos itens a um pedido existente ou criar novo pedido.
     """
     seller_id = _resolve_seller_id(current_user, company_id)
+    # Garante que pedidos recém-gerados pelo Horus (ex: pendência) nesta filial já estejam sincronizados
+    _sync_and_import_active_horus_orders(
+        db=db,
+        seller_id=seller_id,
+        branch_id=branch_id,
+        max_import_per_branch=80,
+    )
+
     rows = (
         db.query(HorusPurchaseOrder)
         .filter(
@@ -3072,6 +3472,8 @@ def list_open_mergeable_orders_for_supplier(
         candidates.append({
             "id": o.id,
             "horus_cod_pedido": o.horus_cod_pedido,
+            "horus_cod_pedido_origem": getattr(o, "horus_cod_pedido_origem", None),
+            "order_origin": getattr(o, "order_origin", "CRONUZ") or "CRONUZ",
             "horus_status": live_hs,
             "status_label": HORUS_STATUS_LABELS.get(live_hs, live_hs),
             "compra_consig": o.compra_consig,
@@ -3207,6 +3609,12 @@ def _execute_purchase_order_full_update(
     target_forn = int(new_cod_fornecedor) if new_cod_fornecedor is not None else int(order.cod_fornecedor)
     supplier_changed = (target_grp != int(order.cod_grp_fornecedor)) or (target_forn != int(order.cod_fornecedor))
 
+    is_horus_imported = getattr(order, "order_origin", "CRONUZ") in ("HORUS_PENDENCIA", "HORUS_EXTERNO")
+    existing_cover_by_item = {
+        int(it.cod_item): Decimal(str(it.unit_cover_price or 0))
+        for it in (order.items or [])
+    }
+
     branch = _get_branch_or_404(db, seller_id, int(order.branch_id))
     disc_rows = (
         db.query(HorusSupplierPublisherDiscount)
@@ -3219,11 +3627,6 @@ def _execute_purchase_order_full_update(
         )
         .all()
     )
-    if not disc_rows:
-        raise HTTPException(
-            status_code=400,
-            detail="O fornecedor selecionado não possui descontos por selo/editora configurados nesta filial.",
-        )
     disc_by_ed = {int(d.cod_editora): Decimal(str(d.desconto_percentual or 0)) for d in disc_rows}
 
     merged_qty: Dict[int, int] = {}
@@ -3234,8 +3637,13 @@ def _execute_purchase_order_full_update(
         if inp.discount_pct is not None and not supplier_changed:
             disc_override_by_item[ci] = Decimal(str(inp.discount_pct)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         elif inp.discount_pct is not None and supplier_changed:
-            # Se trocou de fornecedor e o usuário informou explicitamente um desconto, aceita; senão aplica o desconto do novo fornecedor
             disc_override_by_item[ci] = Decimal(str(inp.discount_pct)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    if not disc_rows and (supplier_changed or not is_horus_imported or len(disc_override_by_item) < len(merged_qty)):
+        raise HTTPException(
+            status_code=400,
+            detail="O fornecedor selecionado não possui descontos por selo/editora configurados nesta filial.",
+        )
 
     sql_ro = HorusSQLClient(db, seller_id)
     enriched_items = _enrich_purchase_items_for_branch_and_supplier(
@@ -3250,17 +3658,18 @@ def _execute_purchase_order_full_update(
     if len(enriched_items) != len(merged_qty):
         raise HTTPException(status_code=400, detail="Um ou mais itens não foram encontrados no acervo do Horus.")
 
-    invalid_pub = [x for x in enriched_items if not x["publisher_configured"]]
+    invalid_pub = [
+        x
+        for x in enriched_items
+        if not x["publisher_configured"]
+        and (supplier_changed or not is_horus_imported or int(x["cod_item"]) not in disc_override_by_item)
+    ]
     if invalid_pub:
         sample = ", ".join(f"{x['isbn'] or x['cod_item']} ({x['nome_editora']})" for x in invalid_pub[:4])
         raise HTTPException(
             status_code=400,
             detail=f"Editora(s) sem desconto configurado para este fornecedor nesta filial: {sample}.",
         )
-
-    zero_price = [x for x in enriched_items if float(x["vlr_capa"] or 0) <= 0]
-    if zero_price:
-        raise HTTPException(status_code=400, detail="Existem itens com Preço de Capa R$ 0,00 no Horus.")
 
     prepared_lines = []
     total_qty = 0
@@ -3270,12 +3679,22 @@ def _execute_purchase_order_full_update(
     for x in enriched_items:
         ci = int(x["cod_item"])
         qty = int(x["quantity"])
-        ce = int(x["cod_editora"])
-        disc_pct = disc_override_by_item.get(
-            ci,
-            disc_by_ed[ce].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
-        )
-        cover_dec = Decimal(str(x["vlr_capa"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        ce = int(x["cod_editora"]) if x.get("cod_editora") is not None else None
+        raw_capa = float(x.get("vlr_capa") or 0)
+        if raw_capa <= 0 and ci in existing_cover_by_item and existing_cover_by_item[ci] > 0:
+            cover_dec = existing_cover_by_item[ci].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        elif raw_capa > 0:
+            cover_dec = Decimal(str(raw_capa)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            raise HTTPException(status_code=400, detail="Existem itens com Preço de Capa R$ 0,00 no Horus.")
+
+        if ci in disc_override_by_item:
+            disc_pct = disc_override_by_item[ci]
+        elif ce is not None and ce in disc_by_ed:
+            disc_pct = disc_by_ed[ce].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            disc_pct = Decimal("0.00")
+
         unit_net_dec = (cover_dec * (Decimal("100") - disc_pct) / Decimal("100")).quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )
@@ -3671,6 +4090,8 @@ def get_horus_purchase_order_detail(
             "nome_fornecedor": order.nome_fornecedor,
             "email_fornecedor": order.email_fornecedor,
             "horus_cod_pedido": order.horus_cod_pedido,
+            "horus_cod_pedido_origem": getattr(order, "horus_cod_pedido_origem", None),
+            "order_origin": getattr(order, "order_origin", "CRONUZ") or "CRONUZ",
             "compra_consig": order.compra_consig,
             "gerar_pendencia": getattr(order, "gerar_pendencia", "S") or "S",
             "status": order.status,

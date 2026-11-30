@@ -204,6 +204,8 @@ interface OrderSafetyInfo {
 interface OpenOrderCandidate {
   id: number;
   horus_cod_pedido: number | null;
+  horus_cod_pedido_origem?: number | null;
+  order_origin?: string;
   horus_status: string;
   status_label: string;
   compra_consig: string;
@@ -227,6 +229,8 @@ interface SavedPurchaseOrder {
   nome_fornecedor: string;
   email_fornecedor: string | null;
   horus_cod_pedido: number | null;
+  horus_cod_pedido_origem?: number | null;
+  order_origin?: string;
   compra_consig: string;
   gerar_pendencia?: string;
   status: string;
@@ -756,6 +760,11 @@ export default function HorusDirectComprasPage() {
           const list: SavedPurchaseOrder[] = d.orders || [];
           setOrdersList(list);
           setSelectedOrderIndex((prev) => (list.length === 0 ? 0 : Math.min(prev, list.length - 1)));
+          if (!silent && Number(d.imported_from_horus || 0) > 0) {
+            toast.info(
+              `${d.imported_from_horus} pedido(s) em andamento / pendência importado(s) do Horus!`
+            );
+          }
         }
       } catch {
         if (!silent) toast.error('Erro ao carregar pedidos.');
@@ -2713,6 +2722,7 @@ export default function HorusDirectComprasPage() {
                   <div className="flex flex-wrap items-center gap-1">
                     {[
                       { id: 'ACTIVE', label: 'Em Andamento' },
+                      { id: 'HORUS_ORIGIN', label: 'Pendências / Horus' },
                       { id: 'AB', label: 'Digitação (AB)' },
                       { id: 'AP', label: 'Aprovados (AP)' },
                       { id: 'AE', label: 'Aguard. Entrega (AE)' },
@@ -2814,7 +2824,29 @@ export default function HorusDirectComprasPage() {
                               }`}
                             >
                               <td className="py-1.5 px-2.5 font-mono font-bold text-indigo-700 dark:text-indigo-300">
-                                #{ord.horus_cod_pedido || ord.id}
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <span>#{ord.horus_cod_pedido || ord.id}</span>
+                                  {ord.order_origin === 'HORUS_PENDENCIA' && (
+                                    <span
+                                      className="px-1 py-0.2 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold"
+                                      title={
+                                        ord.horus_cod_pedido_origem
+                                          ? `Pedido de Pendência gerado pelo Horus a partir do Pedido #${ord.horus_cod_pedido_origem}`
+                                          : 'Pedido de Pendência gerado pelo Horus'
+                                      }
+                                    >
+                                      Pend.{ord.horus_cod_pedido_origem ? ` #${ord.horus_cod_pedido_origem}` : ''}
+                                    </span>
+                                  )}
+                                  {ord.order_origin === 'HORUS_EXTERNO' && (
+                                    <span
+                                      className="px-1 py-0.2 rounded bg-sky-100 text-sky-900 border border-sky-300 text-[9px] font-bold"
+                                      title="Pedido gerado diretamente no Horus ERP"
+                                    >
+                                      Horus
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td className="py-1.5 px-2.5 font-mono text-slate-600 dark:text-slate-400">
                                 {formatDateBr(ord.created_at)}
@@ -3019,6 +3051,18 @@ export default function HorusDirectComprasPage() {
                       <span className="font-mono font-bold text-sm text-indigo-700 dark:text-indigo-300">
                         Pedido #{ord.horus_cod_pedido || ord.id}
                       </span>
+
+                      {ord.order_origin === 'HORUS_PENDENCIA' && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                          Pendência Horus
+                          {ord.horus_cod_pedido_origem ? ` (Origem #${ord.horus_cod_pedido_origem})` : ''}
+                        </span>
+                      )}
+                      {ord.order_origin === 'HORUS_EXTERNO' && (
+                        <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-900 border border-sky-300 text-[10px] font-bold">
+                          Gerado no Horus
+                        </span>
+                      )}
 
                       <span className="font-bold text-slate-900 dark:text-white truncate max-w-md">
                         #{displaySupplierCode} — {displaySupplierName}
@@ -4819,6 +4863,16 @@ export default function HorusDirectComprasPage() {
                           <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
                             Pedido #{cand.horus_cod_pedido || cand.id}
                           </span>
+                          {cand.order_origin === 'HORUS_PENDENCIA' && (
+                            <span className="px-1 py-0.2 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold">
+                              Pendência{cand.horus_cod_pedido_origem ? ` #${cand.horus_cod_pedido_origem}` : ''}
+                            </span>
+                          )}
+                          {cand.order_origin === 'HORUS_EXTERNO' && (
+                            <span className="px-1 py-0.2 rounded bg-sky-100 text-sky-900 border border-sky-300 text-[9px] font-bold">
+                              Horus
+                            </span>
+                          )}
                           <span
                             className={`px-1.5 py-0.2 rounded border text-[9px] font-bold ${getHorusStatusBadgeClass(
                               cand.horus_status
