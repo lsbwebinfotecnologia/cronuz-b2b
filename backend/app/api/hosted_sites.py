@@ -410,3 +410,181 @@ def preview_hosted_site(
         media_type=content_type,
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
     )
+
+
+def _get_vmf_logs_paths() -> tuple[Path, Path]:
+    logs_dir = SITES_DIR / "_logs" / "vmf-ferramentas"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    return logs_dir / "cotacoes_disparadas.jsonl", logs_dir / "cotacoes_disparadas.log"
+
+
+@router.get("/public/cotacao-log")
+def get_public_cotacao_logs():
+    """Retorna os logs persistentes de cotações disparadas pelo site VMF Ferramentas."""
+    jsonl_file, _ = _get_vmf_logs_paths()
+    logs = []
+    if jsonl_file.exists():
+        try:
+            import json
+            with open(jsonl_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        logs.append(json.loads(line))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Erro ao ler logs de cotação: {str(exc)}")
+    logs.reverse()
+    return {"total": len(logs), "logs": logs}
+
+
+@router.post("/public/cotacao-log")
+async def post_public_cotacao_log_and_dispatch(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """
+    Recebe a cotação do site VMF Ferramentas, dispara o e-mail oficial via SMTP (Brevo)
+    caso `send_email=True` (ou quando `entrega.sucesso` ainda não foi confirmado)
+    e grava no log persistente em disco.
+    """
+    import json
+    import html as html_lib
+    from app.models.company_settings import CompanySettings
+    from app.core.email import send_smtp_email
+
+    try:
+        entry = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON inválido.")
+
+    protocolo = str(entry.get("id") or f"COT-{datetime.now().year}-{int(datetime.now().timestamp())}")
+    data_hora_br = str(entry.get("data_hora_br") or datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
+    origem = str(entry.get("origem") or "Site VMF Ferramentas")
+    destinatario = str(entry.get("destinatario") or "pedrovieira@vmfferramentas.com").strip()
+    cli = entry.get("cliente") or {}
+    descricao = str(entry.get("descricao") or "").strip()
+    should_send_smtp = bool(entry.get("send_smtp", True))
+
+    ent = entry.get("entrega") or {}
+    smtp_sent = False
+    smtp_msg_id = None
+    smtp_err = None
+
+    if should_send_smtp:
+        settings = (
+            db.query(CompanySettings)
+            .filter(
+                CompanySettings.smtp_host.isnot(None),
+                CompanySettings.smtp_host != "",
+                CompanySettings.smtp_username.isnot(None),
+                CompanySettings.smtp_username != "",
+            )
+            .order_by(CompanySettings.company_id.asc())
+            .first()
+        )
+        if settings and settings.smtp_host and settings.smtp_username:
+            nome = str(cli.get("nome") or "Cliente").strip()
+            empresa = str(cli.get("empresa") or "Não informada").strip()
+            cnpj = str(cli.get("cnpj") or "Não informado").strip()
+            email_cli = str(cli.get("email") or "").strip()
+            telefone = str(cli.get("telefone") or "Não informado").strip()
+            setor = str(cli.get("setor") or "Atendimento Geral").strip()
+
+            subject = f"Nova Cotação VMF [{protocolo}] - {empresa}"
+            html_content = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><title>{html_lib.escape(subject)}</title></head>
+<body style="margin:0;padding:0;background-color:#f4f6fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#0f2042;">
+  <div style="max-width:620px;margin:24px auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+    <div style="background:#091329;padding:20px 24px;color:#ffffff;border-bottom:3px solid #f5a623;">
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#f5a623;font-weight:700;">Solicitação de Cotação • VMF Ferramentas</div>
+      <div style="font-size:18px;font-weight:800;margin-top:4px;">Protocolo {html_lib.escape(protocolo)}</div>
+    </div>
+    <div style="padding:24px;font-size:14px;line-height:1.6;color:#1e293b;">
+      <p style="margin-top:0;">Uma nova solicitação de cotação foi registrada no site <strong>www.vmfferramentas.com</strong>:</p>
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;font-size:13px;">
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;width:160px;"><strong>Protocolo:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;"><strong>{html_lib.escape(protocolo)}</strong></td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>Data / Hora:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">{html_lib.escape(data_hora_br)}</td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>Página de Origem:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">{html_lib.escape(origem)}</td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>Nome do Contato:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">{html_lib.escape(nome)}</td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>Empresa:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;"><strong>{html_lib.escape(empresa)}</strong></td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>CNPJ:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">{html_lib.escape(cnpj)}</td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>E-mail Corporativo:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;"><a href="mailto:{html_lib.escape(email_cli)}" style="color:#2563eb;">{html_lib.escape(email_cli)}</a></td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>Telefone / WhatsApp:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">{html_lib.escape(telefone)}</td></tr>
+        <tr><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;color:#64748b;"><strong>Segmento:</strong></td><td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">{html_lib.escape(setor)}</td></tr>
+      </table>
+      <div style="margin-top:16px;padding:14px 16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;">
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:#475569;margin-bottom:6px;">Itens Solicitados / Mensagem:</div>
+        <div style="white-space:pre-wrap;font-size:14px;color:#0f172a;">{html_lib.escape(descricao)}</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+            try:
+                smtp_msg_id = send_smtp_email(
+                    smtp_host=settings.smtp_host,
+                    smtp_port=settings.smtp_port,
+                    smtp_username=settings.smtp_username,
+                    smtp_password=settings.smtp_password,
+                    smtp_from=settings.smtp_from_email or settings.smtp_username,
+                    to_email=destinatario,
+                    subject=subject,
+                    html_content=html_content,
+                    use_ssl=settings.smtp_use_ssl,
+                    sender_name="VMF Ferramentas - Cotação Online",
+                    reply_to=email_cli if "@" in email_cli else None,
+                )
+                smtp_sent = True
+            except Exception as exc:
+                smtp_err = str(exc)
+
+    if smtp_sent:
+        ent = {
+            "sucesso": True,
+            "status": "ENTREGUE_200_OK",
+            "http_code": 200,
+            "mensagem_servidor": f"Disparo SMTP entregue com sucesso ({smtp_msg_id or 'OK'}).",
+        }
+    elif not ent.get("status"):
+        ent = {
+            "sucesso": False,
+            "status": "FALHA_SMTP",
+            "http_code": 500,
+            "mensagem_servidor": smtp_err or "Servidor SMTP indisponível.",
+        }
+
+    entry["id"] = protocolo
+    entry["data_hora_br"] = data_hora_br
+    entry["origem"] = origem
+    entry["destinatario"] = destinatario
+    entry["entrega"] = ent
+    entry["ip_cliente"] = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "web")
+    entry["servidor_registrado_em"] = datetime.now().isoformat()
+
+    jsonl_file, text_file = _get_vmf_logs_paths()
+    try:
+        with open(jsonl_file, "a", encoding="utf-8") as f_jsonl:
+            f_jsonl.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+        log_line = (
+            f"[{data_hora_br}] "
+            f"PROTOCOLO: {protocolo} | "
+            f"STATUS: {ent.get('status', '')} (HTTP {ent.get('http_code', '')}) | "
+            f"EMPRESA: {cli.get('empresa', '')} ({cli.get('nome', '')}) | "
+            f"EMAIL: {cli.get('email', '')} | "
+            f"TEL: {cli.get('telefone', '')} | "
+            f"ORIGEM: {origem} | "
+            f"MSG_SERVIDOR: {ent.get('mensagem_servidor', '')}\n"
+        )
+        with open(text_file, "a", encoding="utf-8") as f_txt:
+            f_txt.write(log_line)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Erro ao gravar log de auditoria: {str(exc)}")
+
+    return {
+        "saved": True,
+        "protocolo": protocolo,
+        "smtp_sent": smtp_sent,
+        "entrega": ent,
+    }
