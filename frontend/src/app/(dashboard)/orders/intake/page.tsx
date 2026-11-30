@@ -481,14 +481,13 @@ export default function OrderIntakeDeskListPage() {
             <span>Políticas Comerciais da Mesa</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowNewOrderModal(true)}
+          <Link
+            href="/orders/intake/new"
             className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs sm:text-sm font-bold transition shadow-md cursor-pointer flex-1 sm:flex-initial"
           >
             <Plus className="w-4 h-4" />
             <span>Novo Pedido na Mesa</span>
-          </button>
+          </Link>
         </div>
       </div>
 
