@@ -221,6 +221,9 @@ class CompanySettings(Base):
     # ── Alerta Geral de Estoque Baixo (Visualização de Estoque & Orçamento) ──
     stock_alert_threshold             = Column(Integer, default=0, nullable=False, server_default="0")
 
+    # ── Configurações do PDF Catálogo DBM (Rodapé 4 colunas & Cidade) ────────
+    dbm_pdf_catalog_config            = Column(JSON, nullable=True)
+
     # ────────────────────────────────────────────────────────────────────────────
 
     company = relationship("Company")

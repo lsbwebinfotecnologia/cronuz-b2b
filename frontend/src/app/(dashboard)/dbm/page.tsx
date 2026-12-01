@@ -172,6 +172,7 @@ export default function DbmDashboardPage() {
       badgeColor: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950 dark:text-cyan-300',
       actions: [
         { id: 'an-0', name: 'Análise de Vendas - Acumulado', href: '/dbm/reports/sales', badge: 'Gerencial', isAvailable: true },
+        { id: 'an-0b', name: 'Vendas Anuais (Ciclos)', href: '/dbm/reports/annual', badge: 'Ciclos', isAvailable: true },
         { id: 'an-1', name: 'Tops de Venda', isAvailable: false },
         { id: 'an-2', name: 'Evolução de Custo', isAvailable: false },
         { id: 'an-3', name: 'Análise de Margem', isAvailable: false },

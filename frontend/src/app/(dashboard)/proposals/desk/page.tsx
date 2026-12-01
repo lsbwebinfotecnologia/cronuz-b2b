@@ -51,6 +51,10 @@ import {
 } from 'lucide-react';
 import CustomerAutocomplete from '@/components/CustomerAutocomplete';
 import DbmPinnedNavBar from '@/components/DbmPinnedNavBar';
+import DbmCatalogPdfModal, {
+  DbmPdfCatalogConfig,
+  DEFAULT_DBM_PDF_CATALOG_CONFIG,
+} from '@/components/DbmCatalogPdfModal';
 import { getUser, getToken } from '@/lib/auth';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
@@ -322,6 +326,12 @@ export default function ProposalsDeskPage() {
   // ── 3.5 Modal de Documentação Rápida (Guia de Regras da Mesa) ──────────────
   const [isRulesGuideOpen, setIsRulesGuideOpen] = useState<boolean>(false);
 
+  // ── 3.6 Modal e Configurações do PDF Catálogo Editorial (A4) ───────────────
+  const [isCatalogPdfModalOpen, setIsCatalogPdfModalOpen] = useState<boolean>(false);
+  const [pdfCatalogConfig, setPdfCatalogConfig] = useState<DbmPdfCatalogConfig>(
+    DEFAULT_DBM_PDF_CATALOG_CONFIG
+  );
+
   // ── 4. Abas Comerciais de Catálogo ────────────────────────────────────────
   // Ordem oficial: pedido ➔ reposicao ➔ novidades ➔ fundo ➔ ultimo_acerto ➔ consolidado
   const [activeTab, setActiveTab] = useState<DeskTab>('pedido');
@@ -444,6 +454,12 @@ export default function ProposalsDeskPage() {
             const thresh = Math.max(0, Number(data.stock_alert_threshold) || 0);
             setStockAlertThreshold(thresh);
             localStorage.setItem('cronuz_seller_stock_alert_threshold', String(thresh));
+          }
+          if (data && data.dbm_pdf_catalog_config && typeof data.dbm_pdf_catalog_config === 'object') {
+            setPdfCatalogConfig({
+              ...DEFAULT_DBM_PDF_CATALOG_CONFIG,
+              ...data.dbm_pdf_catalog_config,
+            });
           }
         })
         .catch(() => {});
@@ -2340,6 +2356,31 @@ export default function ProposalsDeskPage() {
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
             <span>Importar Pedido</span>
             {isIntakeDrawerOpen ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
+          </button>
+
+          {/* Botão Gerar Relatório PDF Catálogo / Apresentação Editorial */}
+          <button
+            type="button"
+            onClick={() => {
+              if (proposalItems.length === 0) {
+                toast.info('Adicione ao menos um livro ao pedido para gerar o PDF Catálogo.');
+                return;
+              }
+              setIsCatalogPdfModalOpen(true);
+            }}
+            title={
+              proposalItems.length > 0
+                ? `Gerar PDF Catálogo A4 com os ${proposalItems.length} títulos do pedido (com ou sem texto introdutório)`
+                : 'Adicione itens no pedido para gerar o PDF Catálogo A4'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-all shadow-sm whitespace-nowrap cursor-pointer ${
+              proposalItems.length > 0
+                ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
+                : 'bg-slate-50 text-slate-400 border-slate-200 dark:bg-slate-900 dark:text-slate-600 dark:border-slate-800'
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5 shrink-0" />
+            <span>PDF Catálogo</span>
           </button>
 
           {/* Seletor de Status Customizável */}
@@ -4616,6 +4657,82 @@ export default function ProposalsDeskPage() {
                 </div>
               </div>
 
+              {/* Seção 1.5: Configurações do Rodapé & Cabeçalho do PDF Catálogo A4 */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <FileText className="h-3.5 w-3.5 text-rose-600" />
+                    Relatório PDF Catálogo (Rodapé A4 em 4 Colunas & Cabeçalho)
+                  </span>
+                  <span className="text-xs text-slate-500">Salvo para toda a editora</span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Site (Coluna 1 do Rodapé)
+                    </label>
+                    <input
+                      type="text"
+                      value={pdfCatalogConfig.website}
+                      onChange={(e) =>
+                        setPdfCatalogConfig((prev) => ({ ...prev, website: e.target.value }))
+                      }
+                      placeholder="Ex: www.editoraolhares.com.br"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      E-mail (Coluna 2 do Rodapé)
+                    </label>
+                    <input
+                      type="email"
+                      value={pdfCatalogConfig.email}
+                      onChange={(e) =>
+                        setPdfCatalogConfig((prev) => ({ ...prev, email: e.target.value }))
+                      }
+                      placeholder="Ex: comercial@editoraolhares.com.br"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Telefone (Coluna 3 do Rodapé)
+                    </label>
+                    <input
+                      type="text"
+                      value={pdfCatalogConfig.phone}
+                      onChange={(e) =>
+                        setPdfCatalogConfig((prev) => ({ ...prev, phone: e.target.value }))
+                      }
+                      placeholder="Ex: (11) 3032-1234"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Cidade (Data no Cabeçalho)
+                    </label>
+                    <input
+                      type="text"
+                      value={pdfCatalogConfig.city}
+                      onChange={(e) =>
+                        setPdfCatalogConfig((prev) => ({ ...prev, city: e.target.value }))
+                      }
+                      placeholder="Ex: São Paulo"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  A Coluna 4 do rodapé exibe automaticamente a paginação <strong>Página X de Y</strong> alinhada à direita da folha A4.
+                </p>
+              </div>
+
               {/* Seção 2: Personalização dos Status da Proposta */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -4718,7 +4835,10 @@ export default function ProposalsDeskPage() {
                           'Content-Type': 'application/json',
                           Authorization: `Bearer ${token}`,
                         },
-                        body: JSON.stringify({ stock_alert_threshold: Number(stockAlertThreshold || 0) }),
+                        body: JSON.stringify({
+                          stock_alert_threshold: Number(stockAlertThreshold || 0),
+                          dbm_pdf_catalog_config: pdfCatalogConfig,
+                        }),
                       }).catch(() => {});
                     }
                     if (customer?.id) {
@@ -5016,6 +5136,49 @@ export default function ProposalsDeskPage() {
           </div>
         </div>
       )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* 8. MODAL DE GERAÇÃO DE PDF CATÁLOGO EDITORIAL A4                    */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      <DbmCatalogPdfModal
+        isOpen={isCatalogPdfModalOpen}
+        onClose={() => setIsCatalogPdfModalOpen(false)}
+        onOpenSettings={() => {
+          setTempStatuses([...availableStatuses]);
+          setSaveSuccessMessage(null);
+          setIsConfigModalOpen(true);
+        }}
+        customerName={customer?.name || ''}
+        proposalSubject={proposalSubject || ''}
+        items={proposalItems.map((it) => ({
+          isbn: it.isbn,
+          title: it.title,
+          coverPrice: it.coverPrice,
+          approvedQty: it.approvedQty,
+          discountPercent: it.discountPercent,
+        }))}
+        pdfConfig={pdfCatalogConfig}
+        onSaveDefaultIntro={async (htmlVal) => {
+          const updatedCfg: DbmPdfCatalogConfig = {
+            ...pdfCatalogConfig,
+            default_intro_html: htmlVal,
+          };
+          setPdfCatalogConfig(updatedCfg);
+          const u = getUser();
+          const cid = u?.company_id;
+          const token = getToken();
+          if (cid && token) {
+            await fetch(`${API_URL}/companies/${cid}/settings`, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ dbm_pdf_catalog_config: updatedCfg }),
+            });
+          }
+        }}
+      />
 
     </div>
   );
