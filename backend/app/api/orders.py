@@ -122,20 +122,23 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
         )
 
         if not order_res or order_res.get("error"):
-            err_msg = order_res.get("msg") if order_res else "Resposta sem dados do Hórus"
-            log_err = OrderLog(order_id=order.id, old_status=order.status, new_status=order.status, note=f"Hórus recusou envio: {err_msg}")
+            raw_err = order_res.get("msg") if order_res else "Resposta sem dados do Hórus"
+            clean_horus_msg = raw_err.split(" [Enviado:")[0].strip() if isinstance(raw_err, str) else str(raw_err)
+            log_err = OrderLog(order_id=order.id, old_status=order.status, new_status=order.status, note=f"Hórus recusou envio: {clean_horus_msg}")
             db.add(log_err)
             db.commit()
             return {
                 "success": False,
                 "is_horus": True,
                 "reason": "horus_rejected",
-                "detail": err_msg
+                "detail": clean_horus_msg,
+                "horus_raw_detail": raw_err,
+                "horus_response": order_res.get("response") if isinstance(order_res, dict) else None
             }
 
         horus_ped_venda = order_res.get("COD_PED_VENDA")
         if not horus_ped_venda:
-            err_msg = "Hórus não retornou o COD_PED_VENDA."
+            err_msg = "Hórus não retornou o número do pedido (COD_PED_VENDA)."
             log_err = OrderLog(order_id=order.id, old_status=order.status, new_status=order.status, note=err_msg)
             db.add(log_err)
             db.commit()
@@ -149,6 +152,8 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
         # Envia os itens
         items = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
         items_sent = 0
+        items_skipped_policy = 0
+        items_rejected_horus = []
         is_bookinfo_post_conference = (
             order.origin == "bookinfo"
             and getattr(settings, "bookinfo_analysis_timing", "BEFORE_CONFERENCE") == "AFTER_CONFERENCE"
@@ -170,12 +175,15 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
                 # pois a definição final de atendimento ocorrerá no retorno da conferência física do Hórus.
                 qty_to_send = it.quantity_requested if (it.quantity_requested and it.quantity_requested > 0) else (it.quantity or 0)
                 if not qty_to_send or qty_to_send <= 0:
+                    items_skipped_policy += 1
                     continue
             else:
                 # No fluxo Pré-Conferência (ou demais origens), envia apenas itens aprovados / com saldo
                 if not it.quantity or it.quantity <= 0:
+                    items_skipped_policy += 1
                     continue
                 if it.partner_situation and it.partner_situation.lower() in cut_situations:
+                    items_skipped_policy += 1
                     continue
                 qty_to_send = it.quantity
 
@@ -186,6 +194,7 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
                     isbn_or_sku = prod.ean_gtin or prod.sku
 
             if not isbn_or_sku:
+                items_skipped_policy += 1
                 continue
 
             # Na integração Bookinfo, não enviamos VLR_LIQUIDO (o Hórus ERP calcula preços e descontos comerciais do cliente)
@@ -211,32 +220,56 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
                     price=item_price
                 )
                 if res_item and isinstance(res_item, list) and len(res_item) > 0 and res_item[0].get("Falha"):
-                    print(f"[send_order_to_horus] Aviso item {isbn_or_sku} rejeitado pelo Hórus: {res_item[0].get('Mensagem')}")
+                    rej_msg = str(res_item[0].get("Mensagem") or "Item rejeitado pela API do Hórus").strip()
+                    print(f"[send_order_to_horus] Aviso item {isbn_or_sku} rejeitado pelo Hórus: {rej_msg}")
+                    items_rejected_horus.append({
+                        "isbn": isbn_or_sku,
+                        "title": it.name or "",
+                        "qty": qty_to_send,
+                        "horus_message": rej_msg
+                    })
                     continue
                 items_sent += 1
             except Exception as item_err:
                 print(f"[send_order_to_horus] Exceção ao enviar item {isbn_or_sku} ao Hórus: {item_err}")
-                if not is_bookinfo_post_conference:
+                items_rejected_horus.append({
+                    "isbn": isbn_or_sku,
+                    "title": it.name or "",
+                    "qty": qty_to_send,
+                    "horus_message": str(item_err)
+                })
+                if not is_bookinfo_post_conference and order.origin != "intake_desk":
                     raise
 
         if items_sent == 0:
+            rej_summary = ""
+            if items_rejected_horus:
+                rej_summary = f" Último retorno do Hórus: {items_rejected_horus[0]['isbn']} — {items_rejected_horus[0]['horus_message']}"
             return {
                 "success": False,
                 "is_horus": True,
                 "reason": "no_active_items",
-                "detail": "Nenhum item com quantidade válida pôde ser inserido no ERP Hórus."
+                "horus_id": str(horus_ped_venda).strip(),
+                "items_sent": 0,
+                "items_skipped_policy": items_skipped_policy,
+                "items_rejected_horus": items_rejected_horus,
+                "detail": f"Nenhum item pôde ser inserido no pedido #{horus_ped_venda} do ERP Hórus.{rej_summary}"
             }
 
         # Atualiza status do pedido no Horus
+        alt_status_msg = ""
         try:
-            await horus_client.alt_status_pedido(
+            alt_res = await horus_client.alt_status_pedido(
                 id_doc=customer.document,
                 id_guid=customer.id_guid,
                 cnpj_destino=company.document,
                 cod_pedido_origem=cod_origem
             )
+            if isinstance(alt_res, list) and len(alt_res) > 0 and isinstance(alt_res[0], dict):
+                alt_status_msg = str(alt_res[0].get("Mensagem") or alt_res[0].get("STATUS_PEDIDO_VENDA") or "").strip()
         except Exception as e:
             print(f"Aviso ao chamar AltStatus_Pedido: {e}")
+            alt_status_msg = f"Aviso AltStatus_Pedido: {e}"
 
         old_status = order.status
         order.horus_pedido_venda = str(horus_ped_venda).strip()
@@ -245,7 +278,13 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
         else:
             new_status = "SENT_TO_HORUS"
         order.status = new_status
-        log_horus = OrderLog(order_id=order.id, old_status=old_status, new_status=new_status, note=f"Integrado ao Hórus: #{horus_ped_venda} ({items_sent} itens enviados)")
+        rej_note = f", {len(items_rejected_horus)} rejeitado(s) pelo Hórus" if items_rejected_horus else ""
+        log_horus = OrderLog(
+            order_id=order.id,
+            old_status=old_status,
+            new_status=new_status,
+            note=f"Integrado ao Hórus: #{horus_ped_venda} ({items_sent} itens enviados, {items_skipped_policy} cortados pela política{rej_note})"
+        )
         db.add(log_horus)
         db.commit()
 
@@ -253,7 +292,11 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
             "success": True,
             "is_horus": True,
             "horus_id": order.horus_pedido_venda,
-            "detail": f"Pedido enviado com sucesso ao Hórus (#{horus_ped_venda})"
+            "items_sent": items_sent,
+            "items_skipped_policy": items_skipped_policy,
+            "items_rejected_horus": items_rejected_horus,
+            "alt_status_message": alt_status_msg,
+            "detail": f"Pedido integrado ao Hórus ERP com sucesso (#{horus_ped_venda}). {items_sent} item(ns) aceito(s)."
         }
     except Exception as e:
         err_msg = str(e)

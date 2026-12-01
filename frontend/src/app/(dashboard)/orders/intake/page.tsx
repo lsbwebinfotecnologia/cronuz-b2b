@@ -923,10 +923,16 @@ export default function OrderIntakeDeskListPage() {
                       Cliente Solicitante *
                     </label>
                     <CustomerAutocomplete
+                      enableHorusGuidSync
                       value={selectedCustomerId}
                       onChange={(id, cust) => {
                         setSelectedCustomerId(id);
                         setSelectedCustomer(cust);
+                      }}
+                      onCustomerUpdated={(updated) => {
+                        if (String(updated.id) === String(selectedCustomerId)) {
+                          setSelectedCustomer(updated);
+                        }
                       }}
                     />
                   </div>

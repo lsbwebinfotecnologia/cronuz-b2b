@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { Search, ChevronDown, Check, X, Loader2 } from 'lucide-react';
+import { Search, ChevronDown, Check, X, Loader2, RefreshCw } from 'lucide-react';
 import { getToken } from '@/lib/auth';
 import { toast } from 'sonner';
 
@@ -10,6 +10,7 @@ interface Customer {
   name: string;
   document?: string;
   corporate_name?: string;
+  id_guid?: string;
   [key: string]: any;
 }
 
@@ -20,15 +21,27 @@ interface CustomerAutocompleteProps {
   className?: string;
   placeholder?: string;
   compact?: boolean;
+  enableHorusGuidSync?: boolean;
+  onCustomerUpdated?: (customer: Customer) => void;
 }
 
-export default function CustomerAutocomplete({ value, onChange, required = false, className = "", placeholder = "Buscar cliente...", compact = false }: CustomerAutocompleteProps) {
+export default function CustomerAutocomplete({
+  value,
+  onChange,
+  required = false,
+  className = "",
+  placeholder = "Buscar cliente...",
+  compact = false,
+  enableHorusGuidSync = false,
+  onCustomerUpdated,
+}: CustomerAutocompleteProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [options, setOptions] = useState<Customer[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
+  const [syncingCustomerId, setSyncingCustomerId] = useState<number | null>(null);
   
   const wrapperRef = useRef<HTMLDivElement>(null);
 
@@ -113,6 +126,54 @@ export default function CustomerAutocomplete({ value, onChange, required = false
     setIsOpen(false);
   };
 
+  const handleSyncHorusGuid = async (e: React.MouseEvent, customer: Customer) => {
+    e.stopPropagation();
+    if (syncingCustomerId !== null) return;
+    setSyncingCustomerId(customer.id);
+    try {
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/orders/intake/customers/${customer.id}/sync-horus-guid`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${getToken()}`,
+          },
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg =
+          typeof data?.detail === 'string'
+            ? data.detail
+            : data?.detail?.message || 'Não foi possível obter o ID_GUID no Hórus.';
+        toast.error(msg);
+        return;
+      }
+
+      const updatedFields = data?.customer || {};
+      const updatedCustomer: Customer = {
+        ...customer,
+        ...updatedFields,
+      };
+
+      setOptions((prev) =>
+        prev.map((opt) => (opt.id === customer.id ? updatedCustomer : opt))
+      );
+
+      if (selectedCustomer?.id === customer.id || String(value) === String(customer.id)) {
+        setSelectedCustomer(updatedCustomer);
+        onChange(updatedCustomer.id.toString(), updatedCustomer);
+      }
+
+      onCustomerUpdated?.(updatedCustomer);
+      toast.success(data?.message || 'ID_GUID sincronizado com o Hórus!');
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao consultar o Hórus.');
+    } finally {
+      setSyncingCustomerId(null);
+    }
+  };
+
   const handleClear = (e: React.MouseEvent) => {
     e.stopPropagation();
     setSelectedCustomer(null);
@@ -162,7 +223,11 @@ export default function CustomerAutocomplete({ value, onChange, required = false
       </div>
 
       {isOpen && (
-        <div className="absolute z-50 w-full mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[300px]">
+        <div
+          className={`absolute z-50 mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[340px] ${
+            enableHorusGuidSync ? 'w-full sm:w-[460px] max-w-[92vw]' : 'w-full'
+          }`}
+        >
           <div className="p-3 border-b border-slate-100 dark:border-slate-800 relative bg-slate-50/50 dark:bg-slate-900/50">
             <Search className="absolute left-6 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
             <input 
@@ -185,23 +250,53 @@ export default function CustomerAutocomplete({ value, onChange, required = false
               <ul className="space-y-1">
                 {options.map((customer) => {
                   const displayCode = customer.horus_cod_cli || customer.horus_cod_fornecedor || customer.id;
+                  const hasGuid = Boolean(customer.id_guid);
+                  const isSyncingThis = syncingCustomerId === customer.id;
                   return (
                     <li 
                       key={customer.id}
                       onClick={() => handleSelect(customer)}
-                      className={`flex items-center justify-between p-3 rounded-lg cursor-pointer transition-colors text-sm
+                      className={`flex items-center justify-between gap-2 p-2.5 rounded-lg cursor-pointer transition-colors text-[13px]
                         ${value == customer.id.toString() 
                           ? 'bg-[var(--color-primary-base)]/10 text-[var(--color-primary-base)] font-medium' 
                           : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                         }`}
                     >
-                      <div className="flex flex-col">
-                        <span>{displayCode} - {customer.name}</span>
+                      <div className="flex flex-col min-w-0 flex-1">
+                        <span className="truncate font-semibold">{displayCode} - {customer.name}</span>
                         {customer.document && (
-                          <span className="text-xs opacity-70 mt-0.5 font-mono">{customer.document}</span>
+                          <span className="text-xs opacity-75 mt-0.5 font-mono truncate">{customer.document}</span>
                         )}
                       </div>
-                      {value == customer.id.toString() && <Check className="w-4 h-4" />}
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {enableHorusGuidSync && (
+                          hasGuid ? (
+                            <span
+                              title={`Habilitado no Hórus B2B (ID_GUID: ${customer.id_guid})`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800 whitespace-nowrap"
+                            >
+                              ✓ ID_GUID
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={syncingCustomerId !== null}
+                              onClick={(e) => handleSyncHorusGuid(e, customer)}
+                              title="Cliente sem ID_GUID — clique para buscar e habilitar agora na API B2B do Hórus"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-600 hover:text-white border border-indigo-200 hover:border-indigo-600 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800 dark:hover:bg-indigo-600 dark:hover:text-white transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            >
+                              {isSyncingThis ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5" />
+                              )}
+                              <span>{isSyncingThis ? 'Buscando...' : 'Buscar ID_GUID'}</span>
+                            </button>
+                          )
+                        )}
+                        {value == customer.id.toString() && <Check className="w-4 h-4 shrink-0" />}
+                      </div>
                     </li>
                   );
                 })}

@@ -182,6 +182,12 @@ const DEFAULT_COLUMN_WIDTHS: Record<string, number> = {
   subtotal: 92,
   consignedQty: 68,
   horusStock: 72,
+  cliVdPeriod: 68,
+  cliAcPeriod: 68,
+  cliTotPeriod: 72,
+  genVd365: 66,
+  genAc365: 66,
+  genTot365: 72,
   action: 148,
 };
 
@@ -198,7 +204,13 @@ type SortKey =
   | 'approvedQty'
   | 'subtotal'
   | 'consignedQty'
-  | 'horusStock';
+  | 'horusStock'
+  | 'cliVdPeriod'
+  | 'cliAcPeriod'
+  | 'cliTotPeriod'
+  | 'genVd365'
+  | 'genAc365'
+  | 'genTot365';
 
 const getB2BDeskStorageKey = () => {
   if (typeof window === 'undefined') return 'cronuz_b2b_order_desk_config';
@@ -251,6 +263,8 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
   const [showIsbnInGrid, setShowIsbnInGrid] = useState<boolean>(true);
   const [showCoverPriceInGrid, setShowCoverPriceInGrid] = useState<boolean>(true);
   const [showDiscountInGrid, setShowDiscountInGrid] = useState<boolean>(true);
+  const [showSalesInGrid, setShowSalesInGrid] = useState<boolean>(true);
+  const [clientSalesDays, setClientSalesDays] = useState<number>(90);
   const [showQuickDiscountInput, setShowQuickDiscountInput] = useState<boolean>(true);
   const [isGridMaximized, setIsGridMaximized] = useState<boolean>(false);
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>(DEFAULT_COLUMN_WIDTHS);
@@ -296,11 +310,28 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
   const [cancelReason, setCancelReason] = useState<string>('');
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
 
+  // Modal de Retorno Claro da API do Hórus (Sucesso ou Recusa)
+  const [horusSendFeedback, setHorusSendFeedback] = useState<{
+    open: boolean;
+    success: boolean;
+    reason?: string;
+    title: string;
+    horusId?: string | null;
+    apiMessage: string;
+    altStatusMessage?: string;
+    hint?: string;
+    rawDetail?: string;
+    itemsSent?: number;
+    itemsSkippedPolicy?: number;
+    itemsRejectedHorus?: Array<{ isbn: string; title?: string; qty: number; horus_message: string }>;
+  } | null>(null);
+
   // ── 7. Loadings Operacionais ───────────────────────────────────────────────
   const [isAnalysing, setIsAnalysing] = useState<boolean>(false);
   const [isAnalysingPost, setIsAnalysingPost] = useState<boolean>(false);
   const [isSendingHorus, setIsSendingHorus] = useState<boolean>(false);
   const [isRefreshingStatus, setIsRefreshingStatus] = useState<boolean>(false);
+  const [isSyncingGuid, setIsSyncingGuid] = useState<boolean>(false);
   const [updatingItem, setUpdatingItem] = useState<number | null>(null);
 
   // Carrega preferências salvas de largura de coluna e visibilidade
@@ -313,6 +344,10 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         if (typeof parsed.showIsbnInGrid === 'boolean') setShowIsbnInGrid(parsed.showIsbnInGrid);
         if (typeof parsed.showCoverPriceInGrid === 'boolean') setShowCoverPriceInGrid(parsed.showCoverPriceInGrid);
         if (typeof parsed.showDiscountInGrid === 'boolean') setShowDiscountInGrid(parsed.showDiscountInGrid);
+        if (typeof parsed.showSalesInGrid === 'boolean') setShowSalesInGrid(parsed.showSalesInGrid);
+        if (typeof parsed.clientSalesDays === 'number' && parsed.clientSalesDays >= 1) {
+          setClientSalesDays(Math.min(365, parsed.clientSalesDays));
+        }
         if (typeof parsed.showQuickDiscountInput === 'boolean') setShowQuickDiscountInput(parsed.showQuickDiscountInput);
         if (parsed.columnWidths && typeof parsed.columnWidths === 'object') {
           setColumnWidths({ ...DEFAULT_COLUMN_WIDTHS, ...parsed.columnWidths });
@@ -328,6 +363,8 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
       showIsbnInGrid: boolean;
       showCoverPriceInGrid: boolean;
       showDiscountInGrid: boolean;
+      showSalesInGrid: boolean;
+      clientSalesDays: number;
       showQuickDiscountInput: boolean;
       columnWidths: Record<string, number>;
     }>) => {
@@ -383,7 +420,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
     toast.success('Larguras originais das colunas restauradas.');
   };
 
-  const handleToggleColumnVisibility = (col: 'isbn' | 'cover' | 'discount') => {
+  const handleToggleColumnVisibility = (col: 'isbn' | 'cover' | 'discount' | 'sales') => {
     if (col === 'isbn') {
       const next = !showIsbnInGrid;
       setShowIsbnInGrid(next);
@@ -396,6 +433,10 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
       const next = !showDiscountInGrid;
       setShowDiscountInGrid(next);
       saveDeskConfig({ showDiscountInGrid: next });
+    } else if (col === 'sales') {
+      const next = !showSalesInGrid;
+      setShowSalesInGrid(next);
+      saveDeskConfig({ showSalesInGrid: next });
     }
   };
 
@@ -409,7 +450,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
   };
 
   const fetchOrderDetails = useCallback(
-    async (targetOrderId?: number | null, isSilent = false) => {
+    async (targetOrderId?: number | null, isSilent = false, overrideDays?: number) => {
       const oid = targetOrderId ?? currentOrderId;
       if (!oid) {
         setLoading(false);
@@ -418,47 +459,91 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
       if (!isSilent) setLoading(true);
       try {
         const token = getToken();
-        const res = await fetch(`${API}/orders/intake/orders/${oid}`, {
+        const daysParam = Math.max(1, Math.min(365, Number(overrideDays ?? clientSalesDays) || 90));
+        const res = await fetch(`${API}/orders/intake/orders/${oid}?sales_days=${daysParam}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error('Falha ao carregar detalhes do pedido na Mesa.');
         const data = await res.json();
         setOrderData(data);
-        setEditableNotes(data._internal?.notes || '');
-        setEditableRef(data._internal?.customer_order_ref || '');
-        setTypeOrder((data._internal?.type_order || 'V').toUpperCase() === 'C' ? 'C' : 'V');
-        if (data._internal?.customer_id) {
-          setSelectedCustomerId(data._internal.customer_id);
+        const ordInt = data.order_internal || data._internal || {};
+        setEditableNotes(ordInt.notes || '');
+        setEditableRef(ordInt.customer_order_ref || '');
+        setTypeOrder((ordInt.type_order || 'V').toUpperCase() === 'C' ? 'C' : 'V');
+        if (data.customer?.id) {
+          setSelectedCustomerId(data.customer.id);
         }
         if (data.policies) setPolicies(data.policies);
 
-        if (data.itens && data.itens.length > 0) {
-          const preAnalysed = data.itens.map((it: any) => ({
-            item_id: it.id,
-            isbn: it.isbn,
-            Reference: it.referencia,
-            horus_code: it.sku,
-            title: it.titulo,
-            author: it.autor,
-            publisher: it.editora,
-            requested_qty: it.quantidade,
-            approved_qty:
-              it.quantidade_aprovada !== null && it.quantidade_aprovada !== undefined
-                ? it.quantidade_aprovada
-                : it.quantidade,
-            horus_stock: it.saldo_horus || 0,
-            consigned_stock: it.saldo_consignado_cliente || 0,
-            price_gross: it.preco_bruto || 0,
-            price_net: it.valor || 0,
-            discount_percent: it.desconto || 0,
-            partner_situation: it.situacao_parceiro || 'reservado_total',
-            manual_override: it.manual_override || false,
-            notes: it.observacao || '',
-          }));
-          setAnalysedItems(preAnalysed);
-          buildSummary(preAnalysed);
-          if (data._internal?.last_analysed_at) {
-            setLastAnalysedAt(new Date(data._internal.last_analysed_at).toLocaleTimeString('pt-BR'));
+        // Unifica itens analisados ou originais (caso ainda não tenha rodado análise Hórus)
+        const rawAnalysed = Array.isArray(ordInt.analysed_items) ? ordInt.analysed_items : [];
+        const rawOriginals = Array.isArray(ordInt.original_items) ? ordInt.original_items : [];
+        const sourceList = rawAnalysed.length > 0 ? rawAnalysed : rawOriginals;
+
+        if (sourceList.length > 0) {
+          const mappedItems = sourceList.map((it: any) => {
+            const sm = it.sales_metrics || {
+              cli_vd_period: 0,
+              cli_ac_period: 0,
+              cli_tot_period: 0,
+              cli_vd_365: 0,
+              cli_ac_365: 0,
+              cli_tot_365: 0,
+              gen_vd_365: 0,
+              gen_ac_365: 0,
+              gen_tot_365: 0,
+            };
+            const isAnalysedShape = 'ean_isbn' in it || 'qty_requested' in it || 'available_qty' in it;
+            if (isAnalysedShape) {
+              return {
+                item_id: it.id,
+                isbn: it.ean_isbn || it.isbn13 || '',
+                horus_code: it.sku || '',
+                title: it.name || '',
+                author: it.author || '',
+                publisher: it.brand || '',
+                requested_qty: Number(it.quantity_requested ?? it.qty_requested ?? 0),
+                approved_qty: Number(it.quantity ?? it.quantity_requested ?? 0),
+                horus_stock: Number(it.available_qty || 0),
+                consigned_stock: Number(it.consigned_balance || 0),
+                price_gross: Number(it.price_gross || 0),
+                price_net: Number(it.unit_price || 0),
+                discount_percent: Number(it.partner_discount || 0),
+                discount_allowed: Number(it.discount_allowed || 0),
+                partner_situation: it.partner_situation || 'reservado_total',
+                manual_override: Boolean(it.sit_manual_change),
+                notes: it.situation_detail || '',
+                analysed_at: it.analysed_at || null,
+                sales_metrics: sm,
+              };
+            }
+            return {
+              item_id: it.id,
+              isbn: it.isbn13 || it.isbn || '',
+              horus_code: '',
+              title: it.titulo || '',
+              author: '',
+              publisher: it.editora || '',
+              requested_qty: Number(it.quantidade || 0),
+              approved_qty: Number(it.quantidadeAprovada ?? it.quantidade ?? 0),
+              horus_stock: 0,
+              consigned_stock: 0,
+              price_gross: Number(it.precoCapa || 0),
+              price_net: Number(it.precoLiquido || 0),
+              discount_percent: Number(it.descontoProposto || 0),
+              discount_allowed: Number(it.descontoAutorizado || 0),
+              partner_situation: it.situacaoAnalise || 'reservado_total',
+              manual_override: false,
+              notes: it.detalheAnalise || 'Aguardando Análise Hórus',
+              analysed_at: null,
+              sales_metrics: sm,
+            };
+          });
+          setAnalysedItems(mappedItems);
+          buildSummary(mappedItems);
+          const latestAnalysed = mappedItems.find((m: any) => m.analysed_at)?.analysed_at;
+          if (latestAnalysed) {
+            setLastAnalysedAt(new Date(latestAnalysed).toLocaleTimeString('pt-BR'));
           }
         } else {
           setAnalysedItems([]);
@@ -470,7 +555,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         if (!isSilent) setLoading(false);
       }
     },
-    [currentOrderId]
+    [currentOrderId, clientSalesDays]
   );
 
   const fetchPoliciesOnly = useCallback(async () => {
@@ -820,12 +905,10 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         throw new Error(err.detail || 'Falha na análise com o Hórus.');
       }
       const data = await res.json();
-      setAnalysedItems(data.items || []);
       setSummary(data.summary || {});
-      if (data.policies) setPolicies(data.policies);
       setLastAnalysedAt(new Date().toLocaleTimeString('pt-BR'));
-      toast.success('Análise de estoque e políticas comerciais concluída!');
-      fetchOrderDetails(currentOrderId, true);
+      toast.success('Análise de estoque e políticas comerciais no Hórus concluída!');
+      await fetchOrderDetails(currentOrderId, true);
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -842,14 +925,106 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Erro ao enviar pedido para o Hórus.');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const det = data?.detail;
+        if (det && typeof det === 'object') {
+          setHorusSendFeedback({
+            open: true,
+            success: false,
+            reason: det.reason,
+            title:
+              det.reason === 'missing_id_guid'
+                ? 'Cliente sem vínculo (ID_GUID) na API B2B do Hórus'
+                : 'A API do Hórus ERP recusou o envio do pedido',
+            horusId: det.horus_id || null,
+            apiMessage: det.message || 'Falha retornada pela API B2B do Hórus ERP.',
+            hint: det.hint,
+            rawDetail: det.horus_raw_detail,
+            itemsSent: det.items_sent ?? 0,
+            itemsSkippedPolicy: det.items_skipped_policy ?? 0,
+            itemsRejectedHorus: det.items_rejected_horus || [],
+          });
+        } else {
+          setHorusSendFeedback({
+            open: true,
+            success: false,
+            title: 'Não foi possível enviar o pedido ao Hórus ERP',
+            apiMessage: typeof det === 'string' ? det : 'Erro inesperado ao comunicar com a API B2B do Hórus.',
+          });
+        }
+        return;
+      }
+
+      setHorusSendFeedback({
+        open: true,
+        success: true,
+        title: `Pedido integrado ao Hórus ERP (#${data.horus_pedido_venda})`,
+        horusId: data.horus_pedido_venda,
+        apiMessage: data.horus_api_message || data.message || `Pedido #${data.horus_pedido_venda} gravado com sucesso.`,
+        altStatusMessage: data.alt_status_message || '',
+        itemsSent: data.items_sent ?? totals.approvedTitles,
+        itemsSkippedPolicy: data.items_skipped_policy ?? totals.cutTitles,
+        itemsRejectedHorus: data.items_rejected_horus || [],
+      });
       toast.success(`Pedido enviado ao Hórus com sucesso! (#${data.horus_pedido_venda})`);
       await fetchOrderDetails(currentOrderId, true);
     } catch (err: any) {
-      toast.error(err.message);
+      setHorusSendFeedback({
+        open: true,
+        success: false,
+        title: 'Falha de comunicação com o servidor / API Hórus',
+        apiMessage: err?.message || 'Verifique a conexão e tente novamente.',
+      });
     } finally {
       setIsSendingHorus(false);
+    }
+  };
+
+  const handleSyncCustomerGuid = async (targetCustomerId?: number | string) => {
+    const custId = Number(targetCustomerId || activeCustomer?.id || selectedCustomerId);
+    if (!custId || isSyncingGuid) return;
+    setIsSyncingGuid(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/orders/intake/customers/${custId}/sync-horus-guid`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg =
+          typeof data?.detail === 'string'
+            ? data.detail
+            : data?.detail?.message || 'Não foi possível buscar o ID_GUID no Hórus.';
+        toast.error(msg);
+        return;
+      }
+
+      const updated = data?.customer || {};
+      setSelectedCustomer((prev: any) => (prev && Number(prev.id) === custId ? { ...prev, ...updated } : prev));
+      setOrderData((prev: any) =>
+        prev?.customer && Number(prev.customer.id) === custId
+          ? {
+              ...prev,
+              customer: {
+                ...prev.customer,
+                ...updated,
+              },
+            }
+          : prev
+      );
+      if (horusSendFeedback?.reason === 'missing_id_guid') {
+        setHorusSendFeedback(null);
+      }
+      toast.success(data?.message || 'ID_GUID do Hórus sincronizado com sucesso!');
+      if (currentOrderId) {
+        await fetchOrderDetails(currentOrderId, true);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro de conexão ao consultar o Hórus.');
+    } finally {
+      setIsSyncingGuid(false);
     }
   };
 
@@ -864,10 +1039,8 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Falha ao confrontar pedido com o Hórus.');
-      setAnalysedItems(data.items || []);
-      setSummary(data.summary || {});
       toast.success(data.message || 'Confronto pós-conferência concluído!');
-      fetchOrderDetails(currentOrderId, true);
+      await fetchOrderDetails(currentOrderId, true);
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -890,36 +1063,47 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
     setUpdatingItem(item.item_id);
     try {
       const token = getToken();
+      const bodyPayload: Record<string, any> = {};
+      if (updates.partner_situation !== undefined) bodyPayload.situation = updates.partner_situation;
+      if (updates.approved_qty !== undefined) bodyPayload.quantity_approved = updates.approved_qty;
+      if (updates.discount_percent !== undefined) bodyPayload.partner_discount = updates.discount_percent;
+
       const res = await fetch(`${API}/orders/intake/orders/${currentOrderId}/items/${item.item_id}/situation`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          partner_situation: updates.partner_situation ?? item.partner_situation,
-          approved_qty: updates.approved_qty !== undefined ? updates.approved_qty : item.approved_qty,
-          discount_percent: updates.discount_percent !== undefined ? updates.discount_percent : item.discount_percent,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
-      if (!res.ok) throw new Error('Falha ao atualizar item.');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || 'Falha ao atualizar item.');
+      }
       const data = await res.json();
+      const updated = data.item || {};
 
       setAnalysedItems((prev) => {
         const next = prev.map((it) => {
           if (it.item_id === item.item_id) {
             return {
               ...it,
-              partner_situation: data.partner_situation,
-              approved_qty: data.approved_qty,
-              discount_percent: data.discount_percent,
-              price_net: data.unit_price,
+              partner_situation: updated.partner_situation ?? it.partner_situation,
+              approved_qty: updated.quantity ?? it.approved_qty,
+              discount_percent: updated.partner_discount ?? it.discount_percent,
+              price_net: updated.unit_price ?? it.price_net,
+              notes: updated.situation_detail ?? it.notes,
               manual_override: true,
             };
           }
           return it;
         });
         buildSummary(next);
+        return next;
+      });
+      setInlineDrafts((prev) => {
+        const next = { ...prev };
+        delete next[item.item_id];
         return next;
       });
       fetchOrderDetails(currentOrderId, true);
@@ -1269,6 +1453,18 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
           return ((a.consigned_stock || 0) - (b.consigned_stock || 0)) * dir;
         case 'horusStock':
           return ((a.horus_stock || 0) - (b.horus_stock || 0)) * dir;
+        case 'cliVdPeriod':
+          return ((a.sales_metrics?.cli_vd_period || 0) - (b.sales_metrics?.cli_vd_period || 0)) * dir;
+        case 'cliAcPeriod':
+          return ((a.sales_metrics?.cli_ac_period || 0) - (b.sales_metrics?.cli_ac_period || 0)) * dir;
+        case 'cliTotPeriod':
+          return ((a.sales_metrics?.cli_tot_period || 0) - (b.sales_metrics?.cli_tot_period || 0)) * dir;
+        case 'genVd365':
+          return ((a.sales_metrics?.gen_vd_365 || 0) - (b.sales_metrics?.gen_vd_365 || 0)) * dir;
+        case 'genAc365':
+          return ((a.sales_metrics?.gen_ac_365 || 0) - (b.sales_metrics?.gen_ac_365 || 0)) * dir;
+        case 'genTot365':
+          return ((a.sales_metrics?.gen_tot_365 || 0) - (b.sales_metrics?.gen_tot_365 || 0)) * dir;
         default:
           return 0;
       }
@@ -1339,6 +1535,12 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         'Qtd. Aprovada (Hórus)': effQty,
         'Estoque Hórus': it.horus_stock,
         'Consignado no Cliente': it.consigned_stock || 0,
+        [`VD Cli (${clientSalesDays}d)`]: it.sales_metrics?.cli_vd_period || 0,
+        [`AC Cli (${clientSalesDays}d)`]: it.sales_metrics?.cli_ac_period || 0,
+        [`TOT Cli (${clientSalesDays}d)`]: it.sales_metrics?.cli_tot_period || 0,
+        'VD Geral (365d)': it.sales_metrics?.gen_vd_365 || 0,
+        'AC Geral (365d)': it.sales_metrics?.gen_ac_365 || 0,
+        'TOT Geral (365d)': it.sales_metrics?.gen_tot_365 || 0,
         'Preço Capa (R$)': Number((it.price_gross || 0).toFixed(2)),
         'Desconto (%)': Number((it.discount_percent || 0).toFixed(2)),
         'Preço Líquido (R$)': Number((it.price_net || 0).toFixed(2)),
@@ -1363,28 +1565,43 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
     );
   }
 
-  const orderInternal = orderData?._internal || {};
+  const orderInternal = orderData?.order_internal || orderData?._internal || {};
   const isSentToHorus = Boolean(orderInternal.horus_pedido_venda);
-  const internalStatus = (orderInternal.internal_status || (currentOrderId ? 'RECEBIDO' : 'NOVO')).toUpperCase();
+  const internalStatus = (orderInternal.status || orderInternal.internal_status || (currentOrderId ? 'RECEBIDO' : 'NOVO')).toUpperCase();
   const isCancelled = internalStatus === 'CANCELADO' || internalStatus === 'CANCELLED';
-  const isRecebidoOnly = !currentOrderId || (internalStatus === 'RECEBIDO' && !isSentToHorus && !orderInternal.last_analysed_at);
+  const isRecebidoOnly = !currentOrderId || Boolean(orderInternal.can_delete);
   const horusStatusRaw = (orderInternal.horus_status || '').toUpperCase().trim();
   const horusStatusInfo = horusStatusRaw ? HORUS_STATUS_LABELS[horusStatusRaw] : null;
-  const fin = orderData?.customer_financial;
+  const fin = orderData?.customer || null;
 
   // Dados consolidados do cliente ativo (vindo do pedido salvo ou do autocomplete recém-selecionado)
-  const activeCustomer = orderData
+  const activeCustomer = orderData?.customer
     ? {
-        id: orderInternal.customer_id,
-        name: orderData.nomeCliente,
-        corporate_name: orderData.nomeCliente,
-        document: orderData.cnpj,
-        horus_cod_cli: orderInternal.customer_horus_code || orderInternal.customer_id_guid || '—',
+        id: orderData.customer.id,
+        name: orderData.customer.name,
+        corporate_name: orderData.customer.name,
+        document: orderData.customer.document,
+        id_guid: orderData.customer.id_guid || null,
+        horus_cod_cli: orderData.customer.horus_cod_cli || '—',
+        credit_limit: Number(orderData.customer.credit_limit || 0),
+        open_debts: Number(orderData.customer.open_debts || 0),
+        available_credit: Number(orderData.customer.available_credit || 0),
+        consignment_status: orderData.customer.consignment_status || 'INACTIVE',
+        consignment_balance_items: Number(orderData.customer.consignment_balance_items || 0),
+        consignment_balance_value: Number(orderData.customer.consignment_balance_value || 0),
       }
     : selectedCustomer;
 
-  const reposicaoSuggestions = suggestions.filter((s) => s.type === 'REPOSICAO');
-  const novidadesSuggestions = suggestions.filter((s) => s.type === 'NOVIDADE');
+  const customerHasIdGuid = Boolean(activeCustomer?.id_guid);
+  const originalItemsList = Array.isArray(orderInternal.original_items) ? orderInternal.original_items : [];
+  const timelineLogs = Array.isArray(orderData?.timeline) ? orderData.timeline : [];
+
+  const reposicaoSuggestions = suggestions.filter(
+    (s) => s.category === 'REPOSICAO_CLIENTE' || s.category === 'REPOSICAO_GIRO' || s.type === 'REPOSICAO'
+  );
+  const novidadesSuggestions = suggestions.filter(
+    (s) => s.category === 'NOVIDADE' || s.type === 'NOVIDADE'
+  );
 
   return (
     <div className="min-h-screen bg-slate-100/70 dark:bg-slate-950 p-2 sm:p-4 space-y-2.5 font-sans">
@@ -1432,10 +1649,16 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
             {!currentOrderId ? (
               <CustomerAutocomplete
                 compact
+                enableHorusGuidSync
                 value={selectedCustomerId}
                 onChange={(id, cust) => {
                   setSelectedCustomerId(id);
                   setSelectedCustomer(cust || null);
+                }}
+                onCustomerUpdated={(updated) => {
+                  if (String(updated.id) === String(selectedCustomerId)) {
+                    setSelectedCustomer(updated);
+                  }
                 }}
                 placeholder="🔍 Selecionar cliente (nome ou CNPJ)..."
               />
@@ -1698,22 +1921,57 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 <Scale className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
                 <span className="text-xs font-bold uppercase text-indigo-900 dark:text-indigo-300">Crédito Disp.:</span>
                 <span className="font-bold text-indigo-950 dark:text-white font-mono">
-                  {Number(fin?.credit_limit?.available ?? selectedCustomer?.credit_limit ?? 0).toLocaleString('pt-BR', {
+                  {Number(activeCustomer?.available_credit ?? activeCustomer?.credit_limit ?? 0).toLocaleString('pt-BR', {
                     style: 'currency',
                     currency: 'BRL',
                   })}
                 </span>
                 <span
                   className={`text-xs font-black px-1.5 rounded ${
-                    (fin?.overdue_invoices?.count || 0) > 0
-                      ? 'bg-rose-500 text-white'
+                    Number(activeCustomer?.open_debts || 0) > 0
+                      ? 'bg-amber-500 text-white'
                       : 'bg-emerald-500 text-white'
                   }`}
                 >
-                  {(fin?.overdue_invoices?.count || 0) > 0
-                    ? `${fin.overdue_invoices.count} VENC.`
+                  {Number(activeCustomer?.open_debts || 0) > 0
+                    ? `DÉB. R$ ${Number(activeCustomer.open_debts).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
                     : '✓ EM DIA'}
                 </span>
+              </div>
+
+              {/* Indicador Claro de Vínculo ID_GUID na API B2B do Hórus + Botão Dinâmico de Busca */}
+              <div className="inline-flex items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-xs font-bold ${
+                    customerHasIdGuid
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                      : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
+                  }`}
+                  title={
+                    customerHasIdGuid
+                      ? `Cliente habilitado para API B2B do Hórus (ID_GUID: ${activeCustomer?.id_guid})`
+                      : 'Cliente sem ID_GUID local — clique em Buscar ID_GUID Hórus para habilitar o vínculo B2B'
+                  }
+                >
+                  {customerHasIdGuid ? '✓ Hórus B2B (ID_GUID)' : '⚠ Sem ID_GUID Hórus'}
+                </span>
+
+                {!customerHasIdGuid && activeCustomer?.id && (
+                  <button
+                    type="button"
+                    disabled={isSyncingGuid}
+                    onClick={() => handleSyncCustomerGuid(activeCustomer.id)}
+                    title="Consultar API B2B do Hórus pelo CPF/CNPJ do cliente e gravar o ID_GUID automaticamente"
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-2xs transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    {isSyncingGuid ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    <span>{isSyncingGuid ? 'Buscando...' : 'Buscar ID_GUID Hórus'}</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1772,7 +2030,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                   </span>
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 font-mono font-bold text-xs text-indigo-950 dark:text-indigo-200">
                     Total:{' '}
-                    {Number(fin?.credit_limit?.total ?? selectedCustomer?.credit_limit ?? 0).toLocaleString('pt-BR', {
+                    {Number(activeCustomer?.credit_limit ?? 0).toLocaleString('pt-BR', {
                       style: 'currency',
                       currency: 'BRL',
                     })}
@@ -1780,21 +2038,21 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 </div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-sm font-black font-mono text-slate-900 dark:text-white">
-                    {Number(fin?.credit_limit?.available ?? selectedCustomer?.credit_limit ?? 0).toLocaleString('pt-BR', {
+                    {Number(activeCustomer?.available_credit ?? activeCustomer?.credit_limit ?? 0).toLocaleString('pt-BR', {
                       style: 'currency',
                       currency: 'BRL',
                     })}
                   </span>
                   <span
                     className={`text-xs font-mono font-bold ${
-                      (fin?.overdue_invoices?.count || 0) > 0
+                      Number(activeCustomer?.open_debts || 0) > 0
                         ? 'text-rose-600 dark:text-rose-400'
                         : 'text-emerald-600 dark:text-emerald-400'
                     }`}
                   >
-                    {(fin?.overdue_invoices?.count || 0) > 0
-                      ? `${fin.overdue_invoices.count} venc. (R$ ${Number(fin.overdue_invoices.total_amount || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
-                      : 'Sem títulos vencidos'}
+                    {Number(activeCustomer?.open_debts || 0) > 0
+                      ? `Em aberto: R$ ${Number(activeCustomer.open_debts).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                      : 'Sem débitos em aberto'}
                   </span>
                 </div>
               </div>
@@ -1810,18 +2068,18 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                     Consignado no Cliente
                   </span>
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 font-mono font-bold text-xs text-sky-950 dark:text-sky-200">
-                    Teto ISBN: {policies?.max_consign_client_units ?? 10} un
+                    {Number(activeCustomer?.consignment_balance_items || 0)} un • Teto: {policies?.max_consign_client_units ?? 10}
                   </span>
                 </div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-sm font-black font-mono text-slate-900 dark:text-white">
-                    {Number(fin?.consignment?.Remessa || 0).toLocaleString('pt-BR', {
+                    {Number(activeCustomer?.consignment_balance_value || 0).toLocaleString('pt-BR', {
                       style: 'currency',
                       currency: 'BRL',
                     })}
                   </span>
                   <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    Status: {fin?.consignment_status || 'LIBERADO'}
+                    Status: {activeCustomer?.consignment_status === 'ACTIVE' ? 'LIBERADO' : activeCustomer?.consignment_status || '—'}
                   </span>
                 </div>
               </div>
@@ -1874,7 +2132,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 <span className="inline-flex items-center gap-1">
                   <span className="font-bold text-indigo-600 dark:text-indigo-400">💳 Limite Disp.:</span>
                   <span className="font-mono font-bold text-slate-900 dark:text-white">
-                    {Number(fin?.credit_limit?.available ?? 0).toLocaleString('pt-BR', {
+                    {Number(activeCustomer?.available_credit ?? 0).toLocaleString('pt-BR', {
                       style: 'currency',
                       currency: 'BRL',
                     })}
@@ -1884,7 +2142,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 <span className="inline-flex items-center gap-1">
                   <span className="font-bold text-sky-600 dark:text-sky-400">📦 Consignado:</span>
                   <span className="font-mono font-bold text-slate-900 dark:text-white">
-                    {Number(fin?.consignment?.Remessa ?? 0).toLocaleString('pt-BR', {
+                    {Number(activeCustomer?.consignment_balance_value ?? 0).toLocaleString('pt-BR', {
                       style: 'currency',
                       currency: 'BRL',
                     })}
@@ -2145,8 +2403,39 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
             </div>
           </div>
 
-          {/* Direita da Toolbar: Toggles de Colunas (ISBN, Capa, Desconto) + Exportar Excel + Tela Cheia */}
+          {/* Direita da Toolbar: Janela de Vendas + Toggles de Colunas + Exportar Excel + Tela Cheia */}
           <div className="flex flex-wrap items-center gap-2">
+            {/* Parametrização Rápida do Período VD/AC do Cliente */}
+            <div
+              className="flex items-center gap-1.5 px-2 py-1 bg-white dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 text-xs shadow-2xs"
+              title="Janela em dias para Venda Direta (VD) e Acerto (AC) deste cliente"
+            >
+              <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="text-xs font-bold uppercase text-slate-500">Período Cli:</span>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={clientSalesDays}
+                onChange={(e) => {
+                  const val = Math.max(1, Math.min(365, parseInt(e.target.value, 10) || 1));
+                  setClientSalesDays(val);
+                  saveDeskConfig({ clientSalesDays: val });
+                }}
+                onBlur={() => {
+                  if (currentOrderId) fetchOrderDetails(currentOrderId, true, clientSalesDays);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && currentOrderId) {
+                    e.currentTarget.blur();
+                    fetchOrderDetails(currentOrderId, true, clientSalesDays);
+                  }
+                }}
+                className="w-12 rounded border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 px-1 py-0.5 text-center text-xs font-bold text-indigo-600 dark:text-indigo-400 font-mono focus:ring-1 focus:ring-indigo-500"
+              />
+              <span className="text-xs text-slate-400">d</span>
+            </div>
+
             <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-2xs text-xs">
               <Columns3 className="h-3.5 w-3.5 text-slate-400 mr-0.5" />
               <span className="text-xs font-bold uppercase text-slate-400 hidden xl:inline mr-1">Colunas:</span>
@@ -2182,6 +2471,18 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 }`}
               >
                 Desconto
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleColumnVisibility('sales')}
+                className={`px-1.5 py-0.5 rounded font-semibold transition-all border cursor-pointer ${
+                  showSalesInGrid
+                    ? 'bg-slate-800 text-white border-slate-800 dark:bg-indigo-600 dark:border-indigo-500'
+                    : 'bg-slate-100 text-slate-400 border-slate-200 dark:bg-slate-900 dark:border-slate-700 line-through'
+                }`}
+                title="Exibir ou ocultar colunas segregadas de Venda Direta (VD), Acerto (AC) e Soma (TOT)"
+              >
+                VD / AC
               </button>
             </div>
 
@@ -2284,12 +2585,12 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
               <Layers className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
               <span>Solicitado vs Atendido (Histórico)</span>
               <span className="px-1.5 py-0.2 rounded-full text-xs font-mono font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
-                {orderData?.itens?.length || 0}
+                {originalItemsList.length}
               </span>
             </button>
 
             {/* 5. Logs & Auditoria */}
-            {orderInternal.logs?.length > 0 && (
+            {timelineLogs.length > 0 && (
               <button
                 type="button"
                 onClick={() => setActiveTab('logs')}
@@ -2300,7 +2601,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 }`}
               >
                 <History className="h-3.5 w-3.5 text-slate-500" />
-                <span>Logs ({orderInternal.logs.length})</span>
+                <span>Logs ({timelineLogs.length})</span>
               </button>
             )}
           </div>
@@ -2525,6 +2826,14 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                   (columnWidths.approvedQty || 72) +
                   (columnWidths.consignedQty || 68) +
                   (columnWidths.horusStock || 72) +
+                  (showSalesInGrid
+                    ? (columnWidths.cliVdPeriod || 68) +
+                      (columnWidths.cliAcPeriod || 68) +
+                      (columnWidths.cliTotPeriod || 72) +
+                      (columnWidths.genVd365 || 66) +
+                      (columnWidths.genAc365 || 66) +
+                      (columnWidths.genTot365 || 72)
+                    : 0) +
                   (columnWidths.action || 148)
                 }px`,
               }}
@@ -2743,6 +3052,113 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                     />
                   </th>
 
+                  {/* Bloco Segregado: Venda Direta (VD), Acerto Consignação (AC) e Soma (TOT) */}
+                  {showSalesInGrid && (
+                    <>
+                      <th
+                        style={{ width: columnWidths.cliVdPeriod }}
+                        onClick={() => handleSortColumn('cliVdPeriod')}
+                        className="group relative py-1.5 px-1 text-center cursor-pointer hover:bg-emerald-100/70 dark:hover:bg-emerald-950/40 select-none border-r border-slate-200/70 dark:border-slate-700/60 bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300"
+                        title={`Venda Direta (VD) deste cliente nos últimos ${clientSalesDays} dias`}
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="truncate">VD({clientSalesDays}d)</span>
+                          {renderSortIcon('cliVdPeriod')}
+                        </div>
+                        <div
+                          onMouseDown={(e) => handleStartColumnResize(e, 'cliVdPeriod')}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-500/60"
+                        />
+                      </th>
+
+                      <th
+                        style={{ width: columnWidths.cliAcPeriod }}
+                        onClick={() => handleSortColumn('cliAcPeriod')}
+                        className="group relative py-1.5 px-1 text-center cursor-pointer hover:bg-sky-100/70 dark:hover:bg-sky-950/40 select-none border-r border-slate-200/70 dark:border-slate-700/60 bg-sky-50/40 dark:bg-sky-950/20 text-sky-800 dark:text-sky-300"
+                        title={`Acerto de Consignação (AC) deste cliente nos últimos ${clientSalesDays} dias`}
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="truncate">AC({clientSalesDays}d)</span>
+                          {renderSortIcon('cliAcPeriod')}
+                        </div>
+                        <div
+                          onMouseDown={(e) => handleStartColumnResize(e, 'cliAcPeriod')}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-500/60"
+                        />
+                      </th>
+
+                      <th
+                        style={{ width: columnWidths.cliTotPeriod }}
+                        onClick={() => handleSortColumn('cliTotPeriod')}
+                        className="group relative py-1.5 px-1 text-center cursor-pointer hover:bg-indigo-100/70 dark:hover:bg-indigo-950/40 select-none border-r border-slate-300 dark:border-slate-600 bg-indigo-50/40 dark:bg-indigo-950/20 text-indigo-800 dark:text-indigo-300"
+                        title={`Total Cliente (VD + AC) nos últimos ${clientSalesDays} dias`}
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="truncate">TOT({clientSalesDays}d)</span>
+                          {renderSortIcon('cliTotPeriod')}
+                        </div>
+                        <div
+                          onMouseDown={(e) => handleStartColumnResize(e, 'cliTotPeriod')}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-500/60"
+                        />
+                      </th>
+
+                      <th
+                        style={{ width: columnWidths.genVd365 }}
+                        onClick={() => handleSortColumn('genVd365')}
+                        className="group relative py-1.5 px-1 text-center cursor-pointer hover:bg-emerald-100/70 dark:hover:bg-emerald-950/40 select-none border-r border-slate-200/70 dark:border-slate-700/60 text-emerald-800 dark:text-emerald-300"
+                        title="Venda Direta Geral da Editora/Distribuidora nos últimos 365 dias (12M)"
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="truncate">VD365</span>
+                          {renderSortIcon('genVd365')}
+                        </div>
+                        <div
+                          onMouseDown={(e) => handleStartColumnResize(e, 'genVd365')}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-500/60"
+                        />
+                      </th>
+
+                      <th
+                        style={{ width: columnWidths.genAc365 }}
+                        onClick={() => handleSortColumn('genAc365')}
+                        className="group relative py-1.5 px-1 text-center cursor-pointer hover:bg-sky-100/70 dark:hover:bg-sky-950/40 select-none border-r border-slate-200/70 dark:border-slate-700/60 text-sky-800 dark:text-sky-300"
+                        title="Acerto de Consignação Geral da Editora/Distribuidora nos últimos 365 dias (12M)"
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="truncate">AC365</span>
+                          {renderSortIcon('genAc365')}
+                        </div>
+                        <div
+                          onMouseDown={(e) => handleStartColumnResize(e, 'genAc365')}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-500/60"
+                        />
+                      </th>
+
+                      <th
+                        style={{ width: columnWidths.genTot365 }}
+                        onClick={() => handleSortColumn('genTot365')}
+                        className="group relative py-1.5 px-1 text-center cursor-pointer hover:bg-slate-200/70 dark:hover:bg-slate-700/70 select-none border-r border-slate-200/70 dark:border-slate-700/60 text-slate-900 dark:text-white"
+                        title="Soma Geral 365 dias (VD365 + AC365) — Passe o mouse na célula para ver também o 365d deste cliente"
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <span className="truncate">TOT365</span>
+                          {renderSortIcon('genTot365')}
+                        </div>
+                        <div
+                          onMouseDown={(e) => handleStartColumnResize(e, 'genTot365')}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-500/60"
+                        />
+                      </th>
+                    </>
+                  )}
+
                   <th style={{ width: columnWidths.action }} className="py-1.5 px-1 text-center">
                     Decisão / Ação
                   </th>
@@ -2751,7 +3167,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-xs font-bold">
                 {filteredAndSortedItems.length === 0 ? (
                   <tr>
-                    <td colSpan={14} className="py-14 text-center text-slate-400 font-sans text-xs">
+                    <td colSpan={20} className="py-14 text-center text-slate-400 font-sans text-xs">
                       {!activeCustomer ? (
                         <span>
                           Selecione um <b>Cliente</b> na barra superior e importe uma planilha Excel, cole um e-mail ou use a <b>Digitação Rápida</b> acima.
@@ -2990,6 +3406,72 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                           </span>
                         </td>
 
+                        {/* Colunas Segregadas: VD (Venda Direta), AC (Acerto Consig.) e TOT (Soma) */}
+                        {showSalesInGrid && (() => {
+                          const sm = item.sales_metrics || {};
+                          const cliVd = Number(sm.cli_vd_period || 0);
+                          const cliAc = Number(sm.cli_ac_period || 0);
+                          const cliTot = Number(sm.cli_tot_period ?? cliVd + cliAc);
+                          const genVd365 = Number(sm.gen_vd_365 || 0);
+                          const genAc365 = Number(sm.gen_ac_365 || 0);
+                          const genTot365 = Number(sm.gen_tot_365 ?? genVd365 + genAc365);
+                          const cliVd365 = Number(sm.cli_vd_365 || 0);
+                          const cliAc365 = Number(sm.cli_ac_365 || 0);
+                          const cliTot365 = Number(sm.cli_tot_365 ?? cliVd365 + cliAc365);
+                          return (
+                            <>
+                              <td
+                                className="py-1 px-1 text-center font-mono text-xs border-r border-slate-100 dark:border-slate-800/60 bg-emerald-50/20 dark:bg-emerald-950/10"
+                                title={`Cliente (${clientSalesDays}d) — Venda Direta: ${cliVd} un`}
+                              >
+                                <span className={cliVd > 0 ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-slate-400'}>
+                                  {cliVd}
+                                </span>
+                              </td>
+                              <td
+                                className="py-1 px-1 text-center font-mono text-xs border-r border-slate-100 dark:border-slate-800/60 bg-sky-50/20 dark:bg-sky-950/10"
+                                title={`Cliente (${clientSalesDays}d) — Acerto Consignação: ${cliAc} un`}
+                              >
+                                <span className={cliAc > 0 ? 'text-sky-700 dark:text-sky-400 font-bold' : 'text-slate-400'}>
+                                  {cliAc}
+                                </span>
+                              </td>
+                              <td
+                                className="py-1 px-1 text-center font-mono text-xs border-r border-slate-200 dark:border-slate-700 bg-indigo-50/25 dark:bg-indigo-950/15"
+                                title={`Cliente (${clientSalesDays}d) — Total: ${cliTot} un (VD: ${cliVd} + AC: ${cliAc})`}
+                              >
+                                <span className={cliTot > 0 ? 'text-indigo-700 dark:text-indigo-300 font-extrabold' : 'text-slate-400'}>
+                                  {cliTot}
+                                </span>
+                              </td>
+                              <td
+                                className="py-1 px-1 text-center font-mono text-xs border-r border-slate-100 dark:border-slate-800/60"
+                                title={`Geral 365d — Venda Direta: ${genVd365} un | Somente este cliente 365d: ${cliVd365} un`}
+                              >
+                                <span className={genVd365 > 0 ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-slate-400'}>
+                                  {genVd365}
+                                </span>
+                              </td>
+                              <td
+                                className="py-1 px-1 text-center font-mono text-xs border-r border-slate-100 dark:border-slate-800/60"
+                                title={`Geral 365d — Acerto Consignação: ${genAc365} un | Somente este cliente 365d: ${cliAc365} un`}
+                              >
+                                <span className={genAc365 > 0 ? 'text-sky-700 dark:text-sky-400 font-bold' : 'text-slate-400'}>
+                                  {genAc365}
+                                </span>
+                              </td>
+                              <td
+                                className="py-1 px-1 text-center font-mono text-xs border-r border-slate-100 dark:border-slate-800/60"
+                                title={`Geral 365d: ${genTot365} un (VD ${genVd365} + AC ${genAc365}) | Este Cliente 365d: ${cliTot365} un (VD ${cliVd365} + AC ${cliAc365})`}
+                              >
+                                <span className={genTot365 > 0 ? 'text-slate-900 dark:text-white font-extrabold' : 'text-slate-400'}>
+                                  {genTot365}
+                                </span>
+                              </td>
+                            </>
+                          );
+                        })()}
+
                         {/* Decisão / Ação */}
                         <td className="py-1 px-1.5 text-center">
                           <div className="flex items-center justify-center gap-1">
@@ -3085,77 +3567,85 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                         </td>
                       </tr>
                     ) : (
-                      (activeTab === 'reposicao' ? reposicaoSuggestions : novidadesSuggestions).map((sug) => (
-                        <tr
-                          key={sug.isbn}
-                          className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                        >
-                          <td className="py-2 px-3 font-sans">
-                            <span
-                              className={`px-2 py-0.5 rounded text-xs font-bold border ${
-                                sug.type === 'REPOSICAO'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
-                                  : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
-                              }`}
-                            >
-                              {sug.badge}
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 font-bold text-slate-800 dark:text-slate-200">{sug.isbn}</td>
-                          <td className="py-2 px-3 font-sans">
-                            <div className="font-bold text-slate-900 dark:text-white text-[13px]">{sug.title}</div>
-                            <div className="text-xs text-slate-500">
-                              {sug.author || '—'} {sug.publisher ? `• ${sug.publisher}` : ''}
-                            </div>
-                          </td>
-                          <td className="py-2 px-3 font-sans text-xs text-slate-600 dark:text-slate-300">
-                            {sug.reason}
-                          </td>
-                          <td className="py-2 px-3 text-center">
-                            <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold">
-                              {sug.horus_stock} un
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 text-right font-bold">
-                            {Number(sug.price_gross || 0).toLocaleString('pt-BR', {
-                              style: 'currency',
-                              currency: 'BRL',
-                            })}
-                          </td>
-                          <td className="py-2 px-3 text-right font-sans">
-                            {!isSentToHorus && !isCancelled && (
-                              <div className="inline-flex items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={sug.horus_stock || 999}
-                                  value={suggestionQtyMap[sug.isbn] || 1}
-                                  onChange={(e) =>
-                                    setSuggestionQtyMap({
-                                      ...suggestionQtyMap,
-                                      [sug.isbn]: Math.max(1, parseInt(e.target.value, 10) || 1),
-                                    })
-                                  }
-                                  className="w-14 px-1.5 py-1 text-center font-mono font-bold text-xs border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => handleAddSuggestionToOrder(sug)}
-                                  disabled={addingSuggestionIsbn === sug.isbn}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-                                >
-                                  {addingSuggestionIsbn === sug.isbn ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Plus className="h-3.5 w-3.5" />
-                                  )}
-                                  <span>Incluir</span>
-                                </button>
+                      (activeTab === 'reposicao' ? reposicaoSuggestions : novidadesSuggestions).map((sug) => {
+                        const isRepos =
+                          sug.category === 'REPOSICAO_CLIENTE' ||
+                          sug.category === 'REPOSICAO_GIRO' ||
+                          sug.type === 'REPOSICAO';
+                        const sugStock = Number(sug.stock_balance ?? sug.horus_stock ?? 0);
+                        const sugPrice = Number(sug.price ?? sug.price_gross ?? 0);
+                        return (
+                          <tr
+                            key={sug.isbn}
+                            className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                          >
+                            <td className="py-2 px-3 font-sans">
+                              <span
+                                className={`px-2 py-0.5 rounded text-xs font-bold border ${
+                                  isRepos
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                                }`}
+                              >
+                                {isRepos ? 'Reposição' : 'Novidade'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-bold text-slate-800 dark:text-slate-200">{sug.isbn}</td>
+                            <td className="py-2 px-3 font-sans">
+                              <div className="font-bold text-slate-900 dark:text-white text-[13px]">{sug.title}</div>
+                              <div className="text-xs text-slate-500">
+                                {sug.brand || sug.publisher || sug.author || '—'}
                               </div>
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                            </td>
+                            <td className="py-2 px-3 font-sans text-xs text-slate-600 dark:text-slate-300">
+                              {sug.reason}
+                            </td>
+                            <td className="py-2 px-3 text-center">
+                              <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold">
+                                {sugStock} un
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-right font-bold">
+                              {sugPrice.toLocaleString('pt-BR', {
+                                style: 'currency',
+                                currency: 'BRL',
+                              })}
+                            </td>
+                            <td className="py-2 px-3 text-right font-sans">
+                              {!isSentToHorus && !isCancelled && (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={sugStock || 999}
+                                    value={suggestionQtyMap[sug.isbn] || sug.suggested_qty || 1}
+                                    onChange={(e) =>
+                                      setSuggestionQtyMap({
+                                        ...suggestionQtyMap,
+                                        [sug.isbn]: Math.max(1, parseInt(e.target.value, 10) || 1),
+                                      })
+                                    }
+                                    className="w-14 px-1.5 py-1 text-center font-mono font-bold text-xs border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-800"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAddSuggestionToOrder(sug)}
+                                    disabled={addingSuggestionIsbn === sug.isbn}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    {addingSuggestionIsbn === sug.isbn ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Plus className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>Incluir</span>
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -3185,13 +3675,16 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                  {(orderData?.itens || []).map((item: any) => {
+                  {originalItemsList.map((item: any) => {
                     const req = Number(item.quantidade || 0);
-                    const app = Number(item.quantidade_aprovada ?? req);
+                    const app = Number(item.quantidadeAprovada ?? req);
                     const diff = Math.max(0, req - app);
+                    const sitKey = item.situacaoAnalise || item.situacao_parceiro || '';
                     return (
                       <tr key={item.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="py-2 px-3 font-bold text-indigo-600 dark:text-indigo-400">{item.isbn}</td>
+                        <td className="py-2 px-3 font-bold text-indigo-600 dark:text-indigo-400">
+                          {item.isbn13 || item.isbn}
+                        </td>
                         <td className="py-2 px-3 font-sans font-bold text-slate-900 dark:text-white">
                           {item.titulo || '—'}
                         </td>
@@ -3208,7 +3701,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                         </td>
                         <td className="py-2 px-3 font-sans">
                           <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                            {SITUATION_LABELS[item.situacao_parceiro] || item.situacao_parceiro}
+                            {SITUATION_LABELS[sitKey] || sitKey || 'Aguardando Análise'}
                           </span>
                         </td>
                       </tr>
@@ -3225,7 +3718,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         {/* ═════════════════════════════════════════════════════════════════ */}
         {activeTab === 'logs' && (
           <div className="p-4 space-y-2">
-            {(orderInternal.logs || []).map((lg: any) => (
+            {timelineLogs.map((lg: any) => (
               <div
                 key={lg.id}
                 className="flex items-center justify-between text-xs p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800"
@@ -3234,7 +3727,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                   <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
                     {lg.old_status || 'INÍCIO'} → {lg.new_status}
                   </span>
-                  <span className="text-slate-600 dark:text-slate-300">{lg.details}</span>
+                  <span className="text-slate-600 dark:text-slate-300">{lg.note || lg.details}</span>
                 </div>
                 <span className="text-slate-400 font-mono">
                   {lg.created_at ? new Date(lg.created_at).toLocaleString('pt-BR') : ''}
@@ -3462,19 +3955,19 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                   <span className="text-slate-400 font-bold uppercase block">Limite Total</span>
                   <span className="text-sm font-black font-mono text-slate-900 dark:text-white">
-                    R$ {Number(fin.credit_limit?.total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                    R$ {Number(activeCustomer?.credit_limit || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
-                  <span className="text-slate-400 font-bold uppercase block">Em Uso</span>
+                  <span className="text-slate-400 font-bold uppercase block">Débitos em Aberto</span>
                   <span className="text-sm font-black font-mono text-amber-600">
-                    R$ {Number(fin.credit_limit?.used || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                    R$ {Number(activeCustomer?.open_debts || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800">
                   <span className="text-emerald-700 dark:text-emerald-400 font-bold uppercase block">Disponível</span>
                   <span className="text-sm font-black font-mono text-emerald-700 dark:text-emerald-300">
-                    R$ {Number(fin.credit_limit?.available || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                    R$ {Number(activeCustomer?.available_credit || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </span>
                 </div>
               </div>
@@ -3625,6 +4118,67 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                 )}
               </div>
 
+              {/* Seção 4: Matriz Fiscal de Vendas & Acertos (CFOP + Opcional COD_PARAM_FISCAL) */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-850/40 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="font-bold text-slate-900 dark:text-slate-100">
+                  4. Matriz Fiscal de Vendas (VD) & Acertos de Consignação (AC) — Padrão CONFAZ + Exceção Hórus
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Por padrão o cálculo utiliza os CFOPs oficiais (SPED/CONFAZ) separando <strong>VD</strong> (Venda Direta) e <strong>AC</strong> (Acerto de Consignação). Caso utilize algum parâmetro fiscal atípico no Hórus, informe opcionalmente o <code>COD_PARAM_FISCAL</code> abaixo.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-bold text-emerald-700 dark:text-emerald-400 block mb-1">
+                      CFOPs de Venda Direta (VD)
+                    </label>
+                    <input
+                      type="text"
+                      value={policies.direct_sale_cfops || ''}
+                      onChange={(e) => setPolicies({ ...policies, direct_sale_cfops: e.target.value })}
+                      placeholder="5101, 5102, 5107, 5108, 6101, 6102..."
+                      className="w-full p-2 font-mono text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-sky-700 dark:text-sky-400 block mb-1">
+                      CFOPs de Acerto Consignação (AC)
+                    </label>
+                    <input
+                      type="text"
+                      value={policies.settlement_cfops || ''}
+                      onChange={(e) => setPolicies({ ...policies, settlement_cfops: e.target.value })}
+                      placeholder="5113, 5114, 5115, 6113, 6114, 6115"
+                      className="w-full p-2 font-mono text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 dark:text-slate-300 block mb-1">
+                      Exceção COD_PARAM_FISCAL — VD (Opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={policies.direct_sale_param_fiscais || ''}
+                      onChange={(e) => setPolicies({ ...policies, direct_sale_param_fiscais: e.target.value })}
+                      placeholder="Ex: 10, 12 (deixe vazio p/ usar apenas CFOP)"
+                      className="w-full p-2 font-mono text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-600 dark:text-slate-300 block mb-1">
+                      Exceção COD_PARAM_FISCAL — AC (Opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={policies.settlement_param_fiscais || ''}
+                      onChange={(e) => setPolicies({ ...policies, settlement_param_fiscais: e.target.value })}
+                      placeholder="Ex: 25, 26 (deixe vazio p/ usar apenas CFOP)"
+                      className="w-full p-2 font-mono text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                </div>
+              </div>
+
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
@@ -3688,6 +4242,160 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                   className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
                 >
                   {isCancelling ? 'Cancelando...' : 'Confirmar Cancelamento'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* MODAL 6: RETORNO CLARO DA API B2B DO HÓRUS ERP                      */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {horusSendFeedback?.open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-xl overflow-hidden shadow-2xl">
+            <div
+              className={`flex justify-between items-center p-4 border-b ${
+                horusSendFeedback.success
+                  ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60'
+                  : 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/60'
+              }`}
+            >
+              <div className="flex items-center gap-2.5">
+                {horusSendFeedback.success ? (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                )}
+                <div>
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block leading-none">
+                    Retorno Oficial da API B2B do Hórus ERP
+                  </span>
+                  <h3 className="font-black text-sm text-slate-900 dark:text-white mt-0.5">
+                    {horusSendFeedback.title}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHorusSendFeedback(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              {/* Mensagem Principal retornada pela API do Hórus */}
+              <div
+                className={`p-3.5 rounded-xl border font-medium leading-relaxed ${
+                  horusSendFeedback.success
+                    ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/50 text-emerald-950 dark:text-emerald-200'
+                    : 'bg-rose-50/40 dark:bg-rose-950/20 border-rose-200 dark:border-rose-800/50 text-rose-950 dark:text-rose-200'
+                }`}
+              >
+                <div className="font-bold uppercase text-xs opacity-70 mb-1">Mensagem do Hórus ERP:</div>
+                <div className="text-[13px] font-bold">{horusSendFeedback.apiMessage}</div>
+                {horusSendFeedback.altStatusMessage && (
+                  <div className="mt-1.5 text-xs opacity-85">
+                    Status ERP: <strong>{horusSendFeedback.altStatusMessage}</strong>
+                  </div>
+                )}
+                {horusSendFeedback.hint && (
+                  <div className="mt-2 pt-2 border-t border-current/15 text-xs">
+                    💡 <strong>Orientação:</strong> {horusSendFeedback.hint}
+                  </div>
+                )}
+              </div>
+
+              {/* Contadores de Transmissão (quando aplicável) */}
+              {(horusSendFeedback.success || (horusSendFeedback.itemsRejectedHorus && horusSendFeedback.itemsRejectedHorus.length > 0)) && (
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="p-2.5 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 text-center">
+                    <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 block">
+                      Aceitos no Hórus
+                    </span>
+                    <span className="text-lg font-black font-mono text-emerald-700 dark:text-emerald-300">
+                      {horusSendFeedback.itemsSent ?? 0}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-center">
+                    <span className="text-xs font-bold text-slate-500 block">Cortados (Política)</span>
+                    <span className="text-lg font-black font-mono text-slate-700 dark:text-slate-200">
+                      {horusSendFeedback.itemsSkippedPolicy ?? 0}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/60 text-center">
+                    <span className="text-xs font-bold text-amber-700 dark:text-amber-400 block">
+                      Rejeitados API Hórus
+                    </span>
+                    <span className="text-lg font-black font-mono text-amber-700 dark:text-amber-300">
+                      {horusSendFeedback.itemsRejectedHorus?.length ?? 0}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Lista de Itens Rejeitados Individualmente pela API Hórus (InsItensPedidoVenda) */}
+              {horusSendFeedback.itemsRejectedHorus && horusSendFeedback.itemsRejectedHorus.length > 0 && (
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800 overflow-hidden">
+                  <div className="px-3 py-2 bg-amber-50 dark:bg-amber-950/40 font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Itens rejeitados durante o envio ao Hórus (InsItensPedidoVenda):</span>
+                  </div>
+                  <div className="max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                    {horusSendFeedback.itemsRejectedHorus.map((rej, i) => (
+                      <div key={`${rej.isbn}-${i}`} className="px-3 py-2 bg-white dark:bg-slate-900 flex flex-col gap-0.5">
+                        <div className="flex items-center justify-between font-mono font-bold text-slate-800 dark:text-slate-200">
+                          <span>{rej.isbn} {rej.title ? `— ${rej.title}` : ''}</span>
+                          <span>Qtd: {rej.qty}</span>
+                        </div>
+                        <div className="text-rose-600 dark:text-rose-400 font-semibold">
+                          Retorno Hórus: {rej.horus_message}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Detalhe Técnico Recolhível (somente se houve erro detalhado) */}
+              {horusSendFeedback.rawDetail && (
+                <details className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-2.5">
+                  <summary className="cursor-pointer font-bold text-slate-500 select-none">
+                    Ver detalhes técnicos do envio (payload Hórus)
+                  </summary>
+                  <pre className="mt-2 whitespace-pre-wrap break-all font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                    {horusSendFeedback.rawDetail}
+                  </pre>
+                </details>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                {!horusSendFeedback.success &&
+                  horusSendFeedback.reason === 'missing_id_guid' &&
+                  activeCustomer?.id && (
+                    <button
+                      type="button"
+                      disabled={isSyncingGuid}
+                      onClick={() => handleSyncCustomerGuid(activeCustomer.id)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      {isSyncingGuid ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-4 h-4" />
+                      )}
+                      <span>{isSyncingGuid ? 'Buscando ID_GUID...' : 'Buscar ID_GUID no Hórus'}</span>
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setHorusSendFeedback(null)}
+                  className="px-5 py-2 rounded-xl bg-slate-900 dark:bg-indigo-600 hover:opacity-90 text-white font-bold cursor-pointer"
+                >
+                  Entendido
                 </button>
               </div>
             </div>

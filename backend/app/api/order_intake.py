@@ -77,6 +77,331 @@ VALID_SITUATIONS = {
 }
 
 
+# ── Matriz Fiscal Oficial do B2B Order Desk (CONFAZ/SPED: VD vs AC + Exceção COD_PARAM_FISCAL) ─
+
+DEFAULT_DIRECT_SALE_CFOPS = (
+    "5101", "5102", "5107", "5108",
+    "6101", "6102", "6107", "6108",
+    "5403", "5405", "6403", "6405",
+    "7101", "7102",
+)
+
+DEFAULT_SETTLEMENT_CFOPS = (
+    "5113", "5114", "5115",
+    "6113", "6114", "6115",
+)
+
+
+def _build_sargable_cfop_in(cfop_codes: List[str]) -> str:
+    """
+    Gera lista SARGable para NFI.COD_NATUREZA no SQL Server cobrindo formatos
+    '5102', '5.102' e '5,102' sem aplicar REPLACE() na coluna (preserva índices).
+    """
+    variants = []
+    seen = set()
+    for raw in cfop_codes:
+        digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+        if len(digits) != 4:
+            continue
+        for fmt in (digits, f"{digits[0]}.{digits[1:]}", f"{digits[0]},{digits[1:]}"):
+            if fmt not in seen:
+                seen.add(fmt)
+                variants.append(f"'{fmt}'")
+    return ", ".join(variants)
+
+
+def _parse_int_codes(raw_str: Optional[str]) -> List[int]:
+    """Extrai códigos inteiros válidos (ex: COD_PARAM_FISCAL) separados por vírgula/espaço."""
+    if not raw_str:
+        return []
+    import re
+    out: List[int] = []
+    seen = set()
+    for tok in re.split(r"[,;\s\n\r]+", str(raw_str).strip()):
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        if digits:
+            val = int(digits)
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
+
+
+def _empty_sales_metric() -> Dict[str, Any]:
+    return {
+        "cli_vd_period": 0,
+        "cli_ac_period": 0,
+        "cli_tot_period": 0,
+        "cli_vd_365": 0,
+        "cli_ac_365": 0,
+        "cli_tot_365": 0,
+        "gen_vd_365": 0,
+        "gen_ac_365": 0,
+        "gen_tot_365": 0,
+        "source": "NONE",
+    }
+
+
+def _enrich_intake_items_sales_metrics(
+    db: Session,
+    company_id: int,
+    customer: Optional[Customer],
+    cmp_settings: Optional[CompanySettings],
+    policies: Dict[str, Any],
+    isbns: List[str],
+    client_sales_days: int = 90,
+) -> tuple[Dict[str, Dict[str, Any]], str]:
+    """
+    Motor Híbrido de Vendas & Acertos do B2B Order Desk (Melhor dos Dois Mundos):
+    - Separa rigorosamente Venda Direta (VD) e Acerto de Consignação (AC), mais Soma (TOT = VD + AC).
+    - Calcula janela do Cliente (client_sales_days) + 365 dias do Cliente + 365 dias GERAL da editora.
+    - Regra Fiscal: Matriz CFOP padronizada (CONFAZ) + suporte opcional a COD_PARAM_FISCAL por seller.
+    - Executa em lote (batch query) no Horus SQL Direct (quando habilitado) com fallback em HorusBISale.
+    """
+    clean_isbns = list({sanitize_isbn(x) for x in isbns if sanitize_isbn(x)})
+    if not clean_isbns:
+        return {}, "NONE"
+
+    vd_cfops = sorted(parse_cfop_list(policies.get("direct_sale_cfops")) or set(DEFAULT_DIRECT_SALE_CFOPS))
+    ac_cfops = sorted(parse_cfop_list(policies.get("settlement_cfops")) or set(DEFAULT_SETTLEMENT_CFOPS))
+    # Garante disjunção estrita: se um CFOP estiver em AC, não entra em VD
+    ac_set = set(ac_cfops)
+    vd_cfops = [c for c in vd_cfops if c not in ac_set]
+
+    vd_params = _parse_int_codes(policies.get("direct_sale_param_fiscais"))
+    ac_params = _parse_int_codes(policies.get("settlement_param_fiscais"))
+    ac_params_set = set(ac_params)
+    vd_params = [p for p in vd_params if p not in ac_params_set]
+
+    metrics_map: Dict[str, Dict[str, Any]] = {k: _empty_sales_metric() for k in clean_isbns}
+    source_used = "NONE"
+
+    # Resolve cod_cli local se disponível
+    cod_cli: Optional[int] = None
+    if customer:
+        raw_cod = getattr(customer, "horus_cod_cli", None) or getattr(customer, "id_doc", None)
+        try:
+            if raw_cod and str(raw_cod).strip().isdigit() and len(str(raw_cod).strip()) < 11:
+                cod_cli = int(str(raw_cod).strip())
+        except Exception:
+            cod_cli = None
+
+    # ── 1. Fonte Primária: Horus SQL Direct em tempo real (Batch SARGable) ───
+    if cmp_settings and getattr(cmp_settings, "horus_sql_enabled", False):
+        try:
+            from app.integrators.horus_sql_client import HorusSQLClient
+            sql_client = HorusSQLClient(db, company_id, pool_slot="intake_sales")
+
+            # Resolve empresa/filial do Seller (se configurado)
+            cod_emp_clause = ""
+            cod_fil_clause = ""
+            if getattr(cmp_settings, "horus_company", None) and str(cmp_settings.horus_company).strip().isdigit():
+                cod_emp_clause = f" AND NFI.COD_EMPRESA = {int(str(cmp_settings.horus_company).strip())}"
+            if getattr(cmp_settings, "horus_branch", None):
+                b_digits = "".join(ch for ch in str(cmp_settings.horus_branch) if ch.isdigit())
+                if b_digits and len(b_digits) < 11:
+                    cod_fil_clause = f" AND NFI.COD_FILIAL = {int(b_digits)}"
+
+            # Se ainda não temos COD_CLI, resolve pelo CNPJ do cliente no SQL Server
+            if not cod_cli and customer and customer.document:
+                cnpj_digits = "".join(ch for ch in str(customer.document) if ch.isdigit())
+                if len(cnpj_digits) >= 11:
+                    try:
+                        cli_rows = sql_client.query(
+                            """
+                            SELECT TOP 1 COD_CLI
+                            FROM CLIENTES WITH (NOLOCK)
+                            WHERE REPLACE(REPLACE(REPLACE(RTRIM(LTRIM(ISNULL(CNPJ_CPF, ''))), '.', ''), '/', ''), '-', '') = %s
+                            """,
+                            (cnpj_digits,),
+                            max_rows=1,
+                        )
+                        if cli_rows and cli_rows[0].get("COD_CLI"):
+                            cod_cli = int(cli_rows[0]["COD_CLI"])
+                    except Exception:
+                        pass
+
+            vd_cfop_in = _build_sargable_cfop_in(vd_cfops)
+            ac_cfop_in = _build_sargable_cfop_in(ac_cfops)
+            all_cfop_in = _build_sargable_cfop_in(vd_cfops + ac_cfops)
+
+            # Predicados combinados (CFOP + opcional COD_PARAM_FISCAL)
+            ac_cond_parts = []
+            if ac_cfop_in:
+                ac_cond_parts.append(f"NFI.COD_NATUREZA IN ({ac_cfop_in})")
+            if ac_params:
+                ac_cond_parts.append(f"NF.COD_PARAM_FISCAL IN ({', '.join(str(x) for x in ac_params)})")
+            ac_cond = "(" + " OR ".join(ac_cond_parts) + ")" if ac_cond_parts else "1=0"
+
+            vd_cond_parts = []
+            if vd_cfop_in:
+                vd_cond_parts.append(f"NFI.COD_NATUREZA IN ({vd_cfop_in})")
+            if vd_params:
+                vd_cond_parts.append(f"NF.COD_PARAM_FISCAL IN ({', '.join(str(x) for x in vd_params)})")
+            vd_cond = "(" + " OR ".join(vd_cond_parts) + ")" if vd_cond_parts else "1=0"
+
+            where_fiscal_parts = []
+            if all_cfop_in:
+                where_fiscal_parts.append(f"NFI.COD_NATUREZA IN ({all_cfop_in})")
+            all_params = sorted(set(vd_params + ac_params))
+            if all_params:
+                where_fiscal_parts.append(f"NF.COD_PARAM_FISCAL IN ({', '.join(str(x) for x in all_params)})")
+            where_fiscal = "(" + " OR ".join(where_fiscal_parts) + ")" if where_fiscal_parts else "1=0"
+
+            days_win = max(1, min(365, int(client_sales_days or 90)))
+            cli_match_expr = f"NF.COD_CLI = {int(cod_cli)}" if cod_cli else "1=0"
+
+            for c_start in range(0, len(clean_isbns), 120):
+                chunk = clean_isbns[c_start:c_start + 120]
+                ph = ", ".join(["%s"] * len(chunk))
+                sql_batch = f"""
+                    SELECT
+                        RTRIM(LTRIM(ISNULL(I.COD_BARRA_ITEM, ''))) AS cod_barra,
+                        RTRIM(LTRIM(ISNULL(I.COD_ISBN_ITEM, ''))) AS cod_isbn,
+                        SUM(CASE WHEN {cli_match_expr} AND NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE()) AND NOT {ac_cond} AND {vd_cond} THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS cli_vd_period,
+                        SUM(CASE WHEN {cli_match_expr} AND NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE()) AND {ac_cond} THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS cli_ac_period,
+                        SUM(CASE WHEN {cli_match_expr} AND NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) AND NOT {ac_cond} AND {vd_cond} THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS cli_vd_365,
+                        SUM(CASE WHEN {cli_match_expr} AND NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) AND {ac_cond} THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS cli_ac_365,
+                        SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) AND NOT {ac_cond} AND {vd_cond} THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_vd_365,
+                        SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) AND {ac_cond} THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_ac_365
+                    FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
+                    INNER JOIN NF_ITENS NFI WITH (NOLOCK)
+                        ON NFI.COD_ITEM = I.COD_ITEM
+                        {cod_emp_clause}
+                        {cod_fil_clause}
+                    INNER JOIN NF_MESTRE NF WITH (NOLOCK)
+                        ON NF.COD_NF = NFI.COD_NF
+                        AND NF.COD_FILIAL = NFI.COD_FILIAL
+                        AND NF.COD_EMPRESA = NFI.COD_EMPRESA
+                    WHERE (I.COD_BARRA_ITEM IN ({ph}) OR I.COD_ISBN_ITEM IN ({ph}))
+                      AND NF.DAT_EMISSAO_NF >= DATEADD(day, -366, GETDATE())
+                      AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN', 'D', 'I')
+                      AND {where_fiscal}
+                    GROUP BY I.COD_BARRA_ITEM, I.COD_ISBN_ITEM
+                """
+                rows = sql_client.query(sql_batch, (days_win, days_win) + tuple(chunk) + tuple(chunk), max_rows=500)
+                source_used = "HORUS_SQL"
+                for r in (rows or []):
+                    b_key = sanitize_isbn(r.get("cod_barra"))
+                    i_key = sanitize_isbn(r.get("cod_isbn"))
+                    target_key = b_key if b_key in metrics_map else (i_key if i_key in metrics_map else "")
+                    if not target_key:
+                        continue
+                    m = metrics_map[target_key]
+                    m["cli_vd_period"] += max(0, int(float(r.get("cli_vd_period") or 0)))
+                    m["cli_ac_period"] += max(0, int(float(r.get("cli_ac_period") or 0)))
+                    m["cli_vd_365"] += max(0, int(float(r.get("cli_vd_365") or 0)))
+                    m["cli_ac_365"] += max(0, int(float(r.get("cli_ac_365") or 0)))
+                    m["gen_vd_365"] += max(0, int(float(r.get("gen_vd_365") or 0)))
+                    m["gen_ac_365"] += max(0, int(float(r.get("gen_ac_365") or 0)))
+                    m["source"] = "HORUS_SQL"
+        except Exception as e:
+            logger.warning(f"[B2B Order Desk] Aviso ao enriquecer vendas VD/AC via Horus SQL: {e}")
+
+    # ── 2. Fallback / Complemento: HorusBISale (PostgreSQL local) ────────────
+    if source_used != "HORUS_SQL":
+        try:
+            now_dt = datetime.utcnow()
+            dt_365 = now_dt - timedelta(days=365)
+            dt_period = now_dt - timedelta(days=max(1, min(365, int(client_sales_days or 90))))
+            all_cfops_set = set(vd_cfops) | set(ac_cfops)
+            vd_set = set(vd_cfops)
+
+            # A) Geral 365 dias (Editora/Distribuidora)
+            gen_rows = db.query(
+                HorusBISale.ean,
+                HorusBISale.cfop,
+                func.sum(HorusBISale.qty_fulfilled).label("qty")
+            ).filter(
+                HorusBISale.company_id == company_id,
+                HorusBISale.ean.in_(clean_isbns),
+                HorusBISale.sale_date >= dt_365,
+                HorusBISale.cfop.in_(list(all_cfops_set)),
+            ).group_by(HorusBISale.ean, HorusBISale.cfop).all()
+
+            if gen_rows:
+                source_used = "HORUS_BI"
+
+            for r in gen_rows:
+                k = sanitize_isbn(r.ean)
+                if k not in metrics_map:
+                    continue
+                cfop_clean = "".join(ch for ch in str(r.cfop or "") if ch.isdigit())
+                qty_val = max(0, int(r.qty or 0))
+                if cfop_clean in ac_set:
+                    metrics_map[k]["gen_ac_365"] += qty_val
+                elif cfop_clean in vd_set:
+                    metrics_map[k]["gen_vd_365"] += qty_val
+                metrics_map[k]["source"] = "HORUS_BI"
+
+            # B) Cliente (365d e Janela Xd)
+            if customer or cod_cli:
+                cust_filters = []
+                if customer:
+                    cust_filters.append(HorusBISale.customer_id == customer.id)
+                if cod_cli:
+                    cust_filters.append(HorusBISale.customer_horus_id == str(cod_cli))
+                cust_cond = or_(*cust_filters) if len(cust_filters) > 1 else cust_filters[0]
+
+                cli_365_rows = db.query(
+                    HorusBISale.ean,
+                    HorusBISale.cfop,
+                    func.sum(HorusBISale.qty_fulfilled).label("qty")
+                ).filter(
+                    HorusBISale.company_id == company_id,
+                    cust_cond,
+                    HorusBISale.ean.in_(clean_isbns),
+                    HorusBISale.sale_date >= dt_365,
+                    HorusBISale.cfop.in_(list(all_cfops_set)),
+                ).group_by(HorusBISale.ean, HorusBISale.cfop).all()
+
+                for r in cli_365_rows:
+                    k = sanitize_isbn(r.ean)
+                    if k not in metrics_map:
+                        continue
+                    cfop_clean = "".join(ch for ch in str(r.cfop or "") if ch.isdigit())
+                    qty_val = max(0, int(r.qty or 0))
+                    if cfop_clean in ac_set:
+                        metrics_map[k]["cli_ac_365"] += qty_val
+                    elif cfop_clean in vd_set:
+                        metrics_map[k]["cli_vd_365"] += qty_val
+                    metrics_map[k]["source"] = "HORUS_BI"
+
+                cli_per_rows = db.query(
+                    HorusBISale.ean,
+                    HorusBISale.cfop,
+                    func.sum(HorusBISale.qty_fulfilled).label("qty")
+                ).filter(
+                    HorusBISale.company_id == company_id,
+                    cust_cond,
+                    HorusBISale.ean.in_(clean_isbns),
+                    HorusBISale.sale_date >= dt_period,
+                    HorusBISale.cfop.in_(list(all_cfops_set)),
+                ).group_by(HorusBISale.ean, HorusBISale.cfop).all()
+
+                for r in cli_per_rows:
+                    k = sanitize_isbn(r.ean)
+                    if k not in metrics_map:
+                        continue
+                    cfop_clean = "".join(ch for ch in str(r.cfop or "") if ch.isdigit())
+                    qty_val = max(0, int(r.qty or 0))
+                    if cfop_clean in ac_set:
+                        metrics_map[k]["cli_ac_period"] += qty_val
+                    elif cfop_clean in vd_set:
+                        metrics_map[k]["cli_vd_period"] += qty_val
+                    metrics_map[k]["source"] = "HORUS_BI"
+        except Exception as e:
+            logger.warning(f"[B2B Order Desk] Aviso ao enriquecer vendas VD/AC via HorusBISale: {e}")
+
+    # Consolida somas TOT = VD + AC
+    for m in metrics_map.values():
+        m["cli_tot_period"] = m["cli_vd_period"] + m["cli_ac_period"]
+        m["cli_tot_365"] = m["cli_vd_365"] + m["cli_ac_365"]
+        m["gen_tot_365"] = m["gen_vd_365"] + m["gen_ac_365"]
+
+    return metrics_map, source_used
+
+
 # ── Helpers de Políticas Comerciais da Mesa ─────────────────────────────────
 
 def _extract_intake_policies(settings: Optional[CompanySettings]) -> Dict[str, Any]:
@@ -106,6 +431,10 @@ def _extract_intake_policies(settings: Optional[CompanySettings]) -> Dict[str, A
         "auto_apply_horus_discount": bool(extra.get("auto_apply_horus_discount", True)),
         "block_exceeded_discount": bool(extra.get("block_exceeded_discount", False)),
         "suggestions_window_days": int(extra.get("suggestions_window_days", 90)),
+        "direct_sale_cfops": str(extra.get("direct_sale_cfops") or ", ".join(DEFAULT_DIRECT_SALE_CFOPS)),
+        "settlement_cfops": str(extra.get("settlement_cfops") or ", ".join(DEFAULT_SETTLEMENT_CFOPS)),
+        "direct_sale_param_fiscais": str(extra.get("direct_sale_param_fiscais") or ""),
+        "settlement_param_fiscais": str(extra.get("settlement_param_fiscais") or ""),
     }
 
 
@@ -169,6 +498,10 @@ class IntakePoliciesPayload(BaseModel):
     auto_apply_horus_discount: bool = True
     block_exceeded_discount: bool = False
     suggestions_window_days: int = 90
+    direct_sale_cfops: Optional[str] = None
+    settlement_cfops: Optional[str] = None
+    direct_sale_param_fiscais: Optional[str] = ""
+    settlement_param_fiscais: Optional[str] = ""
 
 class IntakeOrderItemInput(BaseModel):
     ean: str
@@ -655,13 +988,14 @@ async def create_intake_order(
 @router.get("/orders/{order_id}")
 async def get_intake_order_detail(
     order_id: int,
+    sales_days: int = Query(90, ge=1, le=365, description="Janela em dias para VD/AC/TOT do cliente"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Retorna os detalhes do pedido na Mesa de Pedidos na mesma estrutura da tela
-    de validação de pedidos da Bookinfo, consultando status em tempo real no Hórus
-    e resumo financeiro/consignação do cliente.
+    Retorna os detalhes do pedido no B2B Order Desk consultando status em tempo real no Hórus,
+    resumo financeiro/consignação do cliente e métricas segregadas de vendas (VD, AC e TOT)
+    em lote para a janela configurada e 365 dias (Cliente e Geral).
     """
     local_order = db.query(Order).filter(
         Order.id == order_id,
@@ -677,6 +1011,7 @@ async def get_intake_order_detail(
     cmp_settings = db.query(CompanySettings).filter(
         CompanySettings.company_id == local_order.company_id
     ).first()
+    policies = _extract_intake_policies(cmp_settings)
 
     # Consulta status no Hórus em tempo real se já tiver sido enviado ao ERP
     horus_status = None
@@ -704,6 +1039,18 @@ async def get_intake_order_detail(
 
     all_items_db = db.query(OrderItem).filter(OrderItem.order_id == local_order.id).order_by(OrderItem.id.asc()).all()
 
+    # Enriquecimento em lote de Vendas Diretas (VD), Acertos de Consignação (AC) e Soma (TOT)
+    item_isbns = [it.ean_isbn or it.sku for it in all_items_db if (it.ean_isbn or it.sku)]
+    sales_metrics_map, sales_source = _enrich_intake_items_sales_metrics(
+        db=db,
+        company_id=current_user.company_id,
+        customer=customer,
+        cmp_settings=cmp_settings,
+        policies=policies,
+        isbns=item_isbns,
+        client_sales_days=sales_days,
+    )
+
     analysed_items_list = []
     original_items_list = []
 
@@ -715,6 +1062,8 @@ async def get_intake_order_detail(
         qty_req = int(it.quantity_requested or 0)
         sit = it.partner_situation
         qty_app = 0 if (sit or "").lower() in CUT_SITUATIONS else int(it.quantity if it.quantity is not None else qty_req)
+        isbn_key = sanitize_isbn(it.ean_isbn or it.sku)
+        sm = sales_metrics_map.get(isbn_key) or _empty_sales_metric()
 
         item_dict = {
             "id": it.id,
@@ -739,6 +1088,7 @@ async def get_intake_order_detail(
             "consigned_balance": int(getattr(it, "consigned_balance", 0) or 0),
             "has_erp_registration": bool(getattr(it, "has_erp_registration", True)),
             "analysed_at": it.analysed_at.isoformat() if it.analysed_at else None,
+            "sales_metrics": sm,
         }
 
         if sit is not None:
@@ -760,6 +1110,7 @@ async def get_intake_order_detail(
             "origemItem": it.partner_item_id or "ORIGINAL",
             "situacaoAnalise": sit,
             "detalheAnalise": it.situation_detail,
+            "sales_metrics": sm,
         })
 
     # Observações do pedido
@@ -770,6 +1121,9 @@ async def get_intake_order_detail(
     order_notes = "\n".join(n.message for n in notes_list if n.message)
 
     customer_data = await _get_customer_financial_summary(db, current_user.company_id, customer, cmp_settings) if customer else {}
+    if customer and isinstance(customer_data, dict):
+        customer_data["id_guid"] = getattr(customer, "id_guid", None)
+        customer_data["horus_cod_cli"] = getattr(customer, "horus_cod_cli", None) or getattr(customer, "id_doc", None)
     company_data = {
         "name": company.name if company else "Editora / Distribuidora",
         "document": company.document if company else ""
@@ -797,8 +1151,6 @@ async def get_intake_order_detail(
     else:
         desk_status = "RECEBIDO"
 
-    policies = _extract_intake_policies(cmp_settings)
-
     return {
         "order_internal": {
             "id": local_order.id,
@@ -821,6 +1173,10 @@ async def get_intake_order_detail(
             "can_cancel": desk_status in ("ANALISADO", "SENT_TO_HORUS"),
             "analysed_items": analysed_items_list,
             "original_items": original_items_list,
+            "sales_meta": {
+                "client_sales_days": sales_days,
+                "source": sales_source,
+            },
         },
         "customer": customer_data,
         "company": company_data,
@@ -1529,7 +1885,27 @@ async def send_intake_order_to_horus(
     if not order.validated_items_erp:
         raise HTTPException(
             status_code=400,
-            detail="Execute primeiro a etapa '1. Analisar Itens do Pedido' antes de enviar ao Hórus."
+            detail="Execute primeiro a etapa 'Analisar Hórus' antes de enviar o pedido ao ERP Hórus."
+        )
+
+    # Garante sincronização automática do ID_GUID no Hórus B2B caso o cliente ainda não tenha gravado localmente
+    customer = db.query(Customer).filter(Customer.id == order.customer_id).first()
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == order.company_id).first()
+    if customer and not customer.id_guid and settings and settings.horus_url:
+        try:
+            await _get_horus_customer_context(db, order.company_id, customer.document or "", settings)
+            db.refresh(customer)
+        except Exception as _sync_err:
+            logger.warning(f"[send_intake_order_to_horus] Aviso ao tentar obter ID_GUID automático: {_sync_err}")
+
+    if not customer or not customer.id_guid:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "reason": "missing_id_guid",
+                "message": f"Cliente '{customer.corporate_name or customer.name if customer else 'Desconhecido'}' (CNPJ: {customer.document if customer else '—'}) não possui ID_GUID vinculado na API B2B do Hórus ERP.",
+                "hint": "Verifique se o cliente está cadastrado e liberado para B2B no Hórus ERP e sincronize o cadastro em Clientes antes de reenviar."
+            }
         )
 
     _recalculate_order_totals(order, db)
@@ -1539,13 +1915,35 @@ async def send_intake_order_to_horus(
     if not res.get("success"):
         raise HTTPException(
             status_code=400,
-            detail=res.get("detail") or "Falha ao transmitir pedido para o Hórus ERP."
+            detail={
+                "reason": res.get("reason") or "horus_rejected",
+                "message": res.get("detail") or "A API do Hórus ERP recusou a transmissão do pedido.",
+                "horus_raw_detail": res.get("horus_raw_detail"),
+                "horus_id": res.get("horus_id"),
+                "items_sent": res.get("items_sent", 0),
+                "items_skipped_policy": res.get("items_skipped_policy", 0),
+                "items_rejected_horus": res.get("items_rejected_horus") or [],
+            }
         )
+
+    items_sent = int(res.get("items_sent") or 0)
+    items_skipped = int(res.get("items_skipped_policy") or 0)
+    items_rej = res.get("items_rejected_horus") or []
 
     return {
         "success": True,
         "horus_pedido_venda": order.horus_pedido_venda,
-        "message": f"Pedido enviado ao Hórus com sucesso (#{order.horus_pedido_venda})! Apenas os itens aprovados foram transmitidos."
+        "horus_api_message": res.get("detail") or f"Pedido integrado no Hórus (#{order.horus_pedido_venda}).",
+        "alt_status_message": res.get("alt_status_message") or "",
+        "items_sent": items_sent,
+        "items_skipped_policy": items_skipped,
+        "items_rejected_horus": items_rej,
+        "message": (
+            f"Pedido #{order.horus_pedido_venda} gravado com sucesso na API B2B do Hórus! "
+            f"({items_sent} item(ns) aceito(s)"
+            f"{f', {items_skipped} cortado(s) pela política comercial' if items_skipped else ''}"
+            f"{f', {len(items_rej)} rejeitado(s) pela API do Hórus' if items_rej else ''})"
+        )
     }
 
 
@@ -1862,7 +2260,127 @@ async def get_intake_order_suggestions(
     }
 
 
-# ── 8. Compatibilidade com Endpoints Stateless Legados ───────────────────────
+# ── 8. Sincronização Dinâmica de ID_GUID do Cliente no Hórus B2B ─────────────
+
+@router.post("/customers/{customer_id}/sync-horus-guid")
+async def sync_intake_customer_horus_guid(
+    customer_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Consulta a API B2B do Hórus ERP (Busca_ClienteB2B) pelo CPF/CNPJ do cliente
+    e persiste imediatamente o ID_GUID, ID_DOC, limite de crédito, débitos e status de consignação.
+    Respeita automaticamente a configuração horus_legacy_pagination (OFFSET/LIMIT) do seller.
+    """
+    import re
+    from app.integrators.horus_clients import HorusClients
+    from app.core.utils import parse_horus_price
+
+    if current_user.company_id is None:
+        raise HTTPException(status_code=403, detail="Usuário sem empresa vinculada.")
+
+    customer = db.query(Customer).filter(
+        Customer.id == customer_id,
+        Customer.company_id == current_user.company_id
+    ).first()
+
+    if not customer:
+        raise HTTPException(status_code=404, detail="Cliente não encontrado nesta empresa.")
+
+    clean_doc = re.sub(r"\D", "", str(customer.document or ""))
+    if len(clean_doc) not in (11, 14):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Documento inválido ({customer.document or 'vazio'}) para consulta no Hórus. Informe um CNPJ (14 dígitos) ou CPF (11 dígitos)."
+        )
+
+    company = db.query(Company).filter(Company.id == current_user.company_id).first()
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+
+    if not settings or not settings.horus_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Integração com a API do Hórus ERP não está configurada para esta empresa."
+        )
+
+    cnpj_destino = re.sub(r"\D", "", str((company.document if company and company.document else "") or (settings.horus_branch or "")))
+    if not cnpj_destino:
+        raise HTTPException(
+            status_code=400,
+            detail="CNPJ da empresa (seller) não configurado para consulta B2B no Hórus."
+        )
+
+    try:
+        horus_client = HorusClients(db, current_user.company_id)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Falha ao inicializar cliente Hórus: {e}")
+
+    try:
+        res = await horus_client.get_client(
+            cnpj_destino=cnpj_destino,
+            cnpj_cliente=clean_doc
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Erro ao consultar API do Hórus: {e}")
+    finally:
+        await horus_client.close()
+
+    if not res or res.get("error"):
+        horus_msg = (res.get("msg") if isinstance(res, dict) else None) or "Cliente não localizado na API B2B do Hórus."
+        raise HTTPException(status_code=400, detail=horus_msg)
+
+    h_data = res.get("data") or {}
+    fetched_guid = str(h_data.get("ID_GUID") or "").strip()
+
+    if not fetched_guid:
+        raise HTTPException(
+            status_code=400,
+            detail="Cliente localizado no Hórus, porém sem ID_GUID B2B habilitado. Verifique a liberação B2B no cadastro do cliente no Hórus ERP."
+        )
+
+    customer.id_guid = fetched_guid
+    if company and company.document:
+        customer.id_doc = company.document
+
+    if "LIMITE" in h_data or "LIMITE_CREDITO" in h_data:
+        customer.credit_limit = parse_horus_price(h_data.get("LIMITE") or h_data.get("LIMITE_CREDITO") or "0")
+    if "TOTAL_DEBITOS" in h_data or "SALDO_DEVEDOR" in h_data:
+        customer.open_debts = parse_horus_price(h_data.get("TOTAL_DEBITOS") or h_data.get("SALDO_DEVEDOR") or "0")
+    if "B2B_ACEITA_PED_CONSIG" in h_data:
+        customer.consignment_status = "ACTIVE" if str(h_data.get("B2B_ACEITA_PED_CONSIG")).strip().upper() == "S" else "INACTIVE"
+
+    cod_cli_raw = h_data.get("COD_CLI")
+    if cod_cli_raw is not None and str(cod_cli_raw).strip().isdigit():
+        customer.horus_cod_cli = int(str(cod_cli_raw).strip())
+
+    db.commit()
+    db.refresh(customer)
+
+    credit_limit_val = float(customer.credit_limit or 0.0)
+    open_debts_val = float(customer.open_debts or 0.0)
+    available_credit_val = max(0.0, credit_limit_val - open_debts_val)
+
+    return {
+        "success": True,
+        "message": f"ID_GUID sincronizado com o Hórus com sucesso ({fetched_guid[:12]}...).",
+        "customer": {
+            "id": customer.id,
+            "name": customer.name,
+            "corporate_name": customer.corporate_name,
+            "document": customer.document,
+            "id_guid": customer.id_guid,
+            "id_doc": customer.id_doc,
+            "horus_cod_cli": customer.horus_cod_cli,
+            "credit_limit": credit_limit_val,
+            "open_debts": open_debts_val,
+            "available_credit": available_credit_val,
+            "consignment_status": customer.consignment_status,
+        }
+    }
+
+
+# ── 9. Compatibilidade com Endpoints Stateless Legados ───────────────────────
 
 @router.post("/analyse")
 async def analyse_intake_items(
@@ -1882,7 +2400,7 @@ async def analyse_intake_items(
         ]
     )
     res = await create_intake_order(create_req, db, current_user)
-    detail = await get_intake_order_detail(res["order_id"], db, current_user)
+    detail = await get_intake_order_detail(res["order_id"], sales_days=90, db=db, current_user=current_user)
     return detail
 
 
