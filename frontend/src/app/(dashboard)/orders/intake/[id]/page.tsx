@@ -309,6 +309,16 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
   const [showCancelModal, setShowCancelModal] = useState<boolean>(false);
   const [cancelReason, setCancelReason] = useState<string>('');
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [showClearItemsModal, setShowClearItemsModal] = useState<boolean>(false);
+  const [isClearingItems, setIsClearingItems] = useState<boolean>(false);
+  const [pendingImportChoice, setPendingImportChoice] = useState<{
+    items: Array<{ ean: string; quantity: number; discount?: number }>;
+    channelLabel: string;
+    incomingTitles: number;
+    incomingUnits: number;
+    overlappingTitles: number;
+    newTitles: number;
+  } | null>(null);
 
   // Modal de Retorno Claro da API do Hórus (Sucesso ou Recusa)
   const [horusSendFeedback, setHorusSendFeedback] = useState<{
@@ -765,42 +775,143 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         return;
       }
 
+      // Consolida eventuais ISBNs duplicados dentro da própria nova leitura
+      const consolidatedMap = new Map<string, { ean: string; quantity: number; discount?: number }>();
+      for (const rawIt of parsedItems) {
+        const clean = String(rawIt.ean || '').replace(/[^0-9X]/gi, '').toUpperCase();
+        if (!clean) continue;
+        const qty = Math.max(1, Number(rawIt.quantity || 1));
+        const disc = Number(rawIt.discount || 0);
+        const existing = consolidatedMap.get(clean);
+        if (existing) {
+          existing.quantity += qty;
+          if (disc > 0 && !(existing.discount && existing.discount > 0)) {
+            existing.discount = disc;
+          }
+        } else {
+          consolidatedMap.set(clean, { ean: clean, quantity: qty, discount: disc });
+        }
+      }
+      const consolidatedItems = Array.from(consolidatedMap.values());
+
       if (!currentOrderId) {
-        const createdId = await ensureOrderCreatedWithItems(parsedItems, channelLabel);
+        const createdId = await ensureOrderCreatedWithItems(consolidatedItems, channelLabel);
         if (createdId) {
-          toast.success(`Pedido #${createdId} criado com ${parsedItems.length} ISBN(s) e analisado no Hórus!`);
+          toast.success(`Pedido #${createdId} criado com ${consolidatedItems.length} ISBN(s) e analisado no Hórus!`);
           setIsIntakeDrawerOpen(false);
           setRawText('');
           setUploadedFile(null);
           setActiveTab('pedido');
         }
-      } else {
-        const res = await fetch(`${API}/orders/intake/orders/${currentOrderId}/items`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            items: parsedItems,
-            auto_analyse: true,
-          }),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.detail || 'Erro ao adicionar itens ao pedido.');
+      } else if (analysedItems.length > 0) {
+        // Pedido já possui itens: perguntar se deseja LIMPAR e substituir OU UNIFICAR/SOMAR conciliando ambos
+        const existingIsbns = new Set(
+          analysedItems
+            .map((it) => String(it.isbn || it.ean_isbn || '').replace(/[^0-9X]/gi, '').toUpperCase())
+            .filter(Boolean)
+        );
+        let overlappingTitles = 0;
+        let newTitles = 0;
+        let incomingUnits = 0;
+        for (const it of consolidatedItems) {
+          incomingUnits += it.quantity;
+          if (existingIsbns.has(it.ean)) {
+            overlappingTitles += 1;
+          } else {
+            newTitles += 1;
+          }
         }
-        toast.success(`${parsedItems.length} ISBN(s) importados e analisados no Hórus!`);
-        setIsIntakeDrawerOpen(false);
-        setRawText('');
-        setUploadedFile(null);
-        setActiveTab('pedido');
-        await fetchOrderDetails(currentOrderId, true);
+        setPendingImportChoice({
+          items: consolidatedItems,
+          channelLabel,
+          incomingTitles: consolidatedItems.length,
+          incomingUnits,
+          overlappingTitles,
+          newTitles,
+        });
+      } else {
+        await executeImportIntoExistingOrder(consolidatedItems, channelLabel, 'merge');
       }
     } catch (err: any) {
       toast.error(err.message || 'Erro ao importar itens.');
     } finally {
       setIsAnalysing(false);
+    }
+  };
+
+  // Executa a gravação da nova leitura em pedido existente no modo escolhido ('merge' ou 'replace')
+  const executeImportIntoExistingOrder = async (
+    itemsToImport: Array<{ ean: string; quantity: number; discount?: number }>,
+    channelLabel: string,
+    mode: 'merge' | 'replace'
+  ) => {
+    if (!currentOrderId) return;
+    setIsAnalysing(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/orders/intake/orders/${currentOrderId}/items`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          items: itemsToImport,
+          auto_analyse: true,
+          mode,
+          channel: channelLabel,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Erro ao processar itens no pedido.');
+      }
+      if (data.analysis_warning) {
+        toast.warning(`Itens gravados, porém a análise Hórus retornou aviso: ${data.analysis_warning}`);
+      } else {
+        toast.success(data.message || `${itemsToImport.length} ISBN(s) processados e analisados no Hórus!`);
+      }
+      setPendingImportChoice(null);
+      setIsIntakeDrawerOpen(false);
+      setRawText('');
+      setUploadedFile(null);
+      setInlineDrafts({});
+      setActiveTab('pedido');
+      await fetchOrderDetails(currentOrderId, true);
+    } catch (err: any) {
+      toast.error(err.message || 'Erro ao gravar itens no pedido.');
+    } finally {
+      setIsAnalysing(false);
+    }
+  };
+
+  // Limpa todos os itens do pedido atual (preservando cabeçalho/cliente) e abre a gaveta para nova leitura
+  const handleClearOrderItems = async () => {
+    if (!currentOrderId || isClearingItems) return;
+    setIsClearingItems(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/orders/intake/orders/${currentOrderId}/items`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Erro ao limpar itens do pedido.');
+      }
+      toast.success(data.message || 'Itens do pedido limpos com sucesso! Pronto para nova leitura.');
+      setShowClearItemsModal(false);
+      setInlineDrafts({});
+      setGridSearch('');
+      setSituationFilter('ALL');
+      setRawText('');
+      setUploadedFile(null);
+      setIsIntakeDrawerOpen(true);
+      await fetchOrderDetails(currentOrderId, true);
+    } catch (err: any) {
+      toast.error(err.message || 'Falha ao limpar os itens do pedido.');
+    } finally {
+      setIsClearingItems(false);
     }
   };
 
@@ -2496,6 +2607,19 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
               <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
               <span className="hidden sm:inline">Exportar Excel</span>
             </button>
+
+            {currentOrderId && !isSentToHorus && !isCancelled && analysedItems.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowClearItemsModal(true)}
+                disabled={isClearingItems || isAnalysing}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-700 dark:text-rose-400 border border-rose-300 dark:border-rose-800 text-xs font-bold shadow-2xs transition-colors disabled:opacity-40 cursor-pointer"
+                title="Limpar todos os itens deste pedido para ler/importar novamente do zero"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                <span className="hidden sm:inline">Limpar Pedido</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -4242,6 +4366,210 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
                   className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
                 >
                   {isCancelling ? 'Cancelando...' : 'Confirmar Cancelamento'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* MODAL 6: CONFIRMAR LIMPEZA DE ITENS DO PEDIDO                       */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {showClearItemsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !isClearingItems && setShowClearItemsModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-md w-full shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-rose-200 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/30 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black text-rose-800 dark:text-rose-300 flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 shrink-0" />
+                <span>Limpar Itens do Pedido #{currentOrderId}</span>
+              </h3>
+              <button
+                type="button"
+                disabled={isClearingItems}
+                onClick={() => setShowClearItemsModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-[13px]">
+              <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                Todos os <strong className="font-mono text-rose-700 dark:text-rose-400">{analysedItems.length} título(s)</strong>{' '}
+                (<strong className="font-mono">{totals.totalRequested} un</strong>) atualmente na grade serão removidos para que você possa ler o pedido novamente do zero.
+              </p>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                <div>• O <strong>cliente</strong>, tipo de operação (<strong>{typeOrder === 'C' ? 'Consignação' : 'Venda Direta'}</strong>), referência e logs serão mantidos.</div>
+                <div>• A gaveta de importação será aberta automaticamente após a limpeza.</div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isClearingItems}
+                  onClick={() => setShowClearItemsModal(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={isClearingItems}
+                  onClick={handleClearOrderItems}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isClearingItems ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                  <span>{isClearingItems ? 'Limpando...' : 'Confirmar e Limpar'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* MODAL 7: CONCILIAÇÃO DE NOVA LEITURA (LIMPAR vs UNIFICAR E SOMAR)   */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {pendingImportChoice && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !isAnalysing && setPendingImportChoice(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-xl w-full shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/70 dark:bg-indigo-950/40 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black text-indigo-900 dark:text-indigo-200 flex items-center gap-2">
+                <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span>Este pedido (#{currentOrderId}) já possui itens — Como deseja prosseguir?</span>
+              </h3>
+              <button
+                type="button"
+                disabled={isAnalysing}
+                onClick={() => setPendingImportChoice(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Resumo comparativo instantâneo */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                  <span className="text-xs font-bold text-slate-500 block">Pedido Atual</span>
+                  <span className="text-sm font-black font-mono text-slate-900 dark:text-white">
+                    {analysedItems.length} tít.
+                  </span>
+                  <span className="text-xs font-mono text-slate-500 block">{totals.totalRequested} un</span>
+                </div>
+                <div className="p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800">
+                  <span className="text-xs font-bold text-indigo-700 dark:text-indigo-300 block">Nova Leitura</span>
+                  <span className="text-sm font-black font-mono text-indigo-900 dark:text-indigo-200">
+                    {pendingImportChoice.incomingTitles} tít.
+                  </span>
+                  <span className="text-xs font-mono text-indigo-600 dark:text-indigo-400 block">
+                    {pendingImportChoice.incomingUnits} un
+                  </span>
+                </div>
+                <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
+                  <span className="text-xs font-bold text-amber-700 dark:text-amber-300 block">Em Comum</span>
+                  <span className="text-sm font-black font-mono text-amber-900 dark:text-amber-200">
+                    {pendingImportChoice.overlappingTitles} ISBN
+                  </span>
+                  <span className="text-xs text-amber-700 dark:text-amber-400 block">serão somados</span>
+                </div>
+                <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800">
+                  <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 block">Novos ISBNs</span>
+                  <span className="text-sm font-black font-mono text-emerald-900 dark:text-emerald-200">
+                    +{pendingImportChoice.newTitles}
+                  </span>
+                  <span className="text-xs text-emerald-700 dark:text-emerald-400 block">acrescentados</span>
+                </div>
+              </div>
+
+              {/* Opções de decisão */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  disabled={isAnalysing}
+                  onClick={() =>
+                    executeImportIntoExistingOrder(
+                      pendingImportChoice.items,
+                      pendingImportChoice.channelLabel,
+                      'merge'
+                    )
+                  }
+                  className="text-left p-4 rounded-xl border-2 border-indigo-200 dark:border-indigo-800 hover:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/25 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition-all cursor-pointer disabled:opacity-50 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-black text-indigo-800 dark:text-indigo-200 flex items-center gap-1.5">
+                      <Plus className="w-4 h-4" />
+                      Unificar e Somar
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-xs font-bold">
+                      Conciliar
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Mantém o pedido atual, <strong>soma as quantidades</strong> dos{' '}
+                    <strong>{pendingImportChoice.overlappingTitles}</strong> ISBN(s) em comum, acrescenta os{' '}
+                    <strong>{pendingImportChoice.newTitles}</strong> novo(s) e reanalisa tudo no Hórus.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isAnalysing}
+                  onClick={() =>
+                    executeImportIntoExistingOrder(
+                      pendingImportChoice.items,
+                      pendingImportChoice.channelLabel,
+                      'replace'
+                    )
+                  }
+                  className="text-left p-4 rounded-xl border-2 border-rose-200 dark:border-rose-900 hover:border-rose-500 bg-rose-50/40 dark:bg-rose-950/20 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-all cursor-pointer disabled:opacity-50 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-black text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
+                      <RotateCcw className="w-4 h-4" />
+                      Limpar e Substituir
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-xs font-bold">
+                      Do Zero
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Remove os <strong>{analysedItems.length}</strong> título(s) atuais e carrega apenas os{' '}
+                    <strong>{pendingImportChoice.incomingTitles}</strong> título(s) desta nova leitura, analisando no Hórus.
+                  </p>
+                </button>
+              </div>
+
+              {isAnalysing && (
+                <div className="flex items-center justify-center gap-2 text-xs font-bold text-indigo-600 dark:text-indigo-400 pt-1">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Processando conciliação e reanalisando no Hórus ERP...</span>
+                </div>
+              )}
+
+              <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isAnalysing}
+                  onClick={() => setPendingImportChoice(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40"
+                >
+                  Cancelar
                 </button>
               </div>
             </div>

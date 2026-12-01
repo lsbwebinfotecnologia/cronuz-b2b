@@ -528,6 +528,14 @@ class UpdateIntakeOrderHeaderRequest(BaseModel):
 class AddIntakeOrderItemsRequest(BaseModel):
     items: List[IntakeOrderItemInput]
     auto_analyse: bool = True
+    mode: str = Field(
+        default="merge",
+        description="'merge' para unificar/somar quantidades com os itens existentes ou 'replace' para limpar e substituir"
+    )
+    channel: Optional[str] = Field(
+        default=None,
+        description="Origem da nova leitura (EXCEL, PDF, EMAIL, MANUAL)"
+    )
 
 class UpdateIntakeItemSituationRequest(BaseModel):
     situation: Optional[str] = None
@@ -1239,8 +1247,10 @@ async def add_items_to_intake_order(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Adiciona novos itens ao pedido na Mesa (seja por nova importação, digitação manual
-    ou inclusão de Sugestão Comercial de Novidade/Reposição).
+    Adiciona ou substitui itens no pedido da Mesa:
+      - mode="merge" (padrão): unifica e soma quantidades de ISBNs em comum com o pedido atual + inclui ISBNs novos.
+      - mode="replace": limpa os itens existentes do pedido e carrega apenas a nova leitura.
+    Executa análise comercial no Hórus quando auto_analyse=True.
     """
     order = db.query(Order).filter(
         Order.id == order_id,
@@ -1251,59 +1261,210 @@ async def add_items_to_intake_order(
         raise HTTPException(status_code=404, detail="Pedido não encontrado.")
 
     if order.horus_pedido_venda or order.status in ("CANCELADO", "CANCELLED"):
-        raise HTTPException(status_code=400, detail="O pedido já foi enviado ao Hórus ou está cancelado. Não é possível adicionar itens.")
+        raise HTTPException(
+            status_code=400,
+            detail="O pedido já foi enviado ao Hórus ou está cancelado. Não é possível alterar os itens."
+        )
 
-    added_count = 0
+    mode = (payload.mode or "merge").strip().lower()
+    if mode not in ("merge", "replace"):
+        mode = "merge"
+    channel_label = (payload.channel or "").strip().upper() or "LEITURA"
+
+    # 1. Consolida eventuais ISBNs duplicados dentro da própria leitura recebida
+    consolidated: Dict[str, Dict[str, Any]] = {}
     for raw_it in payload.items:
         isbn = sanitize_isbn(raw_it.ean)
         if not isbn:
             continue
         qty = max(1, int(raw_it.quantity or 1))
-        existing = db.query(OrderItem).filter(
-            OrderItem.order_id == order.id,
-            OrderItem.ean_isbn == isbn
-        ).first()
+        disc = float(raw_it.discount or 0.0)
+        if isbn in consolidated:
+            consolidated[isbn]["quantity"] += qty
+            if disc > 0 and consolidated[isbn]["discount"] <= 0:
+                consolidated[isbn]["discount"] = disc
+            if raw_it.name and not consolidated[isbn]["name"]:
+                consolidated[isbn]["name"] = raw_it.name
+            if raw_it.brand and not consolidated[isbn]["brand"]:
+                consolidated[isbn]["brand"] = raw_it.brand
+        else:
+            consolidated[isbn] = {
+                "ean": isbn,
+                "quantity": qty,
+                "discount": disc,
+                "name": raw_it.name,
+                "brand": raw_it.brand,
+                "origin_tag": raw_it.origin_tag or "ORIGINAL",
+            }
+
+    if not consolidated:
+        raise HTTPException(status_code=400, detail="Nenhum ISBN válido informado na leitura.")
+
+    old_status = order.status
+    removed_count = 0
+    merged_count = 0
+    inserted_count = 0
+
+    existing_rows = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
+
+    if mode == "replace":
+        removed_count = len(existing_rows)
+        if removed_count > 0:
+            db.query(OrderItem).filter(OrderItem.order_id == order.id).delete(synchronize_session=False)
+            db.flush()
+        existing_map: Dict[str, OrderItem] = {}
+        order.validated_items_erp = False
+        order.status = "RECEBIDO"
+    else:
+        existing_map = {str(it.ean_isbn or "").strip(): it for it in existing_rows}
+
+    # Busca em lote dos produtos locais para evitar queries N+1
+    new_isbns = [isbn for isbn in consolidated.keys() if isbn not in existing_map]
+    local_prod_map: Dict[str, Product] = {}
+    if new_isbns:
+        prod_rows = db.query(Product).filter(
+            Product.company_id == current_user.company_id,
+            or_(Product.ean_gtin.in_(new_isbns), Product.sku.in_(new_isbns))
+        ).all()
+        for p in prod_rows:
+            if p.ean_gtin:
+                local_prod_map[str(p.ean_gtin).strip()] = p
+            if p.sku:
+                local_prod_map.setdefault(str(p.sku).strip(), p)
+
+    for isbn, item_data in consolidated.items():
+        qty = item_data["quantity"]
+        disc = item_data["discount"]
+        existing = existing_map.get(isbn)
         if existing:
+            # Unifica somando a quantidade solicitada + aprovada base e libera para reavaliação no Hórus
             existing.quantity_requested = int(existing.quantity_requested or 0) + qty
             existing.quantity = int(existing.quantity or 0) + qty
+            if disc > 0:
+                existing.partner_discount = disc
             existing.sit_manual_change = False
+            merged_count += 1
         else:
-            loc_prod = db.query(Product).filter(
-                Product.company_id == current_user.company_id,
-                or_(Product.ean_gtin == isbn, Product.sku == isbn)
-            ).first()
+            loc_prod = local_prod_map.get(isbn)
             o_item = OrderItem(
                 order_id=order.id,
                 product_id=loc_prod.id if loc_prod else None,
                 ean_isbn=isbn,
                 sku=loc_prod.sku if loc_prod else isbn,
-                name=raw_it.name or (loc_prod.name if loc_prod else f"ISBN {isbn}"),
-                brand=raw_it.brand or (loc_prod.brand if loc_prod and loc_prod.brand else "Editora"),
+                name=item_data["name"] or (loc_prod.name if loc_prod else f"ISBN {isbn}"),
+                brand=item_data["brand"] or (loc_prod.brand if loc_prod and loc_prod.brand else "Editora"),
                 quantity=qty,
                 quantity_requested=qty,
                 quantity_fulfilled=0,
                 unit_price=0.0,
                 total_price=0.0,
                 price_gross=float(loc_prod.promotional_price or loc_prod.base_price or 0.0) if loc_prod else 0.0,
-                partner_discount=float(raw_it.discount or 0.0),
-                partner_item_id=raw_it.origin_tag or "ORIGINAL",
+                partner_discount=disc,
+                partner_item_id=item_data["origin_tag"],
                 sit_manual_change=False,
             )
             db.add(o_item)
-        added_count += 1
+            inserted_count += 1
+
+    db.flush()
+    _recalculate_order_totals(order, db)
+
+    if mode == "replace":
+        log_note = (
+            f"Pedido limpo e substituído via {channel_label}: "
+            f"{removed_count} título(s) anterior(es) removido(s) ➔ {inserted_count} título(s) carregado(s)."
+        )
+    elif merged_count > 0 or inserted_count > 1:
+        log_note = (
+            f"Nova leitura ({channel_label}) unificada ao pedido: "
+            f"{merged_count} ISBN(s) somado(s)/conciliado(s) e {inserted_count} ISBN(s) novo(s) incluído(s)."
+        )
+    else:
+        log_note = None
+
+    if log_note:
+        db.add(OrderLog(
+            order_id=order.id,
+            old_status=old_status,
+            new_status=order.status,
+            note=log_note
+        ))
 
     db.commit()
 
-    if payload.auto_analyse and order.validated_items_erp:
+    analysis_warning = None
+    if payload.auto_analyse:
         try:
             await _run_intake_order_analysis(order, db, current_user)
         except Exception as e:
+            analysis_warning = str(e)
             logger.warning(f"[add_items_to_intake_order] Falha ao reanalisar automaticamente: {e}")
+
+    if mode == "replace":
+        msg = f"Pedido #{order.id} limpo e substituído com {inserted_count} título(s)!"
+    elif merged_count > 0:
+        msg = f"Pedido #{order.id} unificado: {merged_count} ISBN(s) somado(s) e {inserted_count} novo(s) incluído(s)!"
+    else:
+        msg = f"{inserted_count} título(s) incluído(s) no pedido #{order.id}!"
 
     return {
         "success": True,
-        "added": added_count,
-        "message": f"{added_count} item(ns) incluído(s) no pedido #{order.id}!"
+        "mode": mode,
+        "added": merged_count + inserted_count,
+        "removed_count": removed_count,
+        "merged_count": merged_count,
+        "inserted_count": inserted_count,
+        "analysis_warning": analysis_warning,
+        "message": msg
+    }
+
+
+@router.delete("/orders/{order_id}/items")
+def clear_intake_order_items(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Limpa todos os itens do pedido na Mesa (preservando cliente, operação, referência e logs)
+    para permitir uma nova leitura limpa do pedido antes do envio ao Hórus.
+    """
+    order = db.query(Order).filter(
+        Order.id == order_id,
+        Order.company_id == current_user.company_id,
+        Order.origin == "intake_desk"
+    ).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Pedido não encontrado.")
+
+    if order.horus_pedido_venda or order.status in ("CANCELADO", "CANCELLED"):
+        raise HTTPException(
+            status_code=400,
+            detail="Não é permitido limpar itens de um pedido já enviado ao Hórus ou cancelado."
+        )
+
+    old_status = order.status
+    removed_count = db.query(OrderItem).filter(OrderItem.order_id == order.id).delete(synchronize_session=False)
+
+    order.subtotal = 0.0
+    order.discount = 0.0
+    order.total = 0.0
+    order.validated_items_erp = False
+    order.status = "RECEBIDO"
+    order.updated_at = datetime.utcnow()
+
+    db.add(OrderLog(
+        order_id=order.id,
+        old_status=old_status,
+        new_status="RECEBIDO",
+        note=f"Itens do pedido limpos manualmente ({removed_count} título(s) removido(s)) para nova leitura."
+    ))
+    db.commit()
+
+    return {
+        "success": True,
+        "removed_count": removed_count,
+        "message": f"Pedido #{order.id} limpo ({removed_count} título(s) removido(s)). Pronto para nova leitura!"
     }
 
 
