@@ -19,6 +19,7 @@ import {
   X,
   Check,
   RotateCcw,
+  BarChart3,
 } from 'lucide-react';
 import { getUser } from '@/lib/auth';
 
@@ -26,7 +27,7 @@ export interface DbmMenuOption {
   id: string;
   label: string;
   href: string;
-  iconName: 'home' | 'companies' | 'products' | 'proposals' | 'desk' | 'ebooks' | 'authors' | 'invoices';
+  iconName: 'home' | 'companies' | 'products' | 'proposals' | 'desk' | 'ebooks' | 'authors' | 'invoices' | 'sales';
 }
 
 export const ALL_DBM_MENU_OPTIONS: DbmMenuOption[] = [
@@ -34,6 +35,7 @@ export const ALL_DBM_MENU_OPTIONS: DbmMenuOption[] = [
   { id: 'companies', label: 'Empresas', href: '/dbm/companies', iconName: 'companies' },
   { id: 'products', label: 'Pesquisa de Produtos', href: '/dbm/products', iconName: 'products' },
   { id: 'proposals', label: 'Orçamentos & Propostas', href: '/dbm/proposals', iconName: 'proposals' },
+  { id: 'reports_sales', label: 'Análise de Vendas', href: '/dbm/reports/sales', iconName: 'sales' },
   { id: 'desk', label: 'Mesa de Propostas', href: '/proposals/desk', iconName: 'desk' },
   { id: 'ebooks', label: 'E-books (Pearson / Bookwire)', href: '/dbm/ebooks/pearson', iconName: 'ebooks' },
   { id: 'authors', label: 'Autores', href: '/authors', iconName: 'authors' },
@@ -77,6 +79,8 @@ function renderMenuIcon(iconName: DbmMenuOption['iconName'], className = 'w-3.5 
       return <Users className={className} />;
     case 'invoices':
       return <DatabaseZap className={className} />;
+    case 'sales':
+      return <BarChart3 className={className} />;
     default:
       return <LayoutGrid className={className} />;
   }
