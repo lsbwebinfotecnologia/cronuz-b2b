@@ -342,6 +342,8 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
   const [isSendingHorus, setIsSendingHorus] = useState<boolean>(false);
   const [isRefreshingStatus, setIsRefreshingStatus] = useState<boolean>(false);
   const [isSyncingGuid, setIsSyncingGuid] = useState<boolean>(false);
+  const [editableStatus, setEditableStatus] = useState<string>('RECEBIDO');
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState<boolean>(false);
   const [updatingItem, setUpdatingItem] = useState<number | null>(null);
 
   // Carrega preferências salvas de largura de coluna e visibilidade
@@ -480,6 +482,7 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
         setEditableNotes(ordInt.notes || '');
         setEditableRef(ordInt.customer_order_ref || '');
         setTypeOrder((ordInt.type_order || 'V').toUpperCase() === 'C' ? 'C' : 'V');
+        setEditableStatus((ordInt.status || 'RECEBIDO').toUpperCase());
         if (data.customer?.id) {
           setSelectedCustomerId(data.customer.id);
         }
@@ -882,6 +885,35 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
       toast.error(err.message || 'Erro ao gravar itens no pedido.');
     } finally {
       setIsAnalysing(false);
+    }
+  };
+
+  // Altera e salva o status do pedido (ex.: reabrir/salvar um pedido cancelado)
+  const handleSaveOrderStatus = async () => {
+    if (!currentOrderId || isUpdatingStatus) return;
+    setIsUpdatingStatus(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/orders/intake/orders/${currentOrderId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          status: editableStatus,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Não foi possível alterar o status do pedido.');
+      }
+      toast.success(data.message || 'Status do pedido salvo com sucesso!');
+      await fetchOrderDetails(currentOrderId, true);
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao salvar novo status do pedido.');
+    } finally {
+      setIsUpdatingStatus(false);
     }
   };
 
@@ -1870,29 +1902,80 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
             </button>
           )}
 
-          {/* Badge de Status na Mesa */}
-          <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold ${
-              isCancelled
-                ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
-                : isSentToHorus
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
-                : orderInternal.last_analysed_at
-                ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800'
-                : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
-            }`}
-          >
-            <span className="h-2 w-2 rounded-full bg-current" />
-            <span>
-              {isCancelled
-                ? 'Cancelado'
-                : isSentToHorus
-                ? horusStatusInfo?.label || 'Enviado Hórus'
-                : orderInternal.last_analysed_at
-                ? 'Analisado Hórus'
-                : 'Em Digitação'}
+          {/* Badge de Status na Mesa (ou Seletor + Salvar quando estiver Cancelado) */}
+          {currentOrderId && isCancelled ? (
+            <div className="inline-flex items-center gap-1.5">
+              <select
+                value={editableStatus}
+                onChange={(e) => setEditableStatus(e.target.value)}
+                disabled={isUpdatingStatus}
+                title="Selecione um novo status para reabrir e salvar este pedido"
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold outline-none cursor-pointer transition-colors ${
+                  editableStatus === 'CANCELADO'
+                    ? 'bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'
+                    : editableStatus === 'ANALISADO'
+                    ? 'bg-sky-50 text-sky-700 border-sky-300 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800'
+                    : editableStatus === 'SENT_TO_HORUS'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                    : 'bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800'
+                }`}
+              >
+                <option value="CANCELADO">● Cancelado</option>
+                {!orderInternal.horus_pedido_venda ? (
+                  <>
+                    <option value="RECEBIDO">● Em Digitação (Recebido)</option>
+                    <option value="ANALISADO">● Analisado Hórus</option>
+                  </>
+                ) : (
+                  <option value="SENT_TO_HORUS">
+                    ● Enviado Hórus (#{orderInternal.horus_pedido_venda})
+                  </option>
+                )}
+              </select>
+
+              <button
+                type="button"
+                onClick={handleSaveOrderStatus}
+                disabled={isUpdatingStatus || editableStatus === 'CANCELADO'}
+                title={
+                  editableStatus === 'CANCELADO'
+                    ? 'Selecione um novo status ao lado para reabrir e salvar o pedido'
+                    : 'Salvar alteração de status e reabrir o pedido'
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold shadow-xs transition-colors ${
+                  editableStatus === 'CANCELADO'
+                    ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
+                } disabled:opacity-60`}
+              >
+                {isUpdatingStatus ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>{isUpdatingStatus ? 'Salvando...' : 'Salvar Pedido'}</span>
+              </button>
+            </div>
+          ) : (
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold ${
+                isSentToHorus
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                  : internalStatus === 'ANALISADO' || orderInternal.validated_items_erp || orderInternal.last_analysed_at
+                  ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800'
+                  : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+              }`}
+            >
+              <span className="h-2 w-2 rounded-full bg-current" />
+              <span>
+                {isSentToHorus
+                  ? horusStatusInfo?.label || 'Enviado Hórus'
+                  : internalStatus === 'ANALISADO' || orderInternal.validated_items_erp || orderInternal.last_analysed_at
+                  ? 'Analisado Hórus'
+                  : 'Em Digitação'}
+              </span>
             </span>
-          </span>
+          )}
 
           {/* Botão Analisar / Reavaliar no Hórus */}
           {currentOrderId && !isSentToHorus && !isCancelled && (
@@ -1904,7 +1987,11 @@ export default function B2BOrderDeskPage({ params: paramsPromise }: { params: Pr
               title="Consultar saldos no Hórus ERP e aplicar políticas comerciais da Mesa"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isAnalysing ? 'animate-spin' : ''}`} />
-              <span>{orderInternal.last_analysed_at ? 'Reavaliar Hórus' : 'Analisar Hórus'}</span>
+              <span>
+                {internalStatus === 'ANALISADO' || orderInternal.validated_items_erp || orderInternal.last_analysed_at
+                  ? 'Reavaliar Hórus'
+                  : 'Analisar Hórus'}
+              </span>
             </button>
           )}
 

@@ -545,6 +545,10 @@ class UpdateIntakeItemSituationRequest(BaseModel):
 class CancelIntakeOrderRequest(BaseModel):
     reason: Optional[str] = "Cancelado manualmente na Mesa de Pedidos"
 
+class UpdateIntakeOrderStatusRequest(BaseModel):
+    status: str = Field(..., description="Novo status na Mesa: RECEBIDO, ANALISADO, SENT_TO_HORUS ou CANCELADO")
+    reason: Optional[str] = None
+
 class IntakeItemInput(BaseModel):
     ean: str
     quantity: int = 1
@@ -1572,6 +1576,86 @@ def cancel_intake_order(
         "success": True,
         "status": "CANCELADO",
         "message": f"Pedido #{order.id} cancelado com sucesso."
+    }
+
+
+@router.patch("/orders/{order_id}/status")
+def update_intake_order_status(
+    order_id: int,
+    payload: UpdateIntakeOrderStatusRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Altera o status de um pedido na Mesa de Pedidos (ex.: reabrir / salvar um pedido
+    que estava CANCELADO de volta para RECEBIDO ou ANALISADO, ou restaurar SENT_TO_HORUS
+    caso já possua vínculo no Hórus ERP), gravando auditoria em OrderLog.
+    """
+    order = db.query(Order).filter(
+        Order.id == order_id,
+        Order.company_id == current_user.company_id,
+        Order.origin == "intake_desk"
+    ).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Pedido não encontrado na Mesa.")
+
+    target_status = (payload.status or "").strip().upper()
+    allowed_statuses = {"RECEBIDO", "ANALISADO", "SENT_TO_HORUS", "CANCELADO"}
+    if target_status not in allowed_statuses:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Status inválido '{target_status}'. Utilize: RECEBIDO, ANALISADO, SENT_TO_HORUS ou CANCELADO."
+        )
+
+    if target_status == "SENT_TO_HORUS" and not order.horus_pedido_venda:
+        raise HTTPException(
+            status_code=400,
+            detail="Só é possível definir como 'Enviado ao Hórus' um pedido que já possua número de pedido no Hórus ERP."
+        )
+
+    if order.horus_pedido_venda and target_status in ("RECEBIDO", "ANALISADO"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Este pedido já está vinculado ao pedido Hórus #{order.horus_pedido_venda}. Restaure-o para 'Enviado ao Hórus' ou crie um novo pedido na Mesa."
+        )
+
+    old_st = (order.status or "RECEBIDO").upper()
+    if old_st == target_status or (old_st == "CANCELLED" and target_status == "CANCELADO"):
+        return {
+            "success": True,
+            "status": target_status,
+            "message": f"O pedido #{order.id} já se encontra com status {target_status}."
+        }
+
+    order.status = target_status
+    if target_status == "RECEBIDO":
+        order.validated_items_erp = False
+    elif target_status == "ANALISADO":
+        order.validated_items_erp = True
+
+    _recalculate_order_totals(order, db)
+    order.updated_at = datetime.utcnow()
+
+    status_labels = {
+        "RECEBIDO": "Em Digitação (RECEBIDO)",
+        "ANALISADO": "Analisado Hórus (ANALISADO)",
+        "SENT_TO_HORUS": "Enviado ao Hórus (SENT_TO_HORUS)",
+        "CANCELADO": "Cancelado (CANCELADO)",
+    }
+    reason_suffix = f" — Motivo: {payload.reason.strip()}" if payload.reason and payload.reason.strip() else ""
+    db.add(OrderLog(
+        order_id=order.id,
+        old_status=old_st,
+        new_status=target_status,
+        note=f"Status alterado manualmente na Mesa de {status_labels.get(old_st, old_st)} para {status_labels.get(target_status, target_status)}{reason_suffix}."
+    ))
+    db.commit()
+
+    return {
+        "success": True,
+        "status": target_status,
+        "validated_items_erp": bool(order.validated_items_erp),
+        "message": f"Pedido #{order.id} salvo com status '{status_labels.get(target_status, target_status)}'!"
     }
 
 
