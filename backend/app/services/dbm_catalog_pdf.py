@@ -642,58 +642,6 @@ def build_dbm_catalog_pdf(
         else:
             pdf.set_y(actual_bottom + 6.0)
 
-    # ── 3. Bloco de Totalizadores (Alinhado em 4 Colunas na Folha A4) ─────────
-    if show_totals and total_titles > 0:
-        if pdf.get_y() + 18.0 > PAGE_BOTTOM_LIMIT:
-            pdf.add_page()
-
-        box_y = pdf.get_y()
-        box_h = 14.5
-        pdf.set_fill_color(248, 250, 252)
-        pdf.set_draw_color(203, 213, 225)
-        pdf.set_line_width(0.35)
-        pdf.rect(14, box_y, 182, box_h, style="DF")
-
-        avg_disc = (
-            ((total_cover_value - total_net_value) / total_cover_value) * 100.0
-            if total_cover_value > 0
-            else 0.0
-        )
-
-        col_w = 182.0 / 4.0
-        summary_cols = [
-            ("TOTAL DE TÍTULOS", f"{total_titles} {'título' if total_titles == 1 else 'títulos'}"),
-            (
-                "EXEMPLARES NO PEDIDO",
-                f"{total_qty} un." if total_qty > 0 else f"{total_titles} un. (catálogo)",
-            ),
-            ("VALOR TOTAL CAPA", _format_brl(total_cover_value)),
-            (
-                f"TOTAL LÍQUIDO (DESC. {avg_disc:.1f}%)".replace(".", ","),
-                _format_brl(total_net_value),
-            ),
-        ]
-
-        for c_idx, (lbl, val_str) in enumerate(summary_cols):
-            cx = 14.0 + c_idx * col_w
-            if c_idx > 0:
-                pdf.set_draw_color(226, 232, 240)
-                pdf.set_line_width(0.2)
-                pdf.line(cx, box_y + 2.5, cx, box_y + box_h - 2.5)
-
-            pdf.set_xy(cx + 2.5, box_y + 2.4)
-            pdf.set_font(pdf.font_family_name, "B", 7.0)
-            pdf.set_text_color(100, 116, 139)
-            pdf.cell(col_w - 5.0, 3.8, pdf._txt(lbl), align="L" if c_idx == 0 else "R")
-
-            pdf.set_xy(cx + 2.5, box_y + 7.2)
-            pdf.set_font(pdf.font_family_name, "B", 9.8)
-            if c_idx == 3:
-                pdf.set_text_color(15, 118, 110)
-            else:
-                pdf.set_text_color(15, 23, 42)
-            pdf.cell(col_w - 5.0, 5.0, pdf._txt(val_str), align="L" if c_idx == 0 else "R")
-
     return bytes(pdf.output())
 
 
