@@ -358,7 +358,6 @@ export default function DbmProductsSearchPage() {
   // Upload Manual de Capa na Ficha & Importação em Lote de Capas por ISBN
   const [showBatchCoversModal, setShowBatchCoversModal] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
-  const [collectingBookinfoCover, setCollectingBookinfoCover] = useState(false);
   const [coverCacheBuster, setCoverCacheBuster] = useState<number>(0);
   const coverFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1358,67 +1357,6 @@ export default function DbmProductsSearchPage() {
       });
     } finally {
       setUploadingCover(false);
-    }
-  };
-
-  const handleCollectBookinfoCover = async () => {
-    const rawIsbn = String(bookForm.ean_gtin || bookForm.barcode || bookForm.sku || '').trim();
-    const cleanIsbn = rawIsbn.replace(/\D/g, '');
-    if (!cleanIsbn) {
-      setSaveFeedback({
-        type: 'error',
-        message: 'Informe um ISBN numérico para buscar a capa na Bookinfo.',
-      });
-      return;
-    }
-
-    setCollectingBookinfoCover(true);
-    setSaveFeedback(null);
-    try {
-      const token = getToken();
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
-      const res = await fetch(`${apiUrl}/upload/cover/bookinfo`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          isbn: cleanIsbn,
-          product_id: bookForm.id || null,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || `Erro HTTP ${res.status} ao buscar capa na Bookinfo.`);
-      }
-
-      const newUrl = data.url || `/uploads/covers/${companyId}/${cleanIsbn}.jpg`;
-      setBookForm((prev) => ({
-        ...prev,
-        cover_url: newUrl,
-        long_description: prev.long_description || data.synopsis || '',
-        width_cm: (!prev.width_cm || prev.width_cm === '0') && data.width_cm ? String(data.width_cm) : prev.width_cm,
-        height_cm: (!prev.height_cm || prev.height_cm === '0') && data.height_cm ? String(data.height_cm) : prev.height_cm,
-      }));
-      if (bookForm.id) {
-        setProducts((prev) =>
-          prev.map((p) => (p.id === bookForm.id ? { ...p, cover_url: newUrl } : p))
-        );
-      }
-      setCoverCacheBuster(Date.now());
-      setCoverCandidateStep(0);
-      setSaveFeedback({
-        type: 'success',
-        message: data.message || `Capa coletada na Bookinfo e salva como ${cleanIsbn}.jpg!`,
-      });
-    } catch (err: any) {
-      setSaveFeedback({
-        type: 'error',
-        message: err?.message || 'Não foi possível coletar a capa na Bookinfo.',
-      });
-    } finally {
-      setCollectingBookinfoCover(false);
     }
   };
 
@@ -3461,7 +3399,7 @@ export default function DbmProductsSearchPage() {
                     )}
                   </div>
 
-                  {/* Upload Manual Seguro (Salva como <ISBN>.jpg) + Coleta Bookinfo */}
+                  {/* Upload Manual Seguro (Salva como <ISBN>.jpg) */}
                   <div className="w-full mt-2.5 space-y-1.5">
                     <input
                       ref={coverFileInputRef}
@@ -3476,24 +3414,13 @@ export default function DbmProductsSearchPage() {
                     />
                     <button
                       type="button"
-                      disabled={uploadingCover || collectingBookinfoCover}
+                      disabled={uploadingCover}
                       onClick={() => coverFileInputRef.current?.click()}
                       className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer"
                       title="Enviar capa manualmente (JPG, PNG ou WEBP até 5 MB — salva automaticamente com o ISBN da obra)"
                     >
                       <Upload className="w-3.5 h-3.5" />
                       <span>{uploadingCover ? 'Enviando...' : 'Subir Capa'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={uploadingCover || collectingBookinfoCover}
-                      onClick={handleCollectBookinfoCover}
-                      className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
-                      title="Buscar capa pelo ISBN na Bookinfo e salvar na pasta padronizada da editora"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                      <span>{collectingBookinfoCover ? 'Buscando...' : 'Buscar Bookinfo'}</span>
                     </button>
 
                     <p className="text-center text-xs text-slate-400 leading-tight">
