@@ -72,7 +72,6 @@ export default function DbmCatalogPdfModal({
   const [city, setCity] = useState<string>('São Paulo');
   const [includeIntroText, setIncludeIntroText] = useState<boolean>(false);
   const [introHtml, setIntroHtml] = useState<string>('');
-  const [showTotals, setShowTotals] = useState<boolean>(true);
   const [showOrderQuantities, setShowOrderQuantities] = useState<boolean>(false);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [isSavingIntro, setIsSavingIntro] = useState<boolean>(false);
@@ -160,7 +159,7 @@ export default function DbmCatalogPdfModal({
           footer_phone: pdfConfig.phone || '',
           include_intro_text: includeIntroText,
           intro_html: finalIntroHtml,
-          show_totals: showTotals,
+          show_totals: false,
           show_order_quantities: showOrderQuantities,
           items: items.map((it) => ({
             isbn: it.isbn,
@@ -424,38 +423,21 @@ export default function DbmCatalogPdfModal({
             )}
           </div>
 
-          {/* 3. Opções de Totalizadores e Quantidades */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label className="flex items-center gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 px-3 py-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={showTotals}
-                onChange={(e) => setShowTotals(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-              />
-              <div>
-                <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Exibir quadro de Totalizadores
-                </div>
-                <div className="text-xs text-slate-500">Títulos, exemplares, capa e líquido</div>
+          {/* 3. Opção de Quantidades e Desconto */}
+          <label className="flex items-center gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 px-3 py-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showOrderQuantities}
+              onChange={(e) => setShowOrderQuantities(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+            />
+            <div>
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                Mostrar Qtd e Desconto por livro
               </div>
-            </label>
-
-            <label className="flex items-center gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/60 px-3 py-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={showOrderQuantities}
-                onChange={(e) => setShowOrderQuantities(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-              />
-              <div>
-                <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Mostrar Qtd e Desconto por livro
-                </div>
-                <div className="text-xs text-slate-500">Desmarcado = visual catálogo puro</div>
-              </div>
-            </label>
-          </div>
+              <div className="text-xs text-slate-500">Desmarcado = visual catálogo puro</div>
+            </div>
+          </label>
 
           {/* 4. Prévia do Rodapé A4 (4 Colunas configuradas no Seller) */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 space-y-2">
