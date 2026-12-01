@@ -1,13 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from typing import Optional
+from typing import Optional, List
 import io
 import json
 import os
 import shutil
 import uuid
 import re
+import zipfile
 import httpx
 from pathlib import Path
 from PIL import Image, ImageOps
@@ -18,7 +19,14 @@ from app.models.user import User
 from app.models.product import Product
 from app.models.global_setting import GlobalSetting
 from app.models.integrator import Integrator
-from app.core.upload_security import validate_file_size_and_extension, sanitize_filename, read_file_safely
+from app.core.upload_security import (
+    validate_file_size_and_extension,
+    sanitize_filename,
+    read_file_safely,
+    MAX_IMAGE_SIZE_BYTES,
+    MAX_ABSOLUTE_SIZE_BYTES,
+    ALLOWED_IMAGE_EXTENSIONS,
+)
 
 router = APIRouter(prefix="/upload", tags=["upload"])
 
@@ -92,29 +100,39 @@ async def upload_cover(
     file: UploadFile = File(...),
     isbn: str = Form(...),
     product_id: Optional[int] = Form(None),
+    company_id: Optional[int] = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    if not current_user.company_id:
+    target_company_id = company_id if (current_user.type == "MASTER" and company_id) else current_user.company_id
+    if not target_company_id:
         raise HTTPException(status_code=400, detail="Usuário sem empresa vinculada.")
-        
+
     validate_file_size_and_extension(file, category="image")
 
-    clean_isbn = re.sub(r"[^a-zA-Z0-9_\-]", "", isbn.strip())
+    # Limpa ISBN removendo hífens/espaços para padronizar <ISBN>.jpg
+    clean_isbn = re.sub(r"[^0-9A-Za-z]", "", isbn.strip())
     if not clean_isbn:
-        clean_isbn = "cover"
+        raise HTTPException(status_code=400, detail="Informe um ISBN válido antes de subir a imagem de capa.")
 
-    orig_name = (file.filename or "").lower()
-    content_type = (file.content_type or "").lower()
-    ext = "png" if (orig_name.endswith(".png") or "png" in content_type) else "jpg"
-    
     try:
-        content = await read_file_safely(file, max_size_bytes=5 * 1024 * 1024)
+        content = await read_file_safely(file, max_size_bytes=MAX_IMAGE_SIZE_BYTES)
+        # Validação real do conteúdo da imagem via Pillow (bloqueia arquivos falsos/corrompidos)
+        try:
+            with Image.open(io.BytesIO(content)) as verify_img:
+                verify_img.verify()
+        except Exception:
+            raise HTTPException(
+                status_code=400,
+                detail="Arquivo de imagem inválido ou corrompido. Envie uma imagem JPG, PNG ou WEBP válida."
+            )
+
+        # Padroniza sempre como .jpg (600x900px) para compatibilidade universal (DBM, PDF Catálogo, Storefront)
         relative_url = _standardize_and_save_cover_bytes(
             raw_bytes=content,
-            company_id=current_user.company_id,
+            company_id=target_company_id,
             clean_isbn=clean_isbn,
-            ext=ext,
+            ext="jpg",
         )
     except HTTPException:
         raise
@@ -126,22 +144,34 @@ async def upload_cover(
     if product_id:
         prod = db.query(Product).filter(
             Product.id == product_id,
-            Product.company_id == current_user.company_id
+            Product.company_id == target_company_id
         ).first()
-    if not prod and clean_isbn != "cover":
+    if not prod:
         prod = db.query(Product).filter(
-            Product.company_id == current_user.company_id,
+            Product.company_id == target_company_id,
             Product.ean_gtin == clean_isbn
+        ).first()
+    if not prod:
+        prod = db.query(Product).filter(
+            Product.company_id == target_company_id,
+            Product.sku == clean_isbn
+        ).first()
+    if not prod:
+        prod = db.query(Product).filter(
+            Product.company_id == target_company_id,
+            Product.barcode == clean_isbn
         ).first()
     if prod:
         prod.cover_url = relative_url
         db.commit()
 
     return {
-        "message": f"Imagem de capa salva e padronizada ({COVER_TARGET_WIDTH}x{COVER_TARGET_HEIGHT}px) com sucesso.",
+        "message": f"Imagem de capa salva como {clean_isbn}.jpg ({COVER_TARGET_WIDTH}x{COVER_TARGET_HEIGHT}px) com sucesso.",
         "url": relative_url,
         "isbn": clean_isbn,
-        "format": ext.upper(),
+        "product_id": prod.id if prod else product_id,
+        "linked": prod is not None,
+        "format": "JPG",
     }
 
 
@@ -317,6 +347,209 @@ async def collect_cover_from_bookinfo(
         isbn=payload.isbn,
         product_id=payload.product_id,
     )
+
+
+def _extract_isbn_from_filename(raw_name: str) -> str:
+    """
+    Extrai o ISBN limpo a partir do nome do arquivo (ignorando pastas/subpastas).
+    Ex.: 'Fotos/9786560920002.jpg' -> '9786560920002'
+         '978-65-88280-71-3.jpg'  -> '9786588280713'
+    """
+    base = os.path.basename(str(raw_name or "").replace("\\", "/")).strip()
+    if not base or base.startswith(".") or base.startswith("._"):
+        return ""
+    stem = Path(base).stem
+    clean = re.sub(r"[^0-9Xx]", "", stem).upper()
+    if len(clean) < 10:
+        return ""
+    return clean
+
+
+@router.post("/covers/batch")
+async def upload_covers_batch(
+    files: List[UploadFile] = File(default=[]),
+    zip_file: Optional[UploadFile] = File(None),
+    company_id: Optional[int] = Form(None),
+    only_existing_products: bool = Form(False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Upload seguro em lote de imagens de capa nomeadas pelo ISBN (<ISBN>.jpg/.png/.webp):
+    - Aceita múltiplas imagens (ideal para envio em lotes/chunks de pasta inteira pelo frontend)
+      OU um arquivo .zip de até 15 MB.
+    - Regras de segurança mandatórias:
+      * Limite máximo de 5 MB por imagem individual.
+      * Teto absoluto de 15 MB por requisição (HTTP 413 se exceder).
+      * Validação de extensão (.jpg, .jpeg, .png, .webp) e integridade via Pillow.
+      * Proteção contra Path Traversal e Zip Bomb.
+      * Padronização para 600x900px JPEG em uploads/covers/<company_id>/<ISBN>.jpg.
+      * Vinculação automática do cover_url em prd_product pelo ISBN (ean_gtin, sku, barcode, additional_isbns).
+    """
+    target_company_id = company_id if (current_user.type == "MASTER" and company_id) else current_user.company_id
+    if not target_company_id:
+        raise HTTPException(status_code=400, detail="Usuário sem empresa vinculada.")
+
+    if not files and not zip_file:
+        raise HTTPException(status_code=400, detail="Selecione ao menos uma imagem ou arquivo .zip para importar.")
+
+    # Coleta candidatos (filename, raw_bytes) respeitando teto absoluto de 15 MB por requisição
+    total_bytes_budget = MAX_ABSOLUTE_SIZE_BYTES
+    consumed_bytes = 0
+    image_entries: List[tuple[str, bytes]] = []
+    skipped_files: List[dict] = []
+
+    # 1. Processa arquivo ZIP (até 15 MB comprimido)
+    if zip_file is not None and (zip_file.filename or "").strip():
+        z_name = sanitize_filename(zip_file.filename or "capas.zip")
+        if not z_name.lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="O arquivo compactado deve ter extensão .zip (máx. 15 MB).")
+
+        zip_bytes = await read_file_safely(zip_file, max_size_bytes=MAX_ABSOLUTE_SIZE_BYTES)
+        consumed_bytes += len(zip_bytes)
+
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > 600:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="O arquivo .zip contém mais de 600 entradas. Envie os arquivos em lotes menores ou selecione a pasta descompactada."
+                    )
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    norm_member = info.filename.replace("\\", "/")
+                    if "__MACOSX" in norm_member or os.path.basename(norm_member).startswith("._"):
+                        continue
+                    ext = Path(norm_member).suffix.lower()
+                    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+                        skipped_files.append({"file": os.path.basename(norm_member), "reason": f"Extensão não permitida ({ext or 'sem ext.'})"})
+                        continue
+                    if info.file_size > MAX_IMAGE_SIZE_BYTES:
+                        skipped_files.append({"file": os.path.basename(norm_member), "reason": "Imagem excede o limite de 5 MB"})
+                        continue
+                    raw_img = zf.read(info)
+                    if len(raw_img) > MAX_IMAGE_SIZE_BYTES:
+                        skipped_files.append({"file": os.path.basename(norm_member), "reason": "Imagem excede o limite de 5 MB"})
+                        continue
+                    image_entries.append((norm_member, raw_img))
+        except HTTPException:
+            raise
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="Arquivo .zip inválido ou corrompido.")
+
+    # 2. Processa múltiplas imagens individuais (usado pelo envio em lotes/chunks do frontend)
+    for f in (files or []):
+        orig_name = (f.filename or "").strip()
+        if not orig_name:
+            continue
+        base_name = os.path.basename(orig_name.replace("\\", "/"))
+        if base_name.startswith(".") or base_name.startswith("._"):
+            continue
+        ext = Path(base_name).suffix.lower()
+        if ext not in ALLOWED_IMAGE_EXTENSIONS:
+            skipped_files.append({"file": base_name, "reason": f"Extensão não permitida ({ext or 'sem ext.'})"})
+            continue
+
+        remaining = total_bytes_budget - consumed_bytes
+        if remaining <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="O lote excede o limite máximo permitido de 15 MB por requisição."
+            )
+
+        try:
+            raw_img = await read_file_safely(f, max_size_bytes=min(MAX_IMAGE_SIZE_BYTES, remaining))
+        except HTTPException as he:
+            if he.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
+                skipped_files.append({"file": base_name, "reason": "Excede o limite de 5 MB por imagem (ou teto de 15 MB do lote)"})
+                continue
+            raise
+        consumed_bytes += len(raw_img)
+        image_entries.append((base_name, raw_img))
+
+    if not image_entries and not skipped_files:
+        raise HTTPException(status_code=400, detail="Nenhuma imagem válida encontrada no envio.")
+
+    # 3. Carrega mapa de produtos do seller em 1 única consulta (alta performance)
+    products = db.query(Product).filter(Product.company_id == target_company_id).all()
+    isbn_to_products: dict[str, List[Product]] = {}
+
+    def _register_code(raw_code: Optional[str], prod_obj: Product) -> None:
+        ck = re.sub(r"[^0-9Xx]", "", str(raw_code or "")).upper()
+        if len(ck) >= 10:
+            bucket = isbn_to_products.setdefault(ck, [])
+            if prod_obj not in bucket:
+                bucket.append(prod_obj)
+
+    for p in products:
+        _register_code(p.ean_gtin, p)
+        _register_code(p.sku, p)
+        _register_code(p.barcode, p)
+        if p.additional_isbns:
+            for extra in re.split(r"[,;\s]+", str(p.additional_isbns)):
+                _register_code(extra, p)
+
+    saved_count = 0
+    linked_count = 0
+    linked_product_ids: set[int] = set()
+    unmatched_isbns: List[str] = []
+
+    for member_name, raw_img in image_entries:
+        base_name = os.path.basename(member_name.replace("\\", "/"))
+        clean_isbn = _extract_isbn_from_filename(base_name)
+        if not clean_isbn:
+            skipped_files.append({"file": base_name, "reason": "Nome do arquivo não contém um ISBN válido (mín. 10 dígitos)"})
+            continue
+
+        # Valida que os bytes são realmente uma imagem válida
+        try:
+            with Image.open(io.BytesIO(raw_img)) as verify_img:
+                verify_img.verify()
+        except Exception:
+            skipped_files.append({"file": base_name, "reason": "Arquivo de imagem corrompido ou formato inválido"})
+            continue
+
+        matched_prods = isbn_to_products.get(clean_isbn, [])
+        if only_existing_products and not matched_prods:
+            unmatched_isbns.append(clean_isbn)
+            continue
+
+        relative_url = _standardize_and_save_cover_bytes(
+            raw_bytes=raw_img,
+            company_id=target_company_id,
+            clean_isbn=clean_isbn,
+            ext="jpg",
+        )
+        saved_count += 1
+
+        if matched_prods:
+            for mp in matched_prods:
+                mp.cover_url = relative_url
+                linked_product_ids.add(mp.id)
+            linked_count += len(matched_prods)
+        else:
+            unmatched_isbns.append(clean_isbn)
+
+    if linked_product_ids:
+        db.commit()
+
+    return {
+        "success": True,
+        "company_id": target_company_id,
+        "folder": f"/uploads/covers/{target_company_id}/",
+        "saved_count": saved_count,
+        "linked_count": len(linked_product_ids),
+        "unmatched_count": len(unmatched_isbns),
+        "skipped_count": len(skipped_files),
+        "unmatched_isbns": unmatched_isbns[:100],
+        "skipped_files": skipped_files[:50],
+        "message": (
+            f"{saved_count} capa(s) padronizada(s) em /uploads/covers/{target_company_id}/ "
+            f"e {len(linked_product_ids)} produto(s) vinculado(s) automaticamente por ISBN."
+        ),
+    }
 
 
 @router.post("/image")
