@@ -556,5 +556,22 @@ Quando um Seller seleciona produtos do catálogo/Horus e ativa a integração pa
   7. **Passo 6 — Status Final e Expedição (`AltStatus_Pedido` + `Pular_expedicao`)**:
      - Avança o status do pedido via `AltStatus_Pedido` (ex.: `STA_PEDIDO = "LEX"`) e, se `pular_expedicao = True`, chama `Pular_expedicao` com `COD_LOCAL`.
 
+---
+
+## 🔒 16. Regra Mandatória de Proteção do Banco SQL Server do Horus ERP (Somente Leitura)
+
+> [!CAUTION]
+> **É TERMINANTEMENTE PROIBIDO executar comandos de escrita de dados (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) ou alterações estruturais (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `EXEC` de escrita) no banco SQL Server do Horus ERP.**
+
+### Diretrizes Obrigatórias:
+1. **Apenas `SELECT` no Horus SQL**:
+   - Toda consulta direta ao banco SQL Server do Horus ERP (`HorusSQLClient`) deve utilizar **exclusivamente comandos `SELECT`** (preferencialmente com `WITH (NOLOCK)` para não gerar bloqueios nem impactar o ERP em produção).
+   - A única exceção estrutural admissível, somente mediante necessidade técnica comprovada e autorização explícita do usuário, é a criação de `VIEW`s de leitura (`CREATE VIEW`), **nunca** modificando tabelas, índices, triggers ou dados existentes do Horus.
+2. **Persistência e Snapshots Exclusivamente no PostgreSQL do Cronuz**:
+   - Todo armazenamento de snapshots, congelamento de vendas passadas, relatórios gerenciais, parâmetros de estoque mínimo, metas ou tabelas auxiliares deve ser criado e mantido **exclusivamente no banco PostgreSQL do Cronuz B2B**.
+3. **Escrita no Horus Somente via API Oficial (`TServerB2B`)**:
+   - Qualquer operação legítima de envio de pedidos, clientes ou conferências ao Horus ERP deve ocorrer exclusivamente pelos endpoints homologados da API REST `TServerB2B` (nunca por `INSERT`/`UPDATE` direto no SQL Server).
+
+
 
 

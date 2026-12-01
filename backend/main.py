@@ -107,6 +107,7 @@ from app.api import school_storefront as school_storefront_api
 from app.models import school as school_models
 from app.api import master_sessions
 from app.api import dbm as dbm_api
+from app.api import dbm_reports as dbm_reports_api
 from app.api import horus_analise_itens as horus_analise_itens_api
 from app.api import horus_purchases as horus_purchases_api
 from app.api import cafeteria as cafeteria_api
@@ -130,6 +131,7 @@ from app.models import horus_bi_sale as horus_bi_sale_models
 from app.models import global_setting as global_setting_models
 from app.models import b2c_storefront as b2c_storefront_models
 from app.models import dbm_proposal as dbm_proposal_models
+from app.models import dbm_sales_snapshot as dbm_sales_snapshot_models
 from app.models import mercadolivre as mercadolivre_models
 from app.models import estantevirtual as estantevirtual_models
 from app.models import event_management as event_management_models
@@ -189,6 +191,7 @@ product_address_models.Base.metadata.create_all(bind=engine)
 horus_bi_sale_models.Base.metadata.create_all(bind=engine)
 b2c_storefront_models.Base.metadata.create_all(bind=engine)
 dbm_proposal_models.Base.metadata.create_all(bind=engine)
+dbm_sales_snapshot_models.Base.metadata.create_all(bind=engine)
 mercadolivre_models.Base.metadata.create_all(bind=engine)
 estantevirtual_models.Base.metadata.create_all(bind=engine)
 event_management_models.Base.metadata.create_all(bind=engine)
@@ -437,6 +440,7 @@ if _SERVER_ROLE != "horus_api_only":
     app.include_router(school_storefront_api.router)
     app.include_router(master_sessions.router)
     app.include_router(dbm_api.router)
+    app.include_router(dbm_reports_api.router)
     app.include_router(horus_analise_itens_api.router)
     app.include_router(horus_purchases_api.router)
     app.include_router(cafeteria_api.router)
