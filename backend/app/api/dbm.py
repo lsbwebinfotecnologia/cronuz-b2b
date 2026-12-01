@@ -5875,6 +5875,192 @@ def batch_enrich_dbm_products_metrics(
     }
 
 
+# ── Relatório PDF Catálogo / Apresentação Editorial (Mesa DBM /proposals/desk) ─
+
+class DbmCatalogPdfItemInput(BaseModel):
+    product_id: Optional[int] = None
+    horus_cod_item: Optional[int] = None
+    isbn: Optional[str] = None
+    title: Optional[str] = None
+    cover_price: Optional[float] = 0.0
+    qty: Optional[int] = 0
+    discount_pct: Optional[float] = 0.0
+
+
+class DbmCatalogPdfRequest(BaseModel):
+    company_id: Optional[int] = None
+    header_title: Optional[str] = None
+    city: Optional[str] = None
+    footer_website: Optional[str] = None
+    footer_email: Optional[str] = None
+    footer_phone: Optional[str] = None
+    include_intro_text: bool = False
+    intro_html: Optional[str] = None
+    show_totals: bool = True
+    show_order_quantities: bool = False
+    items: List[DbmCatalogPdfItemInput] = []
+
+
+@router.post("/proposals-desk/catalog-pdf")
+def generate_dbm_proposal_catalog_pdf(
+    payload: DbmCatalogPdfRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Gera o PDF A4 Catálogo / Apresentação Editorial a partir dos itens do orçamento na Mesa DBM
+    (/proposals/desk), enriquecendo capas, ficha técnica (mês/ano, formato cm, páginas, ISBN,
+    acabamento) e sinopse diretamente do cadastro de produtos DBM (prd_product).
+    """
+    import io as _io
+    import re as _re
+    from fastapi.responses import StreamingResponse
+    from app.models.company import Company
+    from app.models.product import Product
+    from app.services.dbm_catalog_pdf import build_dbm_catalog_pdf
+
+    seller_id = _resolve_seller_id(current_user, payload.company_id)
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Adicione ao menos um item no pedido antes de gerar o PDF Catálogo.")
+
+    company = db.query(Company).filter(Company.id == seller_id).first()
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == seller_id).first()
+    pdf_cfg = (getattr(settings, "dbm_pdf_catalog_config", None) or {}) if settings else {}
+    if not isinstance(pdf_cfg, dict):
+        pdf_cfg = {}
+
+    brand_name = (company.name if company and company.name else "Editora").strip()
+    header_title = (payload.header_title or brand_name).strip()
+    city = (
+        (payload.city or "").strip()
+        or str(pdf_cfg.get("city") or "").strip()
+        or (company.city.strip() if company and company.city else "")
+        or "São Paulo"
+    )
+    footer_website = (
+        (payload.footer_website if payload.footer_website is not None else str(pdf_cfg.get("website") or ""))
+    ).strip()
+    footer_email = (
+        (payload.footer_email if payload.footer_email is not None else str(pdf_cfg.get("email") or ""))
+    ).strip()
+    footer_phone = (
+        (payload.footer_phone if payload.footer_phone is not None else str(pdf_cfg.get("phone") or ""))
+    ).strip()
+
+    cover_primary_base = (settings.cover_image_base_url or "").strip().rstrip("/") if settings else ""
+    cover_secondary_base = (getattr(settings, "cover_image_secondary_base_url", None) or "").strip().rstrip("/") if settings else ""
+
+    logo_candidates: List[str] = []
+    if company and company.logo and str(company.logo).strip():
+        logo_candidates.append(str(company.logo).strip())
+
+    # Consulta única de todos os produtos DBM do seller para enriquecimento instantâneo
+    def _clean_isbn(v: Any) -> str:
+        return _re.sub(r"[^0-9Xx]", "", str(v or "")).upper()
+
+    products = db.query(Product).filter(Product.company_id == seller_id).all()
+    by_id: Dict[int, Product] = {}
+    by_horus: Dict[int, Product] = {}
+    by_isbn: Dict[str, Product] = {}
+    for p in products:
+        by_id[p.id] = p
+        if p.horus_cod_item:
+            by_horus[int(p.horus_cod_item)] = p
+        for raw_code in (p.ean_gtin, p.sku, p.barcode):
+            ck = _clean_isbn(raw_code)
+            if ck and ck not in by_isbn:
+                by_isbn[ck] = p
+
+    enriched_items: List[Dict[str, Any]] = []
+    for raw_it in payload.items:
+        clean_isbn = _clean_isbn(raw_it.isbn)
+        prod: Optional[Product] = None
+        if raw_it.product_id and raw_it.product_id in by_id:
+            prod = by_id[raw_it.product_id]
+        elif raw_it.horus_cod_item and int(raw_it.horus_cod_item) in by_horus:
+            prod = by_horus[int(raw_it.horus_cod_item)]
+        elif clean_isbn and clean_isbn in by_isbn:
+            prod = by_isbn[clean_isbn]
+
+        eff_isbn = clean_isbn or (_clean_isbn(prod.ean_gtin or prod.sku) if prod else "")
+
+        # Data de lançamento no formato "M / AAAA" (ex: 3 / 2023)
+        launch_label = ""
+        if prod:
+            lm = prod.launch_month
+            ly = prod.launch_year
+            if (not lm or not ly) and prod.launch_date:
+                lm = prod.launch_date.month
+                ly = prod.launch_date.year
+            if lm and ly:
+                launch_label = f"{int(lm)} / {int(ly)}"
+            elif ly:
+                launch_label = str(int(ly))
+
+        # Candidatos de capa (disco local primeiro, depois URLs configuradas)
+        cover_candidates: List[str] = []
+        if prod and prod.cover_url and str(prod.cover_url).strip():
+            cover_candidates.append(str(prod.cover_url).strip())
+        if eff_isbn:
+            cover_candidates.append(f"/uploads/covers/{seller_id}/{eff_isbn}.jpg")
+            cover_candidates.append(f"/uploads/covers/{seller_id}/{eff_isbn}.png")
+            cover_candidates.append(f"/uploads/{seller_id}/products/{eff_isbn}.jpg")
+            if cover_primary_base:
+                cover_candidates.append(f"{cover_primary_base}/{eff_isbn}.jpg")
+                cover_candidates.append(f"{cover_primary_base}/{eff_isbn}.png")
+            if cover_secondary_base:
+                cover_candidates.append(f"{cover_secondary_base}/{eff_isbn}.jpg")
+
+        synopsis = ""
+        if prod:
+            synopsis = (prod.long_description or "").strip() or (prod.short_description or "").strip()
+
+        eff_title = (raw_it.title or "").strip() or (prod.name.strip() if prod and prod.name else "Sem título")
+        eff_price = float(raw_it.cover_price or 0.0)
+        if eff_price <= 0 and prod and prod.base_price:
+            eff_price = float(prod.base_price)
+
+        enriched_items.append({
+            "title": eff_title,
+            "isbn": eff_isbn or (raw_it.isbn or ""),
+            "launch_label": launch_label,
+            "width_cm": prod.width_cm if prod else None,
+            "height_cm": prod.height_cm if prod else None,
+            "pages": prod.pages if prod else None,
+            "binding_finish": prod.binding_finish if prod else None,
+            "synopsis": synopsis,
+            "cover_price": eff_price,
+            "qty": int(raw_it.qty or 0),
+            "discount_pct": float(raw_it.discount_pct or 0.0),
+            "cover_candidates": cover_candidates,
+        })
+
+    pdf_bytes = build_dbm_catalog_pdf(
+        brand_name=brand_name,
+        logo_candidates=logo_candidates,
+        header_title=header_title,
+        city=city,
+        footer_website=footer_website,
+        footer_email=footer_email,
+        footer_phone=footer_phone,
+        include_intro_text=bool(payload.include_intro_text),
+        intro_html=payload.intro_html,
+        show_totals=bool(payload.show_totals),
+        show_order_quantities=bool(payload.show_order_quantities),
+        items=enriched_items,
+    )
+
+    safe_slug = _re.sub(r"[^A-Za-z0-9_-]+", "_", header_title).strip("_")[:40] or "Catalogo"
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    filename = f"Catalogo_{safe_slug}_{today_str}.pdf"
+
+    return StreamingResponse(
+        _io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
 
 
 

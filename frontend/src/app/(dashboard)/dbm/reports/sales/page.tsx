@@ -1,8 +1,10 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import Link from 'next/link';
 import {
   BarChart3,
+  CalendarRange,
   Building2,
   Layers,
   Tag,
@@ -30,6 +32,8 @@ import {
   AlertCircle,
   X,
   Database,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getToken, getUser } from '@/lib/auth';
@@ -140,11 +144,50 @@ function formatSyncDate(iso: string | null): string {
   }
 }
 
+function getKpiPrefStorageKey(): string {
+  if (typeof window === 'undefined') return 'cronuz_dbm_sales_show_kpis_default';
+  try {
+    const u = getUser();
+    const uid = u?.id || u?.email || 'anon';
+    const cid = u?.company_id || 'default';
+    return `cronuz_dbm_sales_show_kpis_${cid}_${uid}`;
+  } catch {
+    return 'cronuz_dbm_sales_show_kpis_default';
+  }
+}
+
 export default function DbmSalesReportPage() {
   const [companyId] = useState<number>(() => {
     const u = getUser();
     return u?.company_id || 1;
   });
+
+  // Preferência salva por usuário logado para exibir/ocultar os cards de resumo
+  const [showKpiCards, setShowKpiCards] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const saved = localStorage.getItem(getKpiPrefStorageKey());
+      if (saved !== null) {
+        setShowKpiCards(saved === 'true');
+      }
+    } catch {
+      // ignora erro de storage
+    }
+  }, []);
+
+  const handleToggleKpiCards = () => {
+    setShowKpiCards((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(getKpiPrefStorageKey(), String(next));
+      } catch {
+        // ignora erro de storage
+      }
+      return next;
+    });
+  };
 
   // Dados brutos do snapshot PostgreSQL
   const [data, setData] = useState<ReportApiResponse | null>(null);
@@ -712,10 +755,19 @@ export default function DbmSalesReportPage() {
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/60 px-2.5 py-0.5 text-xs font-bold text-indigo-700 dark:text-indigo-300">
-                <BarChart3 className="w-3.5 h-3.5" />
-                DBM Gerencial
-              </span>
+              <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 text-xs font-semibold">
+                <span className="inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-slate-900 px-2.5 py-1 text-indigo-700 dark:text-indigo-300 shadow-2xs">
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  Análise Acumulada
+                </span>
+                <Link
+                  href="/dbm/reports/annual"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+                >
+                  <CalendarRange className="w-3.5 h-3.5" />
+                  Vendas Anuais (Ciclos)
+                </Link>
+              </div>
               <span className="inline-flex items-center gap-1 rounded-lg bg-sky-50 dark:bg-sky-950/50 border border-sky-200/70 dark:border-sky-800/60 px-2.5 py-0.5 text-xs font-semibold text-sky-700 dark:text-sky-300">
                 <Snowflake className="w-3.5 h-3.5" />
                 {data ? `${data.frozen_months_count} meses congelados` : 'Carregando...'}
@@ -734,8 +786,22 @@ export default function DbmSalesReportPage() {
             </p>
           </div>
 
-          {/* Ações Principais: Sincronizar (Recentes / Avançado) + Exportar Excel */}
+          {/* Ações Principais: Ocultar/Exibir Cards + Sincronizar + Exportar Excel */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleKpiCards}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[13px] font-semibold transition-colors cursor-pointer ${
+                showKpiCards
+                  ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+              title="Mostrar ou ocultar os cards de resumo (preferência salva no seu usuário)"
+            >
+              {showKpiCards ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              <span>{showKpiCards ? 'Ocultar Cards' : 'Mostrar Cards'}</span>
+            </button>
+
             {/* Split Button: Atualizar Recentes + Menu Recalcular */}
             <div className="relative inline-flex rounded-xl shadow-xs" ref={syncMenuRef}>
               <button
@@ -863,7 +929,8 @@ export default function DbmSalesReportPage() {
         </div>
       </div>
 
-      {/* ── KPIs Executivos da Visão Ativa ────────────────────────────────────── */}
+      {/* ── KPIs Executivos da Visão Ativa (Ocultável e salvo por usuário) ──── */}
+      {showKpiCards && (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* Card 1: Período Mais Recente */}
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-2xs">
@@ -948,6 +1015,7 @@ export default function DbmSalesReportPage() {
           </div>
         </div>
       </div>
+      )}
 
       {/* ── Barra Dinâmica de 1 Clique (Pivot + Filtros) ──────────────────────── */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-2xs space-y-3">
@@ -1198,7 +1266,7 @@ export default function DbmSalesReportPage() {
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto max-h-[68vh] overflow-y-auto">
+          <div className={`overflow-x-auto overflow-y-auto ${showKpiCards ? 'max-h-[64vh]' : 'max-h-[75vh]'}`}>
             <table className="w-full border-collapse text-left">
               <thead className="sticky top-0 z-30 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
                 <tr>

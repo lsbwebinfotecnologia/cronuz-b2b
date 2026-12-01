@@ -879,3 +879,241 @@ def export_dbm_sales_excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
+
+
+_PT_MONTH_ABBR = [
+    "", "Jan", "Fev", "Mar", "Abr", "Mai", "Jun",
+    "Jul", "Ago", "Set", "Out", "Nov", "Dez",
+]
+
+
+def _write_annual_matrix_sheet(
+    ws: Any,
+    title_banner: str,
+    first_col_label: str,
+    month_headers: List[str],
+    rows: List[Dict[str, Any]],
+    metric: str,
+) -> None:
+    is_money = metric == "value"
+    num_fmt = 'R$ #,##0.00' if is_money else '#,##0'
+
+    title_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    total_col_fill = PatternFill(start_color="EEF2FF", end_color="EEF2FF", fill_type="solid")
+    footer_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    thin_side = Side(style="thin", color="CBD5E1")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    headers = [first_col_label, "TOTAL"] + month_headers + ["Média Mensal"]
+    total_cols = len(headers)
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
+    t_cell = ws.cell(row=1, column=1, value=title_banner)
+    t_cell.fill = title_fill
+    t_cell.font = Font(color="FFFFFF", bold=True, size=12)
+    t_cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 26
+
+    for c_idx, h_text in enumerate(headers, start=1):
+        c = ws.cell(row=2, column=c_idx, value=h_text)
+        c.fill = header_fill
+        c.font = Font(color="FFFFFF", bold=True, size=10)
+        c.alignment = Alignment(horizontal="left" if c_idx == 1 else "right", vertical="center")
+        c.border = cell_border
+    ws.row_dimensions[2].height = 22
+
+    slot_totals = [0.0] * 12
+    grand_total = 0.0
+
+    for r_idx, row in enumerate(rows, start=3):
+        slots = row["slots"]  # list of 12 floats (or None)
+        row_total = round(sum(v for v in slots if v is not None), 2)
+        filled_months = sum(1 for v in slots if v is not None and abs(v) > 0.005)
+        avg_val = round(row_total / filled_months, 2) if filled_months > 0 else 0.0
+        grand_total = round(grand_total + row_total, 2)
+
+        vals: List[Any] = [row["label"], row_total]
+        for s_i, sv in enumerate(slots):
+            if sv is not None and abs(sv) > 0.005:
+                vals.append(round(sv, 2))
+                slot_totals[s_i] = round(slot_totals[s_i] + sv, 2)
+            else:
+                vals.append(None)
+        vals.append(avg_val)
+
+        for c_idx, val in enumerate(vals, start=1):
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.border = cell_border
+            if c_idx == 2:
+                cell.fill = total_col_fill
+            elif r_idx % 2 == 0:
+                cell.fill = zebra_fill
+
+            if c_idx == 1:
+                cell.font = Font(bold=True, size=10, color="0F172A")
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            else:
+                cell.number_format = num_fmt
+                cell.font = Font(bold=(c_idx == 2), size=10)
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+
+    # Linha de Total Geral
+    tot_r = len(rows) + 3
+    tot_vals: List[Any] = ["TOTAL GERAL", grand_total] + [round(v, 2) for v in slot_totals] + [
+        round(grand_total / max(1, len(rows)), 2) if rows else 0.0
+    ]
+    for c_idx, val in enumerate(tot_vals, start=1):
+        cell = ws.cell(row=tot_r, column=c_idx, value=val)
+        cell.fill = footer_fill
+        cell.border = cell_border
+        cell.font = Font(bold=True, size=10, color="0F172A")
+        if c_idx == 1:
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+        else:
+            cell.number_format = num_fmt
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+
+    ws.freeze_panes = "C3"
+    ws.column_dimensions["A"].width = 18
+    ws.column_dimensions["B"].width = 18
+    for c_idx in range(3, total_cols + 1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = 15
+
+
+@router.get("/annual/export-excel")
+def export_dbm_annual_cycles_excel(
+    company_id: Optional[int] = Query(None),
+    cycle_start_month: int = Query(7, ge=1, le=12, description="Mês inicial do ciclo de 12 meses (padrão 7 = Julho)"),
+    group_filter: Optional[str] = Query(None),
+    segment_filter: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Exporta planilha gerencial Excel de Vendas Anuais com 4 abas:
+    - Ciclos (12 meses sequenciais a partir de cycle_start_month, padrão Julho) — R$ e Qtde
+    - Ano Civil (Jan a Dez) — R$ e Qtde
+    """
+    seller_id = _resolve_seller_id(current_user, company_id)
+    data = _load_enriched_snapshots(db, seller_id)
+    records = data["records"]
+
+    if group_filter and group_filter.strip() and group_filter.strip().upper() != "ALL":
+        gf = group_filter.strip().lower()
+        records = [r for r in records if r["group_name"].lower() == gf]
+    if segment_filter and segment_filter.strip() and segment_filter.strip().upper() != "ALL":
+        sf = segment_filter.strip().lower()
+        records = [r for r in records if r["segment"].lower() == sf]
+
+    # Agrega por (year, month)
+    ym_agg: Dict[Tuple[int, int], Dict[str, float]] = {}
+    for r in records:
+        k = (int(r["year"]), int(r["month"]))
+        if k not in ym_agg:
+            ym_agg[k] = {"value": 0.0, "qty": 0.0}
+        ym_agg[k]["value"] += float(r["net_value"] or 0.0)
+        ym_agg[k]["qty"] += float(r["net_qty"] or 0.0)
+
+    m_start = max(1, min(12, int(cycle_start_month)))
+    cycle_month_nums = [((m_start - 1 + i) % 12) + 1 for i in range(12)]
+    cycle_headers = [f"{i + 1:02d}_{_PT_MONTH_ABBR[m]}" for i, m in enumerate(cycle_month_nums)]
+    cal_headers = [f"{m:02d}_{_PT_MONTH_ABBR[m]}" for m in range(1, 13)]
+
+    def _build_rows(mode: str, metric: str) -> List[Dict[str, Any]]:
+        buckets: Dict[int, List[Optional[float]]] = {}
+        for (yr, mo), vals in ym_agg.items():
+            v = vals[metric]
+            if mode == "cycle":
+                if m_start == 1:
+                    c_yr = yr
+                    slot = mo - 1
+                elif mo >= m_start:
+                    c_yr = yr
+                    slot = mo - m_start
+                else:
+                    c_yr = yr - 1
+                    slot = (12 - m_start) + mo
+            else:
+                c_yr = yr
+                slot = mo - 1
+
+            if c_yr not in buckets:
+                buckets[c_yr] = [None] * 12
+            buckets[c_yr][slot] = round((buckets[c_yr][slot] or 0.0) + v, 2)
+
+        out: List[Dict[str, Any]] = []
+        for yr in sorted(buckets.keys(), reverse=True):
+            slots = buckets[yr]
+            if not any(x is not None and abs(x) > 0.005 for x in slots):
+                continue
+            lbl = (
+                f"{yr}/{str(yr + 1)[-2:]}"
+                if (mode == "cycle" and m_start > 1)
+                else str(yr)
+            )
+            out.append({"year": yr, "label": lbl, "slots": slots})
+        return out
+
+    scope_suffix = ""
+    if group_filter and group_filter.strip().upper() != "ALL":
+        scope_suffix += f" • Grupo: {group_filter.strip()}"
+    if segment_filter and segment_filter.strip().upper() != "ALL":
+        scope_suffix += f" • SicCode: {segment_filter.strip()}"
+
+    start_abbr = _PT_MONTH_ABBR[m_start]
+    end_abbr = _PT_MONTH_ABBR[cycle_month_nums[-1]]
+
+    wb = openpyxl.Workbook()
+    sheets_spec = [
+        (
+            "Ciclos_Vendas_R$",
+            f"Vendas Anuais por Ciclo ({start_abbr} a {end_abbr}) — Valor Líquido (R$){scope_suffix}",
+            "Ciclo",
+            cycle_headers,
+            _build_rows("cycle", "value"),
+            "value",
+        ),
+        (
+            "Ano_Civil_Vendas_R$",
+            f"Vendas Anuais (Ano Civil Jan–Dez) — Valor Líquido (R$){scope_suffix}",
+            "Ano",
+            cal_headers,
+            _build_rows("calendar", "value"),
+            "value",
+        ),
+        (
+            "Ciclos_Livros_Qtde",
+            f"Vendas Anuais por Ciclo ({start_abbr} a {end_abbr}) — Livros (Qtde){scope_suffix}",
+            "Ciclo",
+            cycle_headers,
+            _build_rows("cycle", "qty"),
+            "qty",
+        ),
+        (
+            "Ano_Civil_Livros_Qtde",
+            f"Vendas Anuais (Ano Civil Jan–Dez) — Livros (Qtde){scope_suffix}",
+            "Ano",
+            cal_headers,
+            _build_rows("calendar", "qty"),
+            "qty",
+        ),
+    ]
+
+    for idx, (s_name, banner, col_lbl, hdrs, rws, met) in enumerate(sheets_spec):
+        ws = wb.active if idx == 0 else wb.create_sheet(title=s_name)
+        ws.title = s_name
+        _write_annual_matrix_sheet(ws, banner, col_lbl, hdrs, rws, met)
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    fname = f"DBM_Vendas_Anuais_Ciclos_{start_abbr}_{end_abbr}_{today_str}.xlsx"
+
+    stream = io.BytesIO()
+    wb.save(stream)
+    stream.seek(0)
+    return StreamingResponse(
+        stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
