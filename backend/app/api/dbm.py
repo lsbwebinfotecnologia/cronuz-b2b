@@ -5913,9 +5913,12 @@ def generate_dbm_proposal_catalog_pdf(
     acabamento) e sinopse diretamente do cadastro de produtos DBM (prd_product).
     """
     import io as _io
+    import json as _json
     import re as _re
     from fastapi.responses import StreamingResponse
     from app.models.company import Company
+    from app.models.global_setting import GlobalSetting
+    from app.models.integrator import Integrator
     from app.models.product import Product
     from app.services.dbm_catalog_pdf import build_dbm_catalog_pdf
 
@@ -6035,6 +6038,42 @@ def generate_dbm_proposal_catalog_pdf(
             "cover_candidates": cover_candidates,
         })
 
+    # Resolve token da Bookinfo Metadados (1º do Seller, 2º Conta Geral configurada no Master)
+    bookinfo_token = ""
+    bookinfo_env = "prod"
+    try:
+        seller_bi = db.query(Integrator).filter(
+            Integrator.company_id == seller_id,
+            Integrator.platform == "BOOKINFO",
+            Integrator.active == True,
+        ).first()
+        if seller_bi and seller_bi.credentials:
+            creds = _json.loads(seller_bi.credentials) if isinstance(seller_bi.credentials, str) else seller_bi.credentials
+            if isinstance(creds, dict):
+                s_tok = creds.get("TokenMetadados") or creds.get("token_metadados")
+                if s_tok and str(s_tok).strip():
+                    bookinfo_token = str(s_tok).strip()
+                    bookinfo_env = str(creds.get("Ambiente") or "prod").strip().lower()
+    except Exception:
+        pass
+
+    if not bookinfo_token:
+        try:
+            tok_setting = db.query(GlobalSetting).filter(GlobalSetting.key == "bookinfo_default_metadata_token").first()
+            env_setting = db.query(GlobalSetting).filter(GlobalSetting.key == "bookinfo_default_metadata_env").first()
+            if tok_setting and tok_setting.value and tok_setting.value.strip():
+                bookinfo_token = tok_setting.value.strip()
+                if env_setting and env_setting.value and env_setting.value.strip():
+                    bookinfo_env = env_setting.value.strip().lower()
+        except Exception:
+            pass
+
+    bookinfo_base_url = (
+        "https://api.bookinfometadados.com.br/api/v1.5"
+        if bookinfo_env == "prod"
+        else "https://sandbox.bookinfometadados.com.br/api/v1.5"
+    )
+
     pdf_bytes = build_dbm_catalog_pdf(
         brand_name=brand_name,
         logo_candidates=logo_candidates,
@@ -6048,6 +6087,8 @@ def generate_dbm_proposal_catalog_pdf(
         show_totals=bool(payload.show_totals),
         show_order_quantities=bool(payload.show_order_quantities),
         items=enriched_items,
+        bookinfo_token=bookinfo_token or None,
+        bookinfo_base_url=bookinfo_base_url if bookinfo_token else None,
     )
 
     safe_slug = _re.sub(r"[^A-Za-z0-9_-]+", "_", header_title).strip("_")[:40] or "Catalogo"

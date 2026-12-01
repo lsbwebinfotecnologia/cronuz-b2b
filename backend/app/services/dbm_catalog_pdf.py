@@ -20,19 +20,27 @@ from __future__ import annotations
 
 import html
 import io
+import json
 import logging
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from fpdf import FPDF
 from PIL import Image
 
 log = logging.getLogger(__name__)
+
+# Cache leve em memória (TTL 24h, teto 2000 ISBNs) para evitar chamadas repetidas à Bookinfo
+_BOOKINFO_META_CACHE: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
+_BOOKINFO_CACHE_TTL_SEC = 86400.0
+_BOOKINFO_CACHE_MAX_SIZE = 2000
 
 _PT_MONTHS_FULL = [
     "",
@@ -228,10 +236,12 @@ def _load_image_bytes(
         raw_bytes: Optional[bytes] = None
         src_clean = str(src).strip()
 
-        # 1. Caminho local em uploads/
+        # 1. Caminho local em uploads/ (incluindo /api/uploads/)
+        if src_clean.startswith("/api/uploads/"):
+            src_clean = src_clean[4:]  # remove prefixo /api
         if src_clean.startswith("/uploads/") or src_clean.startswith("uploads/"):
             rel = src_clean.lstrip("/")
-            for base in (_PROJECT_ROOT, _BACKEND_ROOT, Path.cwd()):
+            for base in (_BACKEND_ROOT, _PROJECT_ROOT, Path.cwd()):
                 p = base / rel
                 if p.is_file():
                     try:
@@ -409,6 +419,72 @@ def _measure_multiline_height(pdf: DbmCatalogPDF, width: float, line_h: float, t
     return len(lines) * line_h
 
 
+def _fetch_bookinfo_metadata_by_isbn(
+    isbn: str,
+    token: str,
+    base_url: str,
+    timeout_sec: float = 4.5,
+) -> Optional[Dict[str, Any]]:
+    """
+    Consulta metadados (capa + fallback sinopse/páginas) na API Bookinfo Metadados v1.5
+    usando o token do seller ou o token global configurado no Master.
+    Inclui cache em memória de 24h para manter a geração do PDF rápida.
+    """
+    clean_isbn = re.sub(r"[^0-9Xx]", "", str(isbn or "")).upper()
+    if len(clean_isbn) < 10 or not token or not base_url:
+        return None
+
+    now_ts = time.time()
+    cached = _BOOKINFO_META_CACHE.get(clean_isbn)
+    if cached and (now_ts - cached[0]) < _BOOKINFO_CACHE_TTL_SEC:
+        return cached[1]
+
+    url = f"{base_url.rstrip('/')}/book?{urlencode({'isbn': clean_isbn})}"
+    result: Optional[Dict[str, Any]] = None
+    try:
+        req = Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "User-Agent": "CronuzDBM-CatalogPDF/1.0",
+            },
+        )
+        with urlopen(req, timeout=timeout_sec) as resp:
+            if getattr(resp, "status", 200) == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                books = payload.get("books") if isinstance(payload, dict) else None
+                if isinstance(books, list) and books:
+                    b = books[0] if isinstance(books[0], dict) else {}
+                    cover_urls: List[str] = []
+                    imgs = b.get("imagens")
+                    if isinstance(imgs, dict):
+                        p_capa = imgs.get("imagem_primeira_capa")
+                        if isinstance(p_capa, dict):
+                            for sz in ("grande", "media", "pequena"):
+                                u = p_capa.get(sz)
+                                if isinstance(u, str) and u.strip():
+                                    cover_urls.append(u.strip())
+                        elif isinstance(p_capa, str) and p_capa.strip():
+                            cover_urls.append(p_capa.strip())
+
+                    medidas = b.get("medidas") if isinstance(b.get("medidas"), dict) else {}
+                    result = {
+                        "cover_urls": cover_urls,
+                        "synopsis": (b.get("sinopse") or "").strip() if isinstance(b.get("sinopse"), str) else "",
+                        "pages": medidas.get("paginas"),
+                    }
+    except Exception as e:
+        log.debug(f"[DbmCatalogPDF] Bookinfo fallback indisponível para ISBN {clean_isbn}: {e}")
+        return None
+
+    # Evita crescimento ilimitado do cache em memória
+    if len(_BOOKINFO_META_CACHE) >= _BOOKINFO_CACHE_MAX_SIZE:
+        _BOOKINFO_META_CACHE.clear()
+    _BOOKINFO_META_CACHE[clean_isbn] = (now_ts, result)
+    return result
+
+
 def build_dbm_catalog_pdf(
     *,
     brand_name: str,
@@ -423,6 +499,8 @@ def build_dbm_catalog_pdf(
     show_totals: bool,
     show_order_quantities: bool,
     items: List[Dict[str, Any]],
+    bookinfo_token: Optional[str] = None,
+    bookinfo_base_url: Optional[str] = None,
 ) -> bytes:
     """
     Constrói o PDF A4 completo e retorna os bytes prontos para StreamingResponse.
@@ -438,18 +516,43 @@ def build_dbm_catalog_pdf(
         logo_img = _load_image_bytes(logo_candidates, max_width_px=380, max_height_px=140, as_png=True, timeout_sec=3.0)
 
     cover_results: Dict[int, Optional[Tuple[bytes, int, int, str]]] = {}
+    bookinfo_fallbacks: Dict[int, Dict[str, Any]] = {}
 
-    def _fetch_cover(idx_and_cands: Tuple[int, List[str]]) -> Tuple[int, Optional[Tuple[bytes, int, int, str]]]:
-        idx, cands = idx_and_cands
-        if not cands:
-            return idx, None
-        return idx, _load_image_bytes(cands, max_width_px=260, max_height_px=380, as_png=False, timeout_sec=3.0)
+    def _fetch_cover(idx_and_item: Tuple[int, Dict[str, Any]]) -> Tuple[int, Optional[Tuple[bytes, int, int, str]], Optional[Dict[str, Any]]]:
+        idx, item = idx_and_item
+        cands = item.get("cover_candidates") or []
+        img_data = _load_image_bytes(cands, max_width_px=260, max_height_px=380, as_png=False, timeout_sec=3.0) if cands else None
+        extra_meta: Optional[Dict[str, Any]] = None
+
+        # Fallback automático na Bookinfo Metadados (conta geral Master ou do Seller) se faltou capa
+        if img_data is None and bookinfo_token and bookinfo_base_url and item.get("isbn"):
+            bi_meta = _fetch_bookinfo_metadata_by_isbn(
+                isbn=str(item.get("isbn") or ""),
+                token=bookinfo_token,
+                base_url=bookinfo_base_url,
+                timeout_sec=4.5,
+            )
+            if bi_meta:
+                extra_meta = bi_meta
+                bi_covers = bi_meta.get("cover_urls") or []
+                if bi_covers:
+                    img_data = _load_image_bytes(
+                        bi_covers,
+                        max_width_px=260,
+                        max_height_px=380,
+                        as_png=False,
+                        timeout_sec=4.0,
+                    )
+
+        return idx, img_data, extra_meta
 
     if items:
         with ThreadPoolExecutor(max_workers=min(8, max(1, len(items)))) as pool:
-            tasks = [(i, it.get("cover_candidates") or []) for i, it in enumerate(items)]
-            for idx, img_data in pool.map(_fetch_cover, tasks):
+            tasks = [(i, it) for i, it in enumerate(items)]
+            for idx, img_data, extra_meta in pool.map(_fetch_cover, tasks):
                 cover_results[idx] = img_data
+                if extra_meta:
+                    bookinfo_fallbacks[idx] = extra_meta
 
     pdf = DbmCatalogPDF(
         brand_name=brand_name,
@@ -496,16 +599,18 @@ def build_dbm_catalog_pdf(
     total_net_value = 0.0
 
     for idx, it in enumerate(items):
+        bi_fb = bookinfo_fallbacks.get(idx) or {}
         title = pdf._txt((it.get("title") or "Sem título").strip())
-        synopsis_plain = _strip_html_to_plain(it.get("synopsis") or "")
+        raw_synopsis = (it.get("synopsis") or "").strip() or (bi_fb.get("synopsis") or "").strip()
+        synopsis_plain = _strip_html_to_plain(raw_synopsis)
         if len(synopsis_plain) > 1150:
             synopsis_plain = synopsis_plain[:1147].rstrip() + "..."
         synopsis = pdf._txt(synopsis_plain)
 
         launch_label = pdf._txt(it.get("launch_label") or "")
         dims_label = pdf._txt(_format_dim(it.get("width_cm"), it.get("height_cm")) or "")
-        pages_val = it.get("pages")
-        pages_label = pdf._txt(f"{int(pages_val)} Páginas") if pages_val and int(pages_val) > 0 else ""
+        pages_val = it.get("pages") or bi_fb.get("pages")
+        pages_label = pdf._txt(f"{int(pages_val)} Páginas") if pages_val and str(pages_val).isdigit() and int(pages_val) > 0 else ""
         isbn_clean = str(it.get("isbn") or "").strip()
         isbn_label = pdf._txt(f"ISBN {isbn_clean}") if isbn_clean else ""
         binding_label = pdf._txt((it.get("binding_finish") or "").strip())
