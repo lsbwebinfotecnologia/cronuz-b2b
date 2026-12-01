@@ -202,7 +202,7 @@ def _enrich_intake_items_sales_metrics(
                 if b_digits and len(b_digits) < 11:
                     cod_fil_clause = f" AND NFI.COD_FILIAL = {int(b_digits)}"
 
-            # Se ainda não temos COD_CLI, resolve pelo CNPJ do cliente no SQL Server
+            # Se ainda não temos COD_CLI, resolve pelo CNPJ/CPF do cliente no SQL Server (colunas reais: CNPJ e CPF)
             if not cod_cli and customer and customer.document:
                 cnpj_digits = "".join(ch for ch in str(customer.document) if ch.isdigit())
                 if len(cnpj_digits) >= 11:
@@ -211,15 +211,16 @@ def _enrich_intake_items_sales_metrics(
                             """
                             SELECT TOP 1 COD_CLI
                             FROM CLIENTES WITH (NOLOCK)
-                            WHERE REPLACE(REPLACE(REPLACE(RTRIM(LTRIM(ISNULL(CNPJ_CPF, ''))), '.', ''), '/', ''), '-', '') = %s
+                            WHERE REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(CNPJ, ''), '.', ''), '/', ''), '-', ''), ' ', '') = %s
+                               OR REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(CPF, ''), '.', ''), '/', ''), '-', ''), ' ', '') = %s
                             """,
-                            (cnpj_digits,),
+                            (cnpj_digits, cnpj_digits),
                             max_rows=1,
                         )
                         if cli_rows and cli_rows[0].get("COD_CLI"):
                             cod_cli = int(cli_rows[0]["COD_CLI"])
-                    except Exception:
-                        pass
+                    except Exception as _cli_err:
+                        logger.warning(f"[B2B Order Desk] Aviso ao resolver COD_CLI no Horus SQL: {_cli_err}")
 
             vd_cfop_in = _build_sargable_cfop_in(vd_cfops)
             ac_cfop_in = _build_sargable_cfop_in(ac_cfops)
@@ -275,7 +276,7 @@ def _enrich_intake_items_sales_metrics(
                         AND NF.COD_EMPRESA = NFI.COD_EMPRESA
                     WHERE (I.COD_BARRA_ITEM IN ({ph}) OR I.COD_ISBN_ITEM IN ({ph}))
                       AND NF.DAT_EMISSAO_NF >= DATEADD(day, -366, GETDATE())
-                      AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN', 'D', 'I')
+                      AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')
                       AND {where_fiscal}
                     GROUP BY I.COD_BARRA_ITEM, I.COD_ISBN_ITEM
                 """
