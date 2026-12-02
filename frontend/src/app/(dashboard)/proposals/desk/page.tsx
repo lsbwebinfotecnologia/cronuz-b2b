@@ -331,6 +331,8 @@ export default function ProposalsDeskPage() {
   const [pdfCatalogConfig, setPdfCatalogConfig] = useState<DbmPdfCatalogConfig>(
     DEFAULT_DBM_PDF_CATALOG_CONFIG
   );
+  // ── 3.7 CFOPs de Acerto Configuráveis por Seller (cmp_settings.acerto_cfops)
+  const [acertoCfopsInput, setAcertoCfopsInput] = useState<string>('5113,5114,6113,6114');
 
   // ── 4. Abas Comerciais de Catálogo ────────────────────────────────────────
   // Ordem oficial: pedido ➔ reposicao ➔ novidades ➔ fundo ➔ ultimo_acerto ➔ consolidado
@@ -460,6 +462,9 @@ export default function ProposalsDeskPage() {
               ...DEFAULT_DBM_PDF_CATALOG_CONFIG,
               ...data.dbm_pdf_catalog_config,
             });
+          }
+          if (data && typeof data.acerto_cfops === 'string' && data.acerto_cfops.trim()) {
+            setAcertoCfopsInput(data.acerto_cfops.trim());
           }
         })
         .catch(() => {});
@@ -1133,7 +1138,7 @@ export default function ProposalsDeskPage() {
     }
   };
 
-  // Busca sob demanda de Último Acerto (CFOP 5113/5114/6113/6114) ou Última Venda
+  // Busca sob demanda de Último Acerto ou Última Venda Firme
   const handleFetchLastOperation = async (opType: 'ACERTO' | 'VENDA') => {
     if (!customer?.id) {
       toast.error('Selecione um cliente primeiro para buscar os itens da última operação.');
@@ -1142,14 +1147,35 @@ export default function ProposalsDeskPage() {
     setLastOpTypeSelected(opType);
     setIsLoadingLastOp(true);
     try {
-      const existingIsbns = items
-        .filter(it => it.tabCategory !== 'ultimo_acerto')
+      // Exclui APENAS itens que já foram adicionados ao Pedido (nunca exclui Novidades ou Fundo de Catálogo!)
+      const existingOrderIsbns = items
+        .filter(it => it.tabCategory === 'pedido' || it.isAddedToOrder === true)
         .map(it => it.isbn)
         .filter(Boolean)
         .join(',');
 
+      const params = new URLSearchParams({
+        customer_id: String(customer.id),
+        operation_type: opType,
+        client_sales_days: String(clientSalesDays),
+        general_sales_days: String(generalSalesDays),
+        hide_ebooks: String(hideEbooksInSearch),
+        hide_out_of_print: String(hideOutOfPrintInSearch),
+      });
+      if (existingOrderIsbns) {
+        params.set('exclude_isbns', existingOrderIsbns);
+      }
+      const horusCod = Number(customer.horus_cod_cli);
+      if (!Number.isNaN(horusCod) && horusCod > 0) {
+        params.set('horus_cod_cli', String(horusCod));
+      }
+      const loggedUser = getUser();
+      if (loggedUser?.company_id) {
+        params.set('company_id', String(loggedUser.company_id));
+      }
+
       const res = await fetch(
-        `${API_URL}/dbm/proposals-desk/last-operation-items?customer_id=${customer.id}&operation_type=${opType}&client_sales_days=${clientSalesDays}&general_sales_days=${generalSalesDays}&hide_ebooks=${hideEbooksInSearch}&hide_out_of_print=${hideOutOfPrintInSearch}&exclude_isbns=${encodeURIComponent(existingIsbns)}`,
+        `${API_URL}/dbm/proposals-desk/last-operation-items?${params.toString()}`,
         { headers: { 'Authorization': `Bearer ${getToken()}` } }
       );
       if (!res.ok) {
@@ -1202,7 +1228,7 @@ export default function ProposalsDeskPage() {
       if (loadedItems.length > 0) {
         toast.success(`${loadedItems.length} itens com estoque carregados (${opType === 'ACERTO' ? 'Último Acerto' : 'Última Venda'} • ${data.invoice?.doc || ''})`);
       } else {
-        toast.info(`Nenhum item inédito com saldo em estoque encontrado na última nota de ${opType === 'ACERTO' ? 'Acerto (CFOP 5113/5114/6113/6114)' : 'Venda'}.`);
+        toast.info(`Nenhum item inédito com saldo em estoque encontrado na última nota de ${opType === 'ACERTO' ? 'Acerto' : 'Venda'}.`);
       }
     } catch (e: any) {
       toast.error(e?.message || 'Erro ao buscar itens da última operação.');
@@ -3418,7 +3444,7 @@ export default function ProposalsDeskPage() {
                     ) : (
                       <Scale className="h-3 w-3" />
                     )}
-                    <span>Último Acerto (CFOP 5113/5114/6113/6114)</span>
+                    <span>Último Acerto</span>
                   </button>
 
                   <button
@@ -4657,6 +4683,27 @@ export default function ProposalsDeskPage() {
                 </div>
               </div>
 
+              {/* Seção 1.4: CFOPs de Acerto de Consignação */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <Scale className="h-3.5 w-3.5 text-indigo-600" />
+                    CFOPs de Acerto de Consignação
+                  </span>
+                  <span className="text-xs text-slate-500">Usado no card e na aba Último Acerto</span>
+                </div>
+                <input
+                  type="text"
+                  value={acertoCfopsInput}
+                  onChange={(e) => setAcertoCfopsInput(e.target.value)}
+                  placeholder="Ex: 5113, 5114, 6113, 6114"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Padrão: <strong className="font-mono">5113, 5114, 6113, 6114</strong>. Separe por vírgula caso queira acrescentar outras CFOPs de acerto.
+                </p>
+              </div>
+
               {/* Seção 1.5: Configurações do Rodapé & Cabeçalho do PDF Catálogo A4 */}
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -4838,6 +4885,7 @@ export default function ProposalsDeskPage() {
                         body: JSON.stringify({
                           stock_alert_threshold: Number(stockAlertThreshold || 0),
                           dbm_pdf_catalog_config: pdfCatalogConfig,
+                          acerto_cfops: acertoCfopsInput.trim() || '5113,5114,6113,6114',
                         }),
                       }).catch(() => {});
                     }
