@@ -54,6 +54,9 @@ def process_nfse_queue_jobs():
 
                 logger.info(f" -> Processando pacote NFS-e para Empresa {job.company_id}, OS ID: {job.service_order_id}, Ponto {job.print_point.name}")
                 
+                # Guarda antes do envio se este job já possuía protocolo prévio (para incrementar current_number corretamente)
+                had_existing_protocol = bool(job.xml_protocol_id)
+                
                 # 3. Call The API via mTLS Client OR Bypass if internal
                 if job.print_point.document_type.value != "NFSE":
                     logger.info(f" -> Ponto Interno ({job.print_point.document_type.value}). Bypassando SEFAZ...")
@@ -160,14 +163,17 @@ def process_nfse_queue_jobs():
                     
                     # Atualiza Status OS e Next Number do Ponto
                     order.status_nfse = ServiceOrderNfseStatus.ISSUED
-                    if not job.xml_protocol_id:
-                        # Only increase if we just generated it, although here it's fine.
+                    if not had_existing_protocol and job.print_point:
                         job.print_point.current_number += 1
+                        db.add(job.print_point)
                 elif result.get("status_serpro") == "Em Processamento":
                     logger.warning(f"OS {job.service_order_id} ainda em processamento. Voltando para fila PENDING.")
                     job.status = NFSeQueueStatus.PENDING
                     job.xml_protocol_id = result.get("protocol_id", "")
                     job.nfse_response_json = result.get("response", {})
+                    if not had_existing_protocol and job.xml_protocol_id and job.print_point:
+                        job.print_point.current_number += 1
+                        db.add(job.print_point)
                 else:
                     # Falha de regra de negogio ou comunicacao
                     raise Exception(result.get("error"))

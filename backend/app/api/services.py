@@ -1044,6 +1044,7 @@ def bulk_issue_service_order_nf(
             order.status_nfse = ServiceOrderNfseStatus.ISSUED
             if q.print_point:
                 q.print_point.current_number += 1
+            db.commit()
         else:
             q.status = "REJECTED"
             q.error_message = f"HTTP {status_sefaz}: {raw_body}"
