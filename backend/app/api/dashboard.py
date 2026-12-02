@@ -110,6 +110,7 @@ def get_dashboard_metrics(
     horus_sql_feature_dbm = getattr(settings, "horus_sql_feature_dbm", False) if settings else False
     horus_sql_feature_analise_itens = getattr(settings, "horus_sql_feature_analise_itens", False) if settings else False
     horus_sql_feature_compras = getattr(settings, "horus_sql_feature_compras", False) if settings else False
+    horus_sql_feature_relatorios_dinamicos = getattr(settings, "horus_sql_feature_relatorios_dinamicos", False) if settings else False
     company_logo = getattr(company, "logo", None) if company else None
 
     reconciliation_profiles_enabled = []
@@ -440,6 +441,7 @@ def get_dashboard_metrics(
         "horus_sql_feature_dbm": horus_sql_feature_dbm,
         "horus_sql_feature_analise_itens": horus_sql_feature_analise_itens,
         "horus_sql_feature_compras": horus_sql_feature_compras,
+        "horus_sql_feature_relatorios_dinamicos": horus_sql_feature_relatorios_dinamicos,
         "reconciliation_profiles_enabled": reconciliation_profiles_enabled,
         "company_logo": company_logo,
     }

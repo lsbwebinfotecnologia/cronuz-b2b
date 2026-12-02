@@ -81,6 +81,7 @@ export default function CompanyModulesPage() {
     dbm?: boolean;
     analise_itens?: boolean;
     compras?: boolean;
+    relatorios_dinamicos?: boolean;
   }
   const [horusSQLData, setHorusSQLData] = useState<{
     sql_configured: boolean;
@@ -1331,6 +1332,28 @@ export default function CompanyModulesPage() {
                                     onClick={() => handleToggleHorusSQLFeature('compras')}
                                     disabled={togglingHorusFeature !== null}
                                     colorClass="bg-indigo-600"
+                                  />
+                                </div>
+
+                                <div className="p-4 flex items-center justify-between gap-3 bg-violet-50/40 dark:bg-violet-950/20 border-t border-slate-100 dark:border-slate-800">
+                                  <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-xs font-bold text-violet-900 dark:text-violet-300">
+                                        Horus Direct — Relatórios Dinâmicos + Assistente IA (Multi-Filial)
+                                      </p>
+                                      <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-violet-600 text-white">
+                                        IA + EXCEL
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                      Construtor flexível de relatórios de estoque, preços, custos e editoras por filial/local com Assistente Guiado (Gemini API global com controle de cota + modo local), modelos salvos e exportação Excel.
+                                    </p>
+                                  </div>
+                                  <Switch
+                                    active={horusSQLData?.features.relatorios_dinamicos ?? false}
+                                    onClick={() => handleToggleHorusSQLFeature('relatorios_dinamicos')}
+                                    disabled={togglingHorusFeature !== null}
+                                    colorClass="bg-violet-600"
                                   />
                                 </div>
                               </div>

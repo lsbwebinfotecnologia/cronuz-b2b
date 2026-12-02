@@ -219,6 +219,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
   const [horusSqlDbm, setHorusSqlDbm] = useState(false);
   const [horusSqlAnaliseItens, setHorusSqlAnaliseItens] = useState(false);
   const [horusSqlCompras, setHorusSqlCompras] = useState(false);
+  const [horusSqlRelatoriosDinamicos, setHorusSqlRelatoriosDinamicos] = useState(false);
   const [paymentProvidersEnabled, setPaymentProvidersEnabled] = useState<string[]>([]);
   const [moduloAutoresAtivo, setModuloAutoresAtivo] = useState(false);
   const [hasInventoryModule, setHasInventoryModule] = useState(false);
@@ -384,6 +385,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
                setHorusSqlDbm(data.horus_sql_feature_dbm || false);
                setHorusSqlAnaliseItens(data.horus_sql_feature_analise_itens || false);
                setHorusSqlCompras(data.horus_sql_feature_compras || false);
+               setHorusSqlRelatoriosDinamicos(data.horus_sql_feature_relatorios_dinamicos || false);
                setPaymentProvidersEnabled(Array.isArray(data.payment_providers_enabled) ? data.payment_providers_enabled : []);
                setModuloAutoresAtivo(data.modulo_autores_ativo || false);
                setHasInventoryModule(data.has_inventory_module || false);
@@ -616,10 +618,13 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
     if (horusSqlCompras && canHorusSql) {
       subItems.push({ name: 'Compras (Horus)', href: '/horus-direct/compras', icon: Boxes });
     }
+    if (horusSqlRelatoriosDinamicos && canHorusSql) {
+      subItems.push({ name: 'Relatórios Dinâmicos', href: '/horus-direct/relatorios-dinamicos', icon: Sparkles });
+    }
     if (horusSqlDbm && canDbm) {
       subItems.push({ name: 'DBM (Painel & CRM)', href: '/dbm', icon: LayoutGrid });
     }
-    if (subItems.length === 0 && canHorusSql && !horusSqlPedidos && !horusSqlVindiBaixa && !horusSqlConciliadorPadrao && !horusSqlDbm && !horusSqlAnaliseItens && !horusSqlCompras) {
+    if (subItems.length === 0 && canHorusSql && !horusSqlPedidos && !horusSqlVindiBaixa && !horusSqlConciliadorPadrao && !horusSqlDbm && !horusSqlAnaliseItens && !horusSqlCompras && !horusSqlRelatoriosDinamicos) {
       subItems.push({ name: 'Pedidos (Horus)', href: '/horus-direct/pedidos', icon: ShoppingBag });
     }
     if (subItems.length > 0) {

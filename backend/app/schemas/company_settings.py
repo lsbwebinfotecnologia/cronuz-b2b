@@ -161,6 +161,7 @@ class CompanySettingsBase(BaseModel):
     stock_alert_threshold: Optional[int] = 0
     horus_sql_feature_analise_itens: Optional[bool] = False
     horus_sql_feature_compras: Optional[bool] = False
+    horus_sql_feature_relatorios_dinamicos: Optional[bool] = False
     dbm_pdf_catalog_config: Optional[Dict[str, Any]] = None
 
 
