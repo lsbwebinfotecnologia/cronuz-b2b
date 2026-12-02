@@ -1469,9 +1469,11 @@ def process_dbm_companies_import_batch(
 # ══════════════════════════════════════════════════════════════════════════════
 
 CFOP_ACERTO_LIST = ("5113", "5114", "6113", "6114")
-CFOP_VENDA_LIST = ("5101", "5102", "5108", "6101", "6102", "6108", "5403", "6403", "5405", "6405")
+CFOP_VENDA_LIST = ("5101", "5102", "5108", "5115", "6101", "6102", "6108", "6115", "5403", "6403", "5405", "6405", "7101", "7102")
 CFOP_REMESSA_LIST = ("5917", "6917")
-CFOP_DEVOLUCAO_LIST = ("1918", "2918", "1201", "1202", "2201", "2202", "1410", "1411", "2410", "2411")
+# Nota: 1919/2919 é retorno simbólico de acerto de consignação (já refletido no card de Acerto),
+# portanto mantemos apenas devoluções físicas de consignação (1918/2918) e devoluções de venda (1201/1202/2201/2202/3201/3202/1410/1411/2410/2411).
+CFOP_DEVOLUCAO_LIST = ("1918", "2918", "1201", "1202", "2201", "2202", "3201", "3202", "1410", "1411", "2410", "2411")
 
 # Cache em memória de curta duração (TTL 45s) para acelerar re-consultas de Reposição sem sobrecarregar o SQL Server
 import time as _time
@@ -1819,7 +1821,11 @@ async def get_proposals_desk_customer_context(
                     ISNULL(NF.NRO_NOTA_FISCAL, CAST(NF.COD_NF AS VARCHAR)) AS nro_nf,
                     NF.DAT_EMISSAO_NF AS dat_emissao,
                     ISNULL(SUM(NFI.QTD_ITENS), 0) AS total_units,
-                    ISNULL(SUM(NFI.VLR_LIQUIDO_ITEM), ISNULL(MAX(NF.VLR_LIQUIDO_NF), 0)) AS total_value
+                    COALESCE(
+                        NULLIF(SUM(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0)), 0),
+                        MAX(NF.VLR_LIQUIDO_NF),
+                        0
+                    ) AS total_value
                 FROM NF_MESTRE NF WITH (NOLOCK)
                 INNER JOIN NF_ITENS NFI WITH (NOLOCK)
                     ON NFI.COD_NF = NF.COD_NF
@@ -1849,7 +1855,7 @@ async def get_proposals_desk_customer_context(
             except Exception as e:
                 log.warning(f"[DBM Desk] Aviso ao consultar card {op_key} via SQL p/ cliente #{cod_cli}: {e}")
 
-        # Verifica também NF_ENTRADA + ITENS_NOTAS_FISCAIS para Devolução de Consignação (CFOP 1918/2918/etc)
+        # Verifica também NF_ENTRADA + ITENS_NOTAS_FISCAIS para Devoluções recebidas pelo Horus (CFOP 1918/2918/1201/1202/2201/2202/etc)
         try:
             dev_cfop_in = ", ".join(f"'{c}'" for c in CFOP_DEVOLUCAO_LIST)
             clean_ne_cfop = "REPLACE(REPLACE(REPLACE(RTRIM(LTRIM(ISNULL(INF.COD_NATUREZA, NE.COD_NATUREZA))), '.', ''), ',', ''), ' ', '')"
@@ -1859,9 +1865,13 @@ async def get_proposals_desk_customer_context(
                 SELECT {top_clause}
                     NE.COD_NF_ENTRADA AS cod_nf,
                     ISNULL(NE.NRO_NOTA_FISCAL, CAST(NE.COD_NF_ENTRADA AS VARCHAR)) AS nro_nf,
-                    NE.DAT_EMISSAO_NF AS dat_emissao,
+                    ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS dat_emissao,
                     ISNULL(SUM(INF.QTD_ITENS), 0) AS total_units,
-                    ISNULL(MAX(NE.VLR_LIQUIDO_NF), ISNULL(SUM(INF.VLR_LIQUIDO_ITEM), 0)) AS total_value
+                    COALESCE(
+                        NULLIF(SUM(ISNULL(INF.VLR_LIQUIDO_ITEM, 0) * ISNULL(INF.QTD_ITENS, 0)), 0),
+                        MAX(NE.VLR_LIQUIDO_NF),
+                        0
+                    ) AS total_value
                 FROM NF_ENTRADA NE WITH (NOLOCK)
                 LEFT JOIN ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
                     ON INF.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
@@ -1872,8 +1882,8 @@ async def get_proposals_desk_customer_context(
                   AND NE.COD_FILIAL = {cod_filial}
                   AND ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')
                   AND {clean_ne_cfop} IN ({dev_cfop_in})
-                GROUP BY NE.COD_NF_ENTRADA, NE.NRO_NOTA_FISCAL, NE.DAT_EMISSAO_NF
-                ORDER BY NE.DAT_EMISSAO_NF DESC, NE.COD_NF_ENTRADA DESC
+                GROUP BY NE.COD_NF_ENTRADA, NE.NRO_NOTA_FISCAL, ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF)
+                ORDER BY ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) DESC, NE.COD_NF_ENTRADA DESC
                 {offset_clause}
             """
             rows_dev_ent = sql_client.query(sql_dev_ent, (cod_cli,), max_rows=1)
