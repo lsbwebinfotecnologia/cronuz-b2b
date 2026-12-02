@@ -1475,6 +1475,24 @@ CFOP_REMESSA_LIST = ("5917", "6917")
 # portanto mantemos apenas devoluções físicas de consignação (1918/2918) e devoluções de venda (1201/1202/2201/2202/3201/3202/1410/1411/2410/2411).
 CFOP_DEVOLUCAO_LIST = ("1918", "2918", "1201", "1202", "2201", "2202", "3201", "3202", "1410", "1411", "2410", "2411")
 
+
+def _get_seller_acerto_cfops(settings: Optional[CompanySettings]) -> tuple[str, ...]:
+    """
+    Retorna a tupla de CFOPs de Acerto configuradas para o seller (cmp_settings.acerto_cfops).
+    Caso não configurado ou vazio, retorna o padrão oficial ('5113', '5114', '6113', '6114').
+    """
+    raw = str(getattr(settings, "acerto_cfops", None) or "").strip() if settings else ""
+    if not raw:
+        return CFOP_ACERTO_LIST
+    parsed: List[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[,;/\s]+", raw):
+        digits = re.sub(r"\D", "", token)
+        if len(digits) == 4 and digits not in seen:
+            seen.add(digits)
+            parsed.append(digits)
+    return tuple(parsed) if parsed else CFOP_ACERTO_LIST
+
 # Cache em memória de curta duração (TTL 45s) para acelerar re-consultas de Reposição sem sobrecarregar o SQL Server
 import time as _time
 import threading as _threading
@@ -1798,10 +1816,11 @@ async def get_proposals_desk_customer_context(
         "devolucao": {"totalValue": 0.0, "totalUnits": 0, "date": "—", "doc": "—"},
     }
 
+    seller_acerto_cfops = _get_seller_acerto_cfops(settings)
     cfop_groups = {
         "remessa": CFOP_REMESSA_LIST,
         "venda": CFOP_VENDA_LIST,
-        "acerto": CFOP_ACERTO_LIST,
+        "acerto": seller_acerto_cfops,
         "devolucao": CFOP_DEVOLUCAO_LIST,
     }
 
@@ -3197,11 +3216,12 @@ async def get_proposals_desk_replenishment_items(
 @router.get("/proposals-desk/last-operation-items")
 async def get_proposals_desk_last_operation_items(
     customer_id: int = Query(..., description="ID do cliente selecionado"),
-    operation_type: str = Query("ACERTO", description="ACERTO (CFOP 5113/5114/6113/6114) ou VENDA"),
-    exclude_isbns: Optional[str] = Query(None, description="ISBNs separados por vírgula já presentes em outras abas"),
+    operation_type: str = Query("ACERTO", description="ACERTO (CFOPs configuradas no seller) ou VENDA"),
+    exclude_isbns: Optional[str] = Query(None, description="ISBNs separados por vírgula já presentes no pedido"),
     hide_ebooks: bool = Query(True, description="Ocultar e-books"),
     hide_out_of_print: bool = Query(True, description="Ocultar esgotados"),
     company_id: Optional[int] = Query(None),
+    horus_cod_cli: Optional[int] = Query(None, description="Código Horus do cliente (fallback)"),
     client_sales_days: int = Query(30, ge=1, le=730),
     general_sales_days: int = Query(90, ge=1, le=730),
     db: Session = Depends(get_db),
@@ -3209,11 +3229,9 @@ async def get_proposals_desk_last_operation_items(
 ):
     """
     Busca os itens da Última Venda ou Último Acerto do cliente sob demanda:
-    - Consulta NF_ITENS pelo COD_CLI e COD_NF, cruzando com NF_MESTRE pelo COD_NF.
-    - Higieniza o CFOP (COD_NATUREZA) olhando apenas números:
-      * ACERTO: 5113, 5114, 6113, 6114
-      * VENDA: 5101, 5102, 6101, 6102, 5403, 6403, 5405, 6405
-    - Filtra apenas itens com saldo de estoque > 0 e sem duplicar itens já em outras abas.
+    - Consulta NF_MESTRE + NF_ITENS pelo COD_CLI e COD_NF.
+    - Usa os CFOPs de Acerto configurados em cmp_settings.acerto_cfops (padrão 5113,5114,6113,6114).
+    - Filtra apenas itens com saldo de estoque > 0 e sem duplicar itens já adicionados ao Pedido.
     """
     from app.models.product import Product
     from app.models.horus_bi_sale import HorusBISale
@@ -3223,6 +3241,17 @@ async def get_proposals_desk_last_operation_items(
         Customer.id == customer_id,
         Customer.company_id == seller_id
     ).first()
+    if not customer and horus_cod_cli:
+        customer = db.query(Customer).filter(
+            Customer.horus_cod_cli == horus_cod_cli,
+            Customer.company_id == seller_id
+        ).first()
+    if not customer:
+        user_type_str = str(getattr(current_user, "type", "") or "").upper()
+        if "MASTER" in user_type_str:
+            customer = db.query(Customer).filter(Customer.id == customer_id).first()
+            if customer:
+                seller_id = customer.company_id
     if not customer:
         raise HTTPException(status_code=404, detail="Cliente não encontrado.")
 
@@ -3240,7 +3269,8 @@ async def get_proposals_desk_last_operation_items(
                 excluded_set.add(cl)
 
     op_mode = (operation_type or "ACERTO").strip().upper()
-    target_cfops = CFOP_ACERTO_LIST if op_mode == "ACERTO" else CFOP_VENDA_LIST
+    seller_acerto_cfops = _get_seller_acerto_cfops(settings)
+    target_cfops = seller_acerto_cfops if op_mode == "ACERTO" else CFOP_VENDA_LIST
 
     sql_client = None
     try:
@@ -3304,10 +3334,10 @@ async def get_proposals_desk_last_operation_items(
                 sql_items = f"""
                     SELECT
                         NFI.COD_ITEM AS cod_item,
-                        RTRIM(LTRIM(ISNULL(I.COD_BARRA_ITEM, ISNULL(I.COD_ISBN_ITEM, CAST(NFI.COD_ITEM AS VARCHAR))))) AS isbn,
-                        RTRIM(LTRIM(ISNULL(I.NOM_ITEM, CONCAT('Item #', NFI.COD_ITEM)))) AS nome_item,
-                        RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, 'Editora')))) AS editora,
-                        RTRIM(LTRIM(ISNULL(G.NOM_GENERO, 'Geral'))) AS assunto,
+                        CAST(RTRIM(LTRIM(ISNULL(I.COD_BARRA_ITEM, ISNULL(I.COD_ISBN_ITEM, CAST(NFI.COD_ITEM AS VARCHAR))))) AS NVARCHAR(60)) AS isbn,
+                        CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, CONCAT('Item #', NFI.COD_ITEM)))) AS NVARCHAR(255)) AS nome_item,
+                        CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, 'Editora')))) AS NVARCHAR(200)) AS editora,
+                        CAST(RTRIM(LTRIM(ISNULL(G.NOM_GENERO, 'Geral'))) AS NVARCHAR(150)) AS assunto,
                         ISNULL(NFI.QTD_ITENS, 0) AS qtd_nf,
                         ISNULL(NFI.VLR_BRUTO_ITEM, ISNULL(PA.VLR_CAPA, 0.0)) AS vlr_bruto,
                         ISNULL(NFI.VLR_LIQUIDO_ITEM, 0.0) AS vlr_liquido,
@@ -3325,7 +3355,7 @@ async def get_proposals_desk_last_operation_items(
                     LEFT JOIN TABELA_GENERO G WITH (NOLOCK) ON G.COD_GENERO = I.COD_GENERO
                     LEFT JOIN ITENS_ESTPRECO_ATUAL PA WITH (NOLOCK) ON PA.COD_ITEM = NFI.COD_ITEM
                     LEFT JOIN VW_SALDO_ITENS S WITH (NOLOCK) ON S.cod_item = NFI.COD_ITEM AND S.cod_filial = {target_fil}
-                    WHERE NFI.COD_CLI = %s
+                    WHERE NF.COD_CLI = %s
                       AND NFI.COD_NF = %s
                       AND NFI.COD_EMPRESA = %s
                       AND NFI.COD_FILIAL = %s
