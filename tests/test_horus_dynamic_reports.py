@@ -1,9 +1,10 @@
 """
-Testes unitários do módulo Relatórios Dinâmicos Horus Direct:
-- Compilação T-SQL (READ-ONLY + WITH (NOLOCK) + parâmetros %s)
+Testes unitários do módulo Relatórios Dinâmicos Horus Direct (V2 Multi-Domínio):
+- Compilação T-SQL READ-ONLY + WITH (NOLOCK) para os 6 domínios homologados
 - Suporte a horus_legacy_pagination=True (ROW_NUMBER) e False (OFFSET/FETCH)
-- Suporte multi-filial com e sem COD_LOCAL
-- Motor de Perguntas Guiadas (0 tokens) e Fallback Semântico Local
+- Exportação streaming: XLSX até 300.000 linhas e CSV integral sem limite TOP
+- Detecção automática de domínio no parser local (Vendas, Fornecedores, Clientes/CNPJs, A Receber, A Pagar, Estoque)
+- Perguntas guiadas limpas para Seller (sem códigos técnicos de filial)
 """
 
 import os
@@ -14,91 +15,112 @@ BACKEND_DIR = os.path.join(ROOT, "backend")
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
+from app.core.horus_report_compilers import MAX_EXPORT_XLSX_ROWS, compile_report_sql
 from app.core.horus_semantic_catalog import (
+    DATASETS,
     ReportFilter,
     ReportSpec,
     _parse_local_report_intent,
     apply_quick_answer,
     build_next_guided_question,
+    make_default_spec_for_dataset,
 )
-from app.api.horus_dynamic_reports import _compile_estoque_report_sql
-
 
 SAMPLE_BRANCHES = [
-    {"id": 1, "nome": "Matriz SP", "cod_empresa": 1, "cod_filial": 1, "locais": [1], "label": "Matriz SP (Emp 1 • Fil 1 • Local 1)"},
-    {"id": 2, "nome": "Filial 02 RJ", "cod_empresa": 1, "cod_filial": 2, "locais": [], "label": "Filial 02 RJ (Emp 1 • Fil 2)"},
+    {"id": 1, "nome": "Matriz SP", "cnpj": "11222333000144", "cod_empresa": 1, "cod_filial": 1, "locais": [1], "label": "Matriz SP"},
+    {"id": 2, "nome": "Filial 02 RJ", "cnpj": "11222333000225", "cod_empresa": 1, "cod_filial": 2, "locais": [], "label": "Filial 02 RJ"},
 ]
 
 
-def test_compile_modern_and_legacy_pagination():
-    spec = ReportSpec(
-        group_by="NONE",
-        branch_ids=[1, 2],
-        columns=["isbn", "titulo", "editora", "filial_nome", "saldo_disponivel", "preco_capa", "custo_medio"],
-        filters=[
-            ReportFilter(field="editora", operator="contains", value="RECORD"),
-            ReportFilter(field="saldo_disponivel", operator="gt", value=0),
-            ReportFilter(field="preco_capa", operator="gte", value=39.9),
-        ],
-        sort_by="saldo_disponivel",
-        sort_dir="DESC",
-    )
-
-    modern = _compile_estoque_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=False, page=2, page_size=50)
-    assert "WITH (NOLOCK)" in modern["data_sql"]
-    assert "OFFSET 50 ROWS" in modern["data_sql"]
-    assert "FETCH NEXT 50 ROWS ONLY" in modern["data_sql"]
-    assert "TABELA_SALDO_ITENS TSI WITH (NOLOCK)" in modern["data_sql"]
-    assert modern["params"] == ("%RECORD%", 0.0, 39.9)
-    # Somente leitura estrito
-    upper_sql = modern["data_sql"].upper()
-    for forbidden in ("DELETE ", "UPDATE ", "INSERT ", "DROP ", "ALTER ", "EXEC "):
-        assert forbidden not in upper_sql
-
-    legacy = _compile_estoque_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=True, page=2, page_size=50)
-    assert "ROW_NUMBER() OVER" in legacy["data_sql"]
-    assert "WHERE _rn > 50 AND _rn <= 100" in legacy["data_sql"]
-    assert "OFFSET " not in legacy["data_sql"]
+def _assert_read_only_sql(sql: str):
+    upper_sql = sql.upper()
+    assert "WITH (NOLOCK)" in upper_sql
+    for forbidden in ("DELETE ", "UPDATE ", "INSERT ", "DROP ", "ALTER ", "EXEC ", "TRUNCATE "):
+        assert forbidden not in upper_sql, f"SQL proibida detectada: {forbidden}"
 
 
-def test_compile_groupings():
-    for mode in ("ITEM", "EDITORA", "FILIAL"):
-        spec = ReportSpec(group_by=mode)
-        compiled = _compile_estoque_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=False, page=1, page_size=100)
-        assert "GROUP BY" in compiled["data_sql"]
-        assert "WITH (NOLOCK)" in compiled["summary_sql"]
+def test_all_six_datasets_compile_modern_legacy_and_exports():
+    for ds_id, ds_meta in DATASETS.items():
+        for mode_obj in ds_meta["group_modes"]:
+            mode = mode_obj["id"]
+            spec = make_default_spec_for_dataset(ds_id)
+            spec.group_by = mode
+            spec.columns = list(ds_meta["default_columns_by_group"][mode])
+            spec = spec.sanitize()
+
+            modern = compile_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=False, page=2, page_size=50)
+            _assert_read_only_sql(modern["data_sql"])
+            _assert_read_only_sql(modern["summary_sql"])
+            assert "OFFSET 50 ROWS" in modern["data_sql"]
+
+            legacy = compile_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=True, page=2, page_size=50)
+            _assert_read_only_sql(legacy["data_sql"])
+            assert "ROW_NUMBER() OVER" in legacy["data_sql"]
+            assert "OFFSET " not in legacy["data_sql"]
+
+            exp_xlsx = compile_report_sql(
+                spec, SAMPLE_BRANCHES, legacy_pagination=False, for_export=True, export_limit=MAX_EXPORT_XLSX_ROWS
+            )
+            assert f"SELECT TOP ({MAX_EXPORT_XLSX_ROWS})" in exp_xlsx["data_sql"]
+
+            exp_csv = compile_report_sql(
+                spec, SAMPLE_BRANCHES, legacy_pagination=False, for_export=True, export_limit=None
+            )
+            assert "SELECT TOP (" not in exp_csv["data_sql"]
+            assert "OFFSET " not in exp_csv["data_sql"]
 
 
-def test_guided_wizard_and_local_parser():
-    spec, steps, summary = _parse_local_report_intent(
-        "quero relatorio de estoque da filial 2 com isbn, preco de capa e custo",
-        ReportSpec(),
-        SAMPLE_BRANCHES,
-        [],
-    )
-    assert spec.branch_ids == [2]
-    assert "branches" in steps
-    assert "isbn" in spec.columns
-    assert "preco_capa" in spec.columns
-    assert "custo_medio" in spec.columns
+def test_local_intent_detection_all_domains():
+    base = make_default_spec_for_dataset("estoque_produtos")
 
-    # Próxima pergunta deve ser stock_scope (pois branches já foi detectado)
-    q, ready = build_next_guided_question(spec, SAMPLE_BRANCHES, steps)
-    assert not ready and q is not None and q["step"] == "stock_scope"
+    # 1. Vendas
+    s_v, _, _ = _parse_local_report_intent("quero um relatorio de vendas dos ultimos 30 dias por editora da filial 2", base, SAMPLE_BRANCHES, [])
+    assert s_v.dataset_id == "vendas_faturamento"
+    assert s_v.group_by == "EDITORA"
+    assert s_v.branch_ids == [2]
+    assert s_v.date_from and s_v.date_to
 
-    spec2, steps2, _ = apply_quick_answer(spec, steps, "stock_scope", "POSITIVE")
-    assert any(f.field == "saldo_disponivel" and f.operator == "gt" and f.value == 0 for f in spec2.filters)
-    q2, _ = build_next_guided_question(spec2, SAMPLE_BRANCHES, steps2)
-    assert q2 is not None and q2["step"] == "grouping"
+    # 2. Fornecedores
+    s_f, _, _ = _parse_local_report_intent("quero um relatorio de fornecedores da filial 2", base, SAMPLE_BRANCHES, [])
+    assert s_f.dataset_id == "fornecedores_cadastro"
+    assert s_f.branch_ids == [2]
 
-    spec3, steps3, _ = apply_quick_answer(spec2, steps2, "grouping", "NONE")
-    spec4, steps4, _ = apply_quick_answer(spec3, steps3, "publisher_scope", "ALL")
-    q4, ready4 = build_next_guided_question(spec4, SAMPLE_BRANCHES, steps4)
-    assert q4 is None and ready4 is True
+    # 3. CNPJs das filiais
+    s_c1, _, _ = _parse_local_report_intent("quais sao os cnpj cadastrados na filial?", base, SAMPLE_BRANCHES, [])
+    assert s_c1.dataset_id == "clientes_cnpj"
+    assert s_c1.group_by == "FILIAIS_EMPRESA"
+
+    # 4. Clientes com CNPJ
+    s_c2, _, _ = _parse_local_report_intent("lista de clientes cadastrados com cnpj", base, SAMPLE_BRANCHES, [])
+    assert s_c2.dataset_id == "clientes_cnpj"
+    assert any(f.field == "tipo_pessoa" and f.value == "PJ" for f in s_c2.filters)
+
+    # 5. Contas a Receber
+    s_r, _, _ = _parse_local_report_intent("o que o cliente Livraria Cultura esta devendo?", base, SAMPLE_BRANCHES, [])
+    assert s_r.dataset_id == "financeiro_receber"
+    assert any(f.field == "cliente_nome" and "LIVRARIA CULTURA" in str(f.value) for f in s_r.filters)
+
+    # 6. Contas a Pagar
+    s_p, _, _ = _parse_local_report_intent("o que precisamos pagar ao fornecedor Companhia das Letras?", base, SAMPLE_BRANCHES, [])
+    assert s_p.dataset_id == "financeiro_pagar"
+    assert any(f.field == "fornecedor_nome" and "COMPANHIA DAS LETRAS" in str(f.value) for f in s_p.filters)
+
+    # 7. Consignação por contrato (aviso transparente)
+    _, _, msg_consig = _parse_local_report_intent("quero saldo de consignacao do contrato do cliente X", base, SAMPLE_BRANCHES, [])
+    assert "Contrato de Consignação" in msg_consig
+
+
+def test_seller_guided_question_hides_technical_branch_codes():
+    base = make_default_spec_for_dataset("vendas_faturamento")
+    q_seller, _ = build_next_guided_question(base, SAMPLE_BRANCHES, [], is_master=False)
+    assert q_seller is not None and q_seller["step"] == "branches"
+    for opt in q_seller["options"]:
+        assert "Emp " not in str(opt.get("badge") or "")
+        assert "Fil " not in str(opt.get("badge") or "")
 
 
 if __name__ == "__main__":
-    test_compile_modern_and_legacy_pagination()
-    test_compile_groupings()
-    test_guided_wizard_and_local_parser()
-    print("ALL HORUS DYNAMIC REPORTS TESTS PASSED OK!")
+    test_all_six_datasets_compile_modern_legacy_and_exports()
+    test_local_intent_detection_all_domains()
+    test_seller_guided_question_hides_technical_branch_codes()
+    print("ALL HORUS DYNAMIC REPORTS V2 TESTS PASSED OK!")

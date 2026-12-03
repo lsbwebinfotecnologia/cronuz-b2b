@@ -8,7 +8,9 @@ import {
   ArrowUpDown,
   BookmarkCheck,
   Building2,
+  Calendar,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -38,9 +40,16 @@ import { CurrencyInput } from '@/components/CurrencyInput';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
-// ── Tipos ────────────────────────────────────────────────────────────────────
-type GroupModeId = 'NONE' | 'ITEM' | 'EDITORA' | 'FILIAL';
-type FieldType = 'text' | 'code' | 'integer' | 'currency' | 'percent';
+// ── Tipos Multi-Domínio ──────────────────────────────────────────────────────
+type DatasetId =
+  | 'estoque_produtos'
+  | 'vendas_faturamento'
+  | 'fornecedores_cadastro'
+  | 'clientes_cnpj'
+  | 'financeiro_receber'
+  | 'financeiro_pagar';
+
+type FieldType = 'text' | 'code' | 'integer' | 'currency' | 'percent' | 'date';
 type FilterOperator = 'contains' | 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte';
 
 interface FieldMeta {
@@ -52,16 +61,28 @@ interface FieldMeta {
   filterable: boolean;
   sortable: boolean;
   default_visible: boolean;
-  modes: GroupModeId[];
+  modes: string[];
+}
+
+interface DatasetCatalog {
+  id: DatasetId;
+  label: string;
+  short_label: string;
+  description: string;
+  requires_date_range: boolean;
+  supports_date_range: boolean;
+  supports_branches: boolean;
+  default_group_by: string;
+  default_spec: ReportSpec;
+  fields: FieldMeta[];
+  group_modes: { id: string; label: string; description: string }[];
+  default_columns_by_group: Record<string, string[]>;
 }
 
 interface BranchOption {
   id: number;
   nome: string;
   cnpj: string;
-  cod_empresa: number;
-  cod_filial: number;
-  locais: number[];
   label: string;
 }
 
@@ -72,9 +93,11 @@ interface ReportFilter {
 }
 
 interface ReportSpec {
-  dataset_id: 'estoque_produtos';
-  group_by: GroupModeId;
+  dataset_id: DatasetId;
+  group_by: string;
   branch_ids: number[];
+  date_from?: string | null;
+  date_to?: string | null;
   columns: string[];
   filters: ReportFilter[];
   sort_by: string;
@@ -118,12 +141,20 @@ interface GuidedOption {
   id: string;
   label: string;
   badge?: string;
-  step: 'branches' | 'stock_scope' | 'grouping' | 'publisher_scope';
+  step:
+    | 'branches'
+    | 'stock_scope'
+    | 'grouping'
+    | 'publisher_scope'
+    | 'date_range'
+    | 'client_scope'
+    | 'fin_status'
+    | 'entity_filter';
   value: any;
 }
 
 interface GuidedQuestion {
-  step: 'branches' | 'stock_scope' | 'grouping' | 'publisher_scope';
+  step: GuidedOption['step'];
   question: string;
   helper?: string;
   allow_text_input?: boolean;
@@ -139,6 +170,15 @@ interface ChatMessage {
   notice?: string | null;
 }
 
+interface KpiCard {
+  title: string;
+  value: number;
+  type: 'integer' | 'currency' | 'percent';
+  sub_label?: string | null;
+  sub_value?: number | null;
+  sub_type?: 'integer' | 'currency' | 'percent' | null;
+}
+
 interface ExecutionResult {
   spec: ReportSpec;
   columns: FieldMeta[];
@@ -147,26 +187,19 @@ interface ExecutionResult {
   page_size: number;
   total_rows: number;
   total_pages: number;
-  summary: {
-    total_rows: number;
-    total_skus: number;
-    total_units_available: number;
-    total_units_physical: number;
-    total_value_cost: number;
-    total_value_cover: number;
-  };
+  kpi_cards: KpiCard[];
   applied_rule: {
     duration_ms: number;
     executed_at_brt: string;
     tables_used: string[];
     branches_used: string[];
     uses_local_stock: boolean;
-    pagination_mode: string;
+    pagination_mode?: string | null;
     sql_preview?: string | null;
   };
 }
 
-const DEFAULT_SPEC: ReportSpec = {
+const FALLBACK_SPEC: ReportSpec = {
   dataset_id: 'estoque_produtos',
   group_by: 'NONE',
   branch_ids: [],
@@ -187,17 +220,16 @@ const DEFAULT_SPEC: ReportSpec = {
 };
 
 const QUICK_PROMPTS = [
-  'Quero relatório de estoque com ISBN, título, preço de capa e custo médio',
-  'Resumo de valorização do estoque agrupado por editora com saldo > 0',
-  'Comparativo de estoque e custo entre todas as filiais',
-  'Listar itens zerados no estoque com ISBN, título e editora',
+  'Estoque com ISBN, título, preço de capa e custo médio',
+  'Relatório de vendas dos últimos 30 dias por editora',
+  'Fornecedores cadastrados com CNPJ e prazo',
+  'Quais clientes com CNPJ estão cadastrados?',
+  'Contas a receber: o que os clientes estão devendo?',
+  'Contas a pagar: o que precisamos pagar aos fornecedores?',
 ];
 
 function formatMoney(v: number): string {
-  return (Number(v) || 0).toLocaleString('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  });
+  return (Number(v) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
 function formatInt(v: number): string {
@@ -211,6 +243,12 @@ function formatPercent(v: number): string {
   })}%`;
 }
 
+function formatMetric(v: number, type: 'integer' | 'currency' | 'percent'): string {
+  if (type === 'currency') return formatMoney(v);
+  if (type === 'percent') return formatPercent(v);
+  return formatInt(v);
+}
+
 function formatCellValue(val: any, type: FieldType): string {
   if (val === null || val === undefined || val === '') return '—';
   if (type === 'currency') return formatMoney(Number(val));
@@ -219,8 +257,16 @@ function formatCellValue(val: any, type: FieldType): string {
   return String(val);
 }
 
+function isoDateDaysAgo(days: number): { from: string; to: string } {
+  const now = new Date();
+  const to = now.toISOString().slice(0, 10);
+  const start = new Date(now.getTime() - Math.max(0, days - 1) * 86400000);
+  const from = start.toISOString().slice(0, 10);
+  return { from, to };
+}
+
 export default function HorusRelatoriosDinamicosPage() {
-  // ── Estado Geral & Bootstrap ───────────────────────────────────────────────
+  // ── Bootstrap & Catálogo ───────────────────────────────────────────────────
   const [loadingBootstrap, setLoadingBootstrap] = useState(true);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<1 | 2 | 3 | 4>(1);
@@ -228,50 +274,50 @@ export default function HorusRelatoriosDinamicosPage() {
   const [isMaster, setIsMaster] = useState(false);
   const [horusSqlEnabled, setHorusSqlEnabled] = useState(false);
   const [branches, setBranches] = useState<BranchOption[]>([]);
-  const [fields, setFields] = useState<FieldMeta[]>([]);
-  const [groupModes, setGroupModes] = useState<{ id: GroupModeId; label: string; description: string }[]>([]);
+  const [datasets, setDatasets] = useState<Record<string, DatasetCatalog>>({});
+  const [datasetOrder, setDatasetOrder] = useState<DatasetId[]>([]);
   const [operators, setOperators] = useState<{ id: FilterOperator; label: string; types: FieldType[] }[]>([]);
-  const [defaultColsByGroup, setDefaultColsByGroup] = useState<Record<string, string[]>>({});
   const [systemPresets, setSystemPresets] = useState<SystemPreset[]>([]);
   const [templates, setTemplates] = useState<SavedTemplate[]>([]);
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
   const [roadmapNote, setRoadmapNote] = useState('');
 
-  // ── Estado do Relatório Atual (ReportSpec) ─────────────────────────────────
-  const [spec, setSpec] = useState<ReportSpec>(DEFAULT_SPEC);
+  // ── Estado do Relatório Atual ──────────────────────────────────────────────
+  const [spec, setSpec] = useState<ReportSpec>(FALLBACK_SPEC);
   const [activeTemplateId, setActiveTemplateId] = useState<number | null>(null);
   const [activeTemplateName, setActiveTemplateName] = useState<string>('Novo Relatório');
 
-  // ── Estado do Assistente Guiado (IA + Local) ───────────────────────────────
+  // ── Assistente Guiado ──────────────────────────────────────────────────────
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
-      text: 'Olá! Descreva o relatório de estoque do Horus que você precisa (ex.: "quero estoque com ISBN, preço de capa e custo") ou escolha uma opção abaixo. Vou conduzir perguntas rápidas para montar tudo sem erro.',
+      text: 'Olá! Peça relatórios de Estoque, Vendas, Fornecedores, Clientes/CNPJs, Contas a Receber ou Contas a Pagar. Escolha um tema acima ou escreva o que precisa.',
       provider: 'LOCAL_GUIDED',
     },
   ]);
   const [promptInput, setPromptInput] = useState('');
-  const [publisherStepInput, setPublisherStepInput] = useState('');
+  const [inlineStepInput, setInlineStepInput] = useState('');
   const [answeredSteps, setAnsweredSteps] = useState<string[]>([]);
   const [nextQuestion, setNextQuestion] = useState<GuidedQuestion | null>(null);
   const [readyToRun, setReadyToRun] = useState(false);
   const [assistantLoading, setAssistantLoading] = useState(false);
 
-  // ── Estado do Editor Manual (Etapa 2) ──────────────────────────────────────
+  // ── Editor Manual ──────────────────────────────────────────────────────────
   const [fieldSearch, setFieldSearch] = useState('');
   const [publisherSuggestions, setPublisherSuggestions] = useState<{ cod_editora: number; nome: string }[]>([]);
   const [loadingPublishers, setLoadingPublishers] = useState(false);
 
-  // ── Estado de Execução & Planilha Excel (Etapa 3) ──────────────────────────
+  // ── Resultado & Planilha ───────────────────────────────────────────────────
   const [executing, setExecuting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [result, setResult] = useState<ExecutionResult | null>(null);
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [selectedRowIndex, setSelectedRowIndex] = useState<number>(0);
 
-  // ── Modais ─────────────────────────────────────────────────────────────────
+  // ── Modais & Menus ─────────────────────────────────────────────────────────
   const [showSaveModal, setShowSaveModal] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [saveDesc, setSaveDesc] = useState('');
   const [saveShared, setSaveShared] = useState(true);
@@ -279,6 +325,10 @@ export default function HorusRelatoriosDinamicosPage() {
   const [showRuleModal, setShowRuleModal] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const currentDataset: DatasetCatalog | undefined = datasets[spec.dataset_id];
+  const fields = useMemo(() => currentDataset?.fields || [], [currentDataset]);
+  const groupModes = useMemo(() => currentDataset?.group_modes || [], [currentDataset]);
 
   const fieldMap = useMemo(() => {
     const m: Record<string, FieldMeta> = {};
@@ -291,7 +341,27 @@ export default function HorusRelatoriosDinamicosPage() {
     [fields, spec.group_by]
   );
 
-  // ── Bootstrap Inicial ──────────────────────────────────────────────────────
+  // ── Helper: Buscar próxima pergunta guiada (0 tokens) ──────────────────────
+  const fetchInitialQuestionForSpec = useCallback(async (targetSpec: ReportSpec) => {
+    const token = getToken();
+    if (!token) return;
+    try {
+      const res = await fetch(`${API}/horus-direct/reports/assistant`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ message: '', current_spec: targetSpec, answered_steps: [] }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setNextQuestion(data.next_question || null);
+        setReadyToRun(Boolean(data.ready_to_run));
+      }
+    } catch {
+      // silencioso
+    }
+  }, []);
+
+  // ── Bootstrap ──────────────────────────────────────────────────────────────
   const loadBootstrap = useCallback(async () => {
     setLoadingBootstrap(true);
     setBootstrapError(null);
@@ -316,36 +386,23 @@ export default function HorusRelatoriosDinamicosPage() {
       setIsMaster(Boolean(data.is_master));
       setHorusSqlEnabled(Boolean(data.horus_sql_enabled));
       setBranches(data.branches || []);
-      setFields(data.catalog?.fields || []);
-      setGroupModes(data.catalog?.group_modes || []);
+      setDatasets(data.catalog?.datasets || {});
+      setDatasetOrder(data.catalog?.dataset_order || []);
       setOperators(data.catalog?.operators || []);
-      setDefaultColsByGroup(data.catalog?.default_columns_by_group || {});
       setSystemPresets(data.catalog?.system_presets || []);
       setTemplates(data.templates || []);
       setQuota(data.quota || null);
       setRoadmapNote(data.roadmap_note || '');
 
-      // Carrega a 1ª pergunta guiada sem gastar tokens
-      const initRes = await fetch(`${API}/horus-direct/reports/assistant`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          message: '',
-          current_spec: DEFAULT_SPEC,
-          answered_steps: [],
-        }),
-      });
-      if (initRes.ok) {
-        const initData = await initRes.json();
-        setNextQuestion(initData.next_question || null);
-        setReadyToRun(Boolean(initData.ready_to_run));
-      }
+      const initSpec = data.catalog?.datasets?.estoque_produtos?.default_spec || FALLBACK_SPEC;
+      setSpec(initSpec);
+      await fetchInitialQuestionForSpec(initSpec);
     } catch (err: any) {
       setBootstrapError(`Erro de comunicação com o servidor: ${err?.message || err}`);
     } finally {
       setLoadingBootstrap(false);
     }
-  }, []);
+  }, [fetchInitialQuestionForSpec]);
 
   useEffect(() => {
     loadBootstrap();
@@ -355,7 +412,33 @@ export default function HorusRelatoriosDinamicosPage() {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages, nextQuestion]);
 
-  // ── Execução do Relatório contra Horus SQL ─────────────────────────────────
+  // ── Troca de Domínio ───────────────────────────────────────────────────────
+  const handleSelectDataset = async (dsId: DatasetId) => {
+    const ds = datasets[dsId];
+    if (!ds) return;
+    const nextSpec: ReportSpec = {
+      ...ds.default_spec,
+      branch_ids: spec.branch_ids,
+    };
+    setSpec(nextSpec);
+    setActiveTemplateId(null);
+    setActiveTemplateName(ds.label);
+    setAnsweredSteps([]);
+    setResult(null);
+    setExecuteError(null);
+    setInlineStepInput('');
+    setChatMessages((prev) => [
+      ...prev,
+      {
+        id: `ds-${Date.now()}`,
+        role: 'assistant',
+        text: `Alternamos para o módulo ${ds.label}. Responda às perguntas rápidas abaixo ou clique em Executar (F2).`,
+      },
+    ]);
+    await fetchInitialQuestionForSpec(nextSpec);
+  };
+
+  // ── Execução do Relatório ──────────────────────────────────────────────────
   const executeReport = useCallback(
     async (targetSpec: ReportSpec = spec, page = 1, pageSize = targetSpec.limit || 100) => {
       const token = getToken();
@@ -386,7 +469,9 @@ export default function HorusRelatoriosDinamicosPage() {
         setSpec(data.spec);
         setSelectedRowIndex(0);
         setActiveTab(3);
-        toast.success(`Relatório carregado: ${formatInt(data.total_rows)} registro(s) em ${(data.applied_rule.duration_ms / 1000).toFixed(2)}s.`);
+        toast.success(
+          `Relatório carregado: ${formatInt(data.total_rows)} registro(s) em ${(data.applied_rule.duration_ms / 1000).toFixed(2)}s.`
+        );
       } catch (err: any) {
         const msg = `Erro de rede ao consultar o Horus: ${err?.message || err}`;
         setExecuteError(msg);
@@ -398,45 +483,60 @@ export default function HorusRelatoriosDinamicosPage() {
     [spec, activeTemplateId]
   );
 
-  // ── Exportação Excel Streaming ─────────────────────────────────────────────
-  const handleExportExcel = useCallback(async () => {
-    const token = getToken();
-    if (!token) return;
-    setExporting(true);
-    try {
-      const res = await fetch(`${API}/horus-direct/reports/export-xlsx`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          spec,
-          page: 1,
-          page_size: 100,
-          template_id: activeTemplateId,
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        toast.error(err?.detail || 'Erro ao gerar planilha Excel.');
-        return;
+  // ── Exportação Streaming (XLSX até 300k | CSV integral sem limite) ─────────
+  const handleExport = useCallback(
+    async (format: 'xlsx' | 'csv') => {
+      const token = getToken();
+      if (!token) return;
+      setShowExportMenu(false);
+      setExporting(true);
+      try {
+        const endpoint =
+          format === 'csv'
+            ? `${API}/horus-direct/reports/export-csv`
+            : `${API}/horus-direct/reports/export-xlsx`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            spec,
+            page: 1,
+            page_size: 100,
+            template_id: activeTemplateId,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast.error(err?.detail || 'Erro ao gerar arquivo de exportação.');
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download =
+          format === 'csv'
+            ? `relatorio_horus_${spec.dataset_id}.csv`
+            : `relatorio_horus_${spec.dataset_id}.xlsx`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast.success(
+          format === 'csv'
+            ? 'Planilha CSV (Excel) exportada integralmente!'
+            : 'Planilha Excel (.xlsx) exportada com sucesso!'
+        );
+      } catch (err: any) {
+        toast.error(`Erro ao exportar: ${err?.message || err}`);
+      } finally {
+        setExporting(false);
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `relatorio_horus_estoque.xlsx`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      toast.success('Planilha Excel (.xlsx) exportada com sucesso!');
-    } catch (err: any) {
-      toast.error(`Erro ao exportar Excel: ${err?.message || err}`);
-    } finally {
-      setExporting(false);
-    }
-  }, [spec, activeTemplateId]);
+    },
+    [spec, activeTemplateId]
+  );
 
-  // ── Atalhos de Teclado Padrão Cronuz (Alt+1..4, F2, ↑ ↓ Home End Esc) ──────
+  // ── Atalhos de Teclado (Alt+1..4, F2, ↑ ↓ Home End Esc) ────────────────────
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && e.key === '1') {
@@ -457,6 +557,7 @@ export default function HorusRelatoriosDinamicosPage() {
       } else if (e.key === 'Escape') {
         if (showSaveModal) setShowSaveModal(false);
         if (showRuleModal) setShowRuleModal(false);
+        if (showExportMenu) setShowExportMenu(false);
       } else if (activeTab === 3 && result && result.rows.length > 0) {
         const tag = (e.target as HTMLElement)?.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -477,9 +578,9 @@ export default function HorusRelatoriosDinamicosPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, executing, executeReport, result, showRuleModal, showSaveModal, spec]);
+  }, [activeTab, executing, executeReport, result, showExportMenu, showRuleModal, showSaveModal, spec]);
 
-  // ── Assistente IA + Perguntas Guiadas ──────────────────────────────────────
+  // ── Assistente Guiado ──────────────────────────────────────────────────────
   const sendAssistantPrompt = async (customText?: string) => {
     const text = (customText ?? promptInput).trim();
     if (!text || assistantLoading) return;
@@ -507,10 +608,13 @@ export default function HorusRelatoriosDinamicosPage() {
       }
       const data = await res.json();
       setSpec(data.spec);
+      if (data.spec?.dataset_id && datasets[data.spec.dataset_id]) {
+        setActiveTemplateName(datasets[data.spec.dataset_id].label);
+      }
       setAnsweredSteps(data.answered_steps || []);
       setNextQuestion(data.next_question || null);
       setReadyToRun(Boolean(data.ready_to_run));
-      if (data.quota) setQuota(data.quota);
+      if (data.quota !== undefined) setQuota(data.quota);
       setChatMessages((prev) => [
         ...prev,
         {
@@ -531,10 +635,7 @@ export default function HorusRelatoriosDinamicosPage() {
   const handleQuickAnswer = async (opt: GuidedOption) => {
     const token = getToken();
     if (!token || assistantLoading) return;
-    setChatMessages((prev) => [
-      ...prev,
-      { id: `u-${Date.now()}`, role: 'user', text: opt.label },
-    ]);
+    setChatMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', text: opt.label }]);
     setAssistantLoading(true);
     try {
       const res = await fetch(`${API}/horus-direct/reports/assistant`, {
@@ -556,7 +657,7 @@ export default function HorusRelatoriosDinamicosPage() {
       setAnsweredSteps(data.answered_steps || []);
       setNextQuestion(data.next_question || null);
       setReadyToRun(Boolean(data.ready_to_run));
-      if (data.quota) setQuota(data.quota);
+      if (data.quota !== undefined) setQuota(data.quota);
       setChatMessages((prev) => [
         ...prev,
         {
@@ -574,34 +675,24 @@ export default function HorusRelatoriosDinamicosPage() {
   };
 
   const handleRestartWizard = async () => {
-    setSpec(DEFAULT_SPEC);
+    const initSpec = datasets[spec.dataset_id]?.default_spec || FALLBACK_SPEC;
+    setSpec(initSpec);
     setAnsweredSteps([]);
     setActiveTemplateId(null);
-    setActiveTemplateName('Novo Relatório');
+    setActiveTemplateName(datasets[spec.dataset_id]?.label || 'Novo Relatório');
     setReadyToRun(false);
-    setPublisherStepInput('');
+    setInlineStepInput('');
     setChatMessages([
       {
         id: `reset-${Date.now()}`,
         role: 'assistant',
-        text: 'Reiniciamos o assistente! Descreva o que você deseja analisar ou responda às perguntas guiadas abaixo.',
-        provider: 'LOCAL_GUIDED',
+        text: 'Reiniciamos o assistente! Escolha o assunto ou digite o relatório que você precisa.',
       },
     ]);
-    const token = getToken();
-    if (!token) return;
-    const res = await fetch(`${API}/horus-direct/reports/assistant`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ message: '', current_spec: DEFAULT_SPEC, answered_steps: [] }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setNextQuestion(data.next_question || null);
-    }
+    await fetchInitialQuestionForSpec(initSpec);
   };
 
-  // ── Manipulação Manual do ReportSpec (Etapa 2) ─────────────────────────────
+  // ── Editor Manual ──────────────────────────────────────────────────────────
   const handleToggleBranch = (branchId: number | 'ALL') => {
     if (branchId === 'ALL') {
       setSpec((prev) => ({ ...prev, branch_ids: [] }));
@@ -609,29 +700,20 @@ export default function HorusRelatoriosDinamicosPage() {
     }
     setSpec((prev) => {
       const exists = prev.branch_ids.includes(branchId);
-      const next = exists
-        ? prev.branch_ids.filter((id) => id !== branchId)
-        : [...prev.branch_ids, branchId];
+      const next = exists ? prev.branch_ids.filter((id) => id !== branchId) : [...prev.branch_ids, branchId];
       return { ...prev, branch_ids: next };
     });
   };
 
-  const handleChangeGroupMode = (mode: GroupModeId) => {
+  const handleChangeGroupMode = (mode: string) => {
+    const ds = datasets[spec.dataset_id];
+    if (!ds) return;
     setSpec((prev) => {
-      const allowedKeys = new Set(fields.filter((f) => f.modes.includes(mode)).map((f) => f.key));
-      const nextCols =
-        mode === 'EDITORA' || mode === 'FILIAL'
-          ? [...(defaultColsByGroup[mode] || prev.columns)]
-          : prev.columns.filter((c) => allowedKeys.has(c));
-      const finalCols =
-        nextCols.length > 0 ? nextCols : [...(defaultColsByGroup[mode] || DEFAULT_SPEC.columns)];
-      const nextSort = allowedKeys.has(prev.sort_by) ? prev.sort_by : finalCols[0];
-      return {
-        ...prev,
-        group_by: mode,
-        columns: finalCols,
-        sort_by: nextSort,
-      };
+      const allowedKeys = new Set(ds.fields.filter((f) => f.modes.includes(mode)).map((f) => f.key));
+      const defCols = ds.default_columns_by_group[mode] || [];
+      const finalCols = defCols.length > 0 ? [...defCols] : prev.columns.filter((c) => allowedKeys.has(c));
+      const nextSort = allowedKeys.has(prev.sort_by) ? prev.sort_by : finalCols[0] || '';
+      return { ...prev, group_by: mode, columns: finalCols, sort_by: nextSort };
     });
   };
 
@@ -642,9 +724,7 @@ export default function HorusRelatoriosDinamicosPage() {
         toast.warning('Mantenha pelo menos 1 coluna selecionada.');
         return prev;
       }
-      const next = exists
-        ? prev.columns.filter((c) => c !== colKey)
-        : [...prev.columns, colKey];
+      const next = exists ? prev.columns.filter((c) => c !== colKey) : [...prev.columns, colKey];
       return { ...prev, columns: next };
     });
   };
@@ -663,9 +743,18 @@ export default function HorusRelatoriosDinamicosPage() {
   };
 
   const handleAddFilter = () => {
+    const firstFilterable = fields.find((f) => f.filterable);
+    if (!firstFilterable) return;
+    const isNum =
+      firstFilterable.type === 'integer' ||
+      firstFilterable.type === 'currency' ||
+      firstFilterable.type === 'percent';
     setSpec((prev) => ({
       ...prev,
-      filters: [...prev.filters, { field: 'editora', operator: 'contains', value: '' }],
+      filters: [
+        ...prev.filters,
+        { field: firstFilterable.key, operator: isNum ? 'gt' : 'contains', value: isNum ? 0 : '' },
+      ],
     }));
   };
 
@@ -678,8 +767,19 @@ export default function HorusRelatoriosDinamicosPage() {
           const fMeta = fieldMap[patch.field];
           if (fMeta) {
             const isNumeric = fMeta.type === 'integer' || fMeta.type === 'currency' || fMeta.type === 'percent';
-            merged.operator = isNumeric ? 'gt' : 'contains';
-            merged.value = isNumeric ? 0 : '';
+            if (patch.field === 'status_titulo') {
+              merged.operator = 'eq';
+              merged.value = 'ABERTO';
+            } else if (patch.field === 'tipo_pessoa') {
+              merged.operator = 'eq';
+              merged.value = 'PJ';
+            } else if (patch.field === 'situacao' && spec.dataset_id === 'clientes_cnpj') {
+              merged.operator = 'eq';
+              merged.value = 'ATIVO';
+            } else {
+              merged.operator = isNumeric ? 'gt' : 'contains';
+              merged.value = isNumeric ? 0 : '';
+            }
           }
         }
         return merged;
@@ -706,7 +806,7 @@ export default function HorusRelatoriosDinamicosPage() {
         setPublisherSuggestions(data.publishers || []);
       }
     } catch {
-      // silencioso no autocomplete
+      // silencioso
     } finally {
       setLoadingPublishers(false);
     }
@@ -781,7 +881,7 @@ export default function HorusRelatoriosDinamicosPage() {
       setTemplates((prev) => prev.filter((t) => t.id !== tpl.id));
       if (activeTemplateId === tpl.id) {
         setActiveTemplateId(null);
-        setActiveTemplateName('Novo Relatório');
+        setActiveTemplateName(currentDataset?.label || 'Novo Relatório');
       }
       toast.success(`Modelo "${tpl.name}" removido.`);
     } catch (err: any) {
@@ -798,7 +898,7 @@ export default function HorusRelatoriosDinamicosPage() {
     setSpec(targetSpec);
     setActiveTemplateId(tplId);
     setActiveTemplateName(name);
-    setAnsweredSteps(['branches', 'stock_scope', 'grouping', 'publisher_scope']);
+    setAnsweredSteps(['branches', 'stock_scope', 'grouping', 'publisher_scope', 'date_range', 'client_scope', 'fin_status', 'entity_filter']);
     setNextQuestion(null);
     setReadyToRun(true);
     toast.success(`Modelo "${name}" carregado.`);
@@ -819,7 +919,7 @@ export default function HorusRelatoriosDinamicosPage() {
     executeReport(nextSpec, 1);
   };
 
-  // ── Agrupamento visual do Catálogo de Campos ───────────────────────────────
+  // ── Agrupamento Visual do Catálogo ─────────────────────────────────────────
   const groupedCatalogFields = useMemo(() => {
     const q = fieldSearch.trim().toLowerCase();
     const groups: Record<string, FieldMeta[]> = {};
@@ -841,13 +941,13 @@ export default function HorusRelatoriosDinamicosPage() {
     return names.length ? names.join(', ') : `${spec.branch_ids.length} filial(is)`;
   }, [branches, spec.branch_ids]);
 
-  // ── Estados de Carregamento / Bloqueio ─────────────────────────────────────
+  // ── Loading / Erro Inicial ─────────────────────────────────────────────────
   if (loadingBootstrap) {
     return (
       <div className="p-4 md:p-6 flex items-center justify-center min-h-[60vh]">
         <div className="flex items-center gap-3 text-slate-600 dark:text-slate-300 text-sm font-medium">
           <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
-          Carregando Catálogo Semântico Horus Direct...
+          Carregando Relatórios Dinâmicos...
         </div>
       </div>
     );
@@ -888,10 +988,10 @@ export default function HorusRelatoriosDinamicosPage() {
                 <h1 className="text-base font-bold text-slate-900 dark:text-white">
                   Relatórios Dinâmicos Horus Direct
                 </h1>
-                <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">
                   {activeTemplateName}
                 </span>
-                {quota && (
+                {isMaster && quota && (
                   <span
                     title={quota.status_message || `Cota diária Gemini (${quota.resets_at})`}
                     className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
@@ -903,13 +1003,13 @@ export default function HorusRelatoriosDinamicosPage() {
                     }`}
                   >
                     {quota.blocked
-                      ? 'Modo Guiado Local (0 custo)'
+                      ? 'Master: Modo Local'
                       : `IA Gemini: ${quota.seller_used}/${quota.seller_limit} hoje`}
                   </span>
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Estoque, Preços, Custos &amp; Editoras Multi-Filial • Leitura segura <span className="font-mono">WITH (NOLOCK)</span>
+                {currentDataset?.description || 'Estoque, Vendas, Fornecedores, Clientes/CNPJs e Financeiro Multi-Filial'}
               </p>
             </div>
           </div>
@@ -935,28 +1035,86 @@ export default function HorusRelatoriosDinamicosPage() {
               Salvar Modelo
             </button>
 
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              disabled={exporting || !horusSqlEnabled}
-              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/40 disabled:opacity-50 text-emerald-800 dark:text-emerald-300 text-[13px] font-semibold transition-colors cursor-pointer"
-            >
-              {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-              Exportar Excel
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowExportMenu((v) => !v)}
+                disabled={exporting || !horusSqlEnabled}
+                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/40 disabled:opacity-50 text-emerald-800 dark:text-emerald-300 text-[13px] font-semibold transition-colors cursor-pointer"
+              >
+                {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                Exportar
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+
+              {showExportMenu && (
+                <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1.5 z-30">
+                  <button
+                    type="button"
+                    onClick={() => handleExport('xlsx')}
+                    className="w-full px-3.5 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    <p className="text-[13px] font-semibold text-slate-900 dark:text-white">
+                      Excel (.xlsx)
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Planilha completa com resumo (até 300.000 linhas)
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExport('csv')}
+                    className="w-full px-3.5 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer border-t border-slate-100 dark:border-slate-800"
+                  >
+                    <p className="text-[13px] font-semibold text-slate-900 dark:text-white">
+                      CSV Rápido (Excel Brasil)
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Exportação integral sem limite (ideal &gt; 100k linhas)
+                    </p>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
+
+        {/* Seletor Rápido de Assunto / Domínio */}
+        {datasetOrder.length > 0 && (
+          <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 overflow-x-auto pb-0.5">
+            <span className="text-xs font-bold uppercase text-slate-500 shrink-0">Assunto:</span>
+            {datasetOrder.map((dsId) => {
+              const ds = datasets[dsId];
+              if (!ds) return null;
+              const active = spec.dataset_id === dsId;
+              return (
+                <button
+                  key={dsId}
+                  type="button"
+                  onClick={() => handleSelectDataset(dsId)}
+                  className={`shrink-0 px-3 py-1.5 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 dark:bg-indigo-600 text-white border-slate-900 dark:border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                  }`}
+                >
+                  {ds.short_label}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {!horusSqlEnabled && (
           <div className="mt-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 flex items-center gap-2.5 text-[13px] text-amber-800 dark:text-amber-300">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              A conexão <strong>Horus SQL Direct</strong> ainda não está ativa nesta empresa. Você já pode montar e salvar modelos, mas para executar consultas em tempo real ative o SQL Direct em Configurações.
+              A conexão com o banco do Horus ainda não está ativa nesta empresa. Você já pode montar e salvar modelos; para executar consultas, ative a integração em Configurações.
             </span>
           </div>
         )}
 
-        {quota?.warning_80 && quota.status_message && (
+        {isMaster && quota?.warning_80 && quota.status_message && (
           <div className="mt-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2 flex items-center gap-2.5 text-[13px] text-amber-800 dark:text-amber-300">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{quota.status_message}</span>
@@ -964,10 +1122,10 @@ export default function HorusRelatoriosDinamicosPage() {
         )}
       </div>
 
-      {/* ── ABAS DE JORNADA (Alt+1 .. Alt+4 — Rolável no Mobile) ───────────── */}
+      {/* ── ABAS DE JORNADA (Alt+1 .. Alt+4) ───────────────────────────────── */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
         {[
-          { id: 1 as const, label: 'Assistente Guiado (IA)', shortcut: 'Alt+1', icon: Sparkles },
+          { id: 1 as const, label: 'Assistente Guiado', shortcut: 'Alt+1', icon: Sparkles },
           { id: 2 as const, label: 'Colunas & Filtros', shortcut: 'Alt+2', icon: Columns3 },
           {
             id: 3 as const,
@@ -1012,11 +1170,10 @@ export default function HorusRelatoriosDinamicosPage() {
       </div>
 
       {/* ════════════════════════════════════════════════════════════════════ */}
-      {/* ETAPA 1 — ASSISTENTE GUIADO (IA + PERGUNTAS CLICÁVEIS)              */}
+      {/* ETAPA 1 — ASSISTENTE GUIADO                                         */}
       {/* ════════════════════════════════════════════════════════════════════ */}
       {activeTab === 1 && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Coluna Principal — Conversa & Perguntas Guiadas */}
           <div className="lg:col-span-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm flex flex-col min-h-[540px]">
             <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -1035,7 +1192,6 @@ export default function HorusRelatoriosDinamicosPage() {
               </button>
             </div>
 
-            {/* Thread de Mensagens */}
             <div className="flex-1 p-4 space-y-3 overflow-y-auto max-h-[430px]">
               {chatMessages.map((msg) => (
                 <div
@@ -1050,7 +1206,7 @@ export default function HorusRelatoriosDinamicosPage() {
                     }`}
                   >
                     <p>{msg.text}</p>
-                    {msg.notice && (
+                    {isMaster && msg.notice && (
                       <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-1">
                         <Info className="w-3.5 h-3.5 shrink-0" />
                         <span>{msg.notice}</span>
@@ -1060,7 +1216,6 @@ export default function HorusRelatoriosDinamicosPage() {
                 </div>
               ))}
 
-              {/* Pergunta Guiada Ativa (Cliques custam 0 tokens Gemini) */}
               {nextQuestion && (
                 <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/50 dark:bg-indigo-950/30 p-4 space-y-3">
                   <div>
@@ -1097,37 +1252,37 @@ export default function HorusRelatoriosDinamicosPage() {
                     <div className="flex flex-col sm:flex-row gap-2 pt-1">
                       <input
                         type="text"
-                        value={publisherStepInput}
-                        onChange={(e) => setPublisherStepInput(e.target.value)}
+                        value={inlineStepInput}
+                        onChange={(e) => setInlineStepInput(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && publisherStepInput.trim()) {
+                          if (e.key === 'Enter' && inlineStepInput.trim()) {
                             handleQuickAnswer({
-                              id: 'publisher_custom',
-                              label: `Editora: ${publisherStepInput.trim()}`,
-                              step: 'publisher_scope',
-                              value: publisherStepInput.trim(),
+                              id: 'inline_custom',
+                              label: inlineStepInput.trim(),
+                              step: nextQuestion.step,
+                              value: inlineStepInput.trim(),
                             });
-                            setPublisherStepInput('');
+                            setInlineStepInput('');
                           }
                         }}
-                        placeholder={nextQuestion.text_placeholder || 'Digite o nome da editora...'}
+                        placeholder={nextQuestion.text_placeholder || 'Digite para filtrar...'}
                         className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                       <button
                         type="button"
-                        disabled={!publisherStepInput.trim() || assistantLoading}
+                        disabled={!inlineStepInput.trim() || assistantLoading}
                         onClick={() => {
                           handleQuickAnswer({
-                            id: 'publisher_custom',
-                            label: `Editora: ${publisherStepInput.trim()}`,
-                            step: 'publisher_scope',
-                            value: publisherStepInput.trim(),
+                            id: 'inline_custom',
+                            label: inlineStepInput.trim(),
+                            step: nextQuestion.step,
+                            value: inlineStepInput.trim(),
                           });
-                          setPublisherStepInput('');
+                          setInlineStepInput('');
                         }}
                         className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-indigo-600 text-white text-[13px] font-semibold disabled:opacity-40 cursor-pointer"
                       >
-                        Aplicar Editora
+                        Aplicar Filtro
                       </button>
                     </div>
                   )}
@@ -1138,14 +1293,13 @@ export default function HorusRelatoriosDinamicosPage() {
                 <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 p-3.5 flex items-center gap-2.5 text-[13px] text-emerald-900 dark:text-emerald-200">
                   <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
                   <span>
-                    Relatório estruturado e pronto! Clique em <strong>Executar (F2)</strong> na barra superior para gerar a planilha do Horus ou ajuste colunas na aba <strong>Colunas &amp; Filtros (Alt+2)</strong>.
+                    Relatório estruturado e pronto! Clique em <strong>Executar (F2)</strong> no topo para gerar a planilha ou personalize colunas em <strong>Colunas &amp; Filtros (Alt+2)</strong>.
                   </span>
                 </div>
               )}
               <div ref={chatEndRef} />
             </div>
 
-            {/* Sugestões Rápidas + Campo de Texto Livre */}
             <div className="p-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5 bg-slate-50/50 dark:bg-slate-950/40 rounded-b-2xl">
               <div className="flex items-center gap-2 overflow-x-auto pb-1">
                 <span className="text-xs font-semibold text-slate-500 shrink-0">Exemplos:</span>
@@ -1173,7 +1327,7 @@ export default function HorusRelatoriosDinamicosPage() {
                       sendAssistantPrompt();
                     }
                   }}
-                  placeholder="Peça em português: ex. 'Quero estoque da Filial 02 com ISBN, capa, custo e editora Record'..."
+                  placeholder="Peça em português: vendas, estoque, fornecedores, clientes com CNPJ ou contas a receber/pagar..."
                   className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
                 <button
@@ -1186,13 +1340,13 @@ export default function HorusRelatoriosDinamicosPage() {
                   <span className="hidden sm:inline">Enviar</span>
                 </button>
               </div>
-              {quota?.blocked && quota.status_message && (
+              {isMaster && quota?.blocked && quota.status_message && (
                 <p className="text-xs text-slate-500 dark:text-slate-400">{quota.status_message}</p>
               )}
             </div>
           </div>
 
-          {/* Coluna Direita — Resumo Vivo do Relatório em Montagem */}
+          {/* Resumo em Montagem */}
           <div className="lg:col-span-4 space-y-4">
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-4">
               <div className="flex items-center justify-between">
@@ -1210,12 +1364,33 @@ export default function HorusRelatoriosDinamicosPage() {
 
               <div className="space-y-3 text-[13px]">
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
-                  <p className="text-xs font-semibold text-slate-500 uppercase">Filiais Selecionadas</p>
-                  <p className="font-semibold text-slate-900 dark:text-white mt-0.5 flex items-center gap-1.5">
-                    <Building2 className="w-4 h-4 text-indigo-600 shrink-0" />
-                    <span>{selectedBranchesLabel}</span>
+                  <p className="text-xs font-semibold text-slate-500 uppercase">Assunto</p>
+                  <p className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                    {currentDataset?.label || spec.dataset_id}
                   </p>
                 </div>
+
+                {currentDataset?.supports_branches && (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
+                    <p className="text-xs font-semibold text-slate-500 uppercase">Filiais Selecionadas</p>
+                    <p className="font-semibold text-slate-900 dark:text-white mt-0.5 flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span>{selectedBranchesLabel}</span>
+                    </p>
+                  </div>
+                )}
+
+                {currentDataset?.supports_date_range && (spec.date_from || spec.date_to) && (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
+                    <p className="text-xs font-semibold text-slate-500 uppercase">Período</p>
+                    <p className="font-semibold font-mono text-slate-900 dark:text-white mt-0.5 flex items-center gap-1.5">
+                      <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span>
+                        {spec.date_from || 'Início'} até {spec.date_to || 'Hoje'}
+                      </span>
+                    </p>
+                  </div>
+                )}
 
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
                   <p className="text-xs font-semibold text-slate-500 uppercase">Visão / Agrupamento</p>
@@ -1256,7 +1431,7 @@ export default function HorusRelatoriosDinamicosPage() {
                     Filtros Ativos ({spec.filters.length})
                   </p>
                   {spec.filters.length === 0 ? (
-                    <p className="text-xs text-slate-500">Nenhum filtro aplicado (traz catálogo completo da filial).</p>
+                    <p className="text-xs text-slate-500">Nenhum filtro adicional aplicado.</p>
                   ) : (
                     <div className="space-y-1.5">
                       {spec.filters.map((f, idx) => (
@@ -1301,53 +1476,116 @@ export default function HorusRelatoriosDinamicosPage() {
       )}
 
       {/* ════════════════════════════════════════════════════════════════════ */}
-      {/* ETAPA 2 — CONSTRUTOR MANUAL DE COLUNAS, FILIAIS & FILTROS           */}
+      {/* ETAPA 2 — CONSTRUTOR MANUAL                                         */}
       {/* ════════════════════════════════════════════════════════════════════ */}
       {activeTab === 2 && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Esquerda: Filiais, Agrupamento e Catálogo de Campos */}
           <div className="lg:col-span-5 space-y-4">
             {/* Filiais */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
-              <div className="flex items-center justify-between">
+            {currentDataset?.supports_branches && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
                 <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                   <Building2 className="w-4 h-4 text-indigo-600" />
-                  1. Filiais / Locais de Estoque
+                  1. Filiais
                 </h2>
-                <span className="text-xs text-slate-500">/logistics/branches</span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleBranch('ALL')}
+                    className={`px-3 py-1.5 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer ${
+                      spec.branch_ids.length === 0
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Todas as filiais ({branches.length})
+                  </button>
+                  {branches.map((b) => {
+                    const active = spec.branch_ids.includes(b.id);
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => handleToggleBranch(b.id)}
+                        className={`px-3 py-1.5 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer text-left ${
+                          active
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                        }`}
+                      >
+                        {b.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+            )}
 
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleToggleBranch('ALL')}
-                  className={`px-3 py-1.5 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer ${
-                    spec.branch_ids.length === 0
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  Todas as filiais ({branches.length})
-                </button>
-                {branches.map((b) => {
-                  const active = spec.branch_ids.includes(b.id);
-                  return (
+            {/* Período (Vendas / Financeiro) */}
+            {currentDataset?.supports_date_range && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-indigo-600" />
+                    Período {currentDataset.requires_date_range ? '(Obrigatório)' : '(Opcional — Vencimento)'}
+                  </h2>
+                  {!currentDataset.requires_date_range && (spec.date_from || spec.date_to) && (
                     <button
-                      key={b.id}
                       type="button"
-                      onClick={() => handleToggleBranch(b.id)}
-                      className={`px-3 py-1.5 rounded-xl text-[13px] font-semibold border transition-colors cursor-pointer text-left ${
-                        active
-                          ? 'bg-indigo-600 text-white border-indigo-600'
-                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
-                      }`}
+                      onClick={() => setSpec((p) => ({ ...p, date_from: null, date_to: null }))}
+                      className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
                     >
-                      {b.label}
+                      Limpar datas
                     </button>
-                  );
-                })}
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: '7 dias', days: 7 },
+                    { label: '30 dias', days: 30 },
+                    { label: '90 dias', days: 90 },
+                  ].map((d) => (
+                    <button
+                      key={d.days}
+                      type="button"
+                      onClick={() => {
+                        const r = isoDateDaysAgo(d.days);
+                        setSpec((p) => ({ ...p, date_from: r.from, date_to: r.to }));
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:border-indigo-400 cursor-pointer"
+                    >
+                      Últimos {d.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      Data Inicial
+                    </label>
+                    <input
+                      type="date"
+                      value={spec.date_from || ''}
+                      onChange={(e) => setSpec((p) => ({ ...p, date_from: e.target.value || null }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      Data Final
+                    </label>
+                    <input
+                      type="date"
+                      value={spec.date_to || ''}
+                      onChange={(e) => setSpec((p) => ({ ...p, date_to: e.target.value || null }))}
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Agrupamento */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
@@ -1381,7 +1619,7 @@ export default function HorusRelatoriosDinamicosPage() {
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <Columns3 className="w-4 h-4 text-indigo-600" />
-                3. Catálogo de Campos Horus
+                3. Catálogo de Campos
               </h2>
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1389,12 +1627,12 @@ export default function HorusRelatoriosDinamicosPage() {
                   type="text"
                   value={fieldSearch}
                   onChange={(e) => setFieldSearch(e.target.value)}
-                  placeholder="Buscar campo (ex.: ISBN, Custo, Capa, Margem)..."
+                  placeholder="Buscar campo..."
                   className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 
-              <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
+              <div className="space-y-3 max-h-[360px] overflow-y-auto pr-1">
                 {Object.entries(groupedCatalogFields).map(([grp, grpFields]) => (
                   <div key={grp} className="space-y-1.5">
                     <p className="text-xs font-bold uppercase text-slate-500 dark:text-slate-400">
@@ -1426,7 +1664,6 @@ export default function HorusRelatoriosDinamicosPage() {
             </div>
           </div>
 
-          {/* Direita: Ordem das Colunas, Filtros Dinâmicos e Ordenação */}
           <div className="lg:col-span-7 space-y-4">
             {/* Ordem das Colunas */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
@@ -1493,7 +1730,7 @@ export default function HorusRelatoriosDinamicosPage() {
 
               {spec.filters.length === 0 ? (
                 <p className="text-[13px] text-slate-500 py-3">
-                  Nenhum filtro ativo. Clique em <strong>Adicionar Filtro</strong> para restringir por editora, saldo, preço de capa, custo ou margem.
+                  Nenhum filtro ativo. Clique em <strong>Adicionar Filtro</strong> para refinar a consulta.
                 </p>
               ) : (
                 <div className="space-y-2.5">
@@ -1501,6 +1738,10 @@ export default function HorusRelatoriosDinamicosPage() {
                     const meta = fieldMap[flt.field];
                     const fType: FieldType = meta?.type || 'text';
                     const validOps = operators.filter((op) => op.types.includes(fType));
+                    const isEnumStatus = flt.field === 'status_titulo';
+                    const isEnumTipoPessoa = flt.field === 'tipo_pessoa';
+                    const isEnumCliSit = flt.field === 'situacao' && spec.dataset_id === 'clientes_cnpj';
+
                     return (
                       <div
                         key={`flt-${idx}`}
@@ -1522,10 +1763,11 @@ export default function HorusRelatoriosDinamicosPage() {
 
                         <select
                           value={flt.operator}
+                          disabled={isEnumStatus || isEnumTipoPessoa || isEnumCliSit}
                           onChange={(e) =>
                             handleUpdateFilter(idx, { operator: e.target.value as FilterOperator })
                           }
-                          className="md:col-span-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-[13px] text-slate-900 dark:text-white"
+                          className="md:col-span-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-[13px] text-slate-900 dark:text-white disabled:opacity-60"
                         >
                           {validOps.map((op) => (
                             <option key={op.id} value={op.id}>
@@ -1535,7 +1777,35 @@ export default function HorusRelatoriosDinamicosPage() {
                         </select>
 
                         <div className="md:col-span-4">
-                          {fType === 'currency' ? (
+                          {isEnumStatus ? (
+                            <select
+                              value={String(flt.value || 'ABERTO')}
+                              onChange={(e) => handleUpdateFilter(idx, { operator: 'eq', value: e.target.value })}
+                              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-[13px] text-slate-900 dark:text-white"
+                            >
+                              <option value="ABERTO">Em Aberto (Todos)</option>
+                              <option value="VENCIDO">Somente Vencidos</option>
+                              <option value="PAGO">Somente Pagos</option>
+                            </select>
+                          ) : isEnumTipoPessoa ? (
+                            <select
+                              value={String(flt.value || 'PJ')}
+                              onChange={(e) => handleUpdateFilter(idx, { operator: 'eq', value: e.target.value })}
+                              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-[13px] text-slate-900 dark:text-white"
+                            >
+                              <option value="PJ">Pessoa Jurídica (CNPJ)</option>
+                              <option value="PF">Pessoa Física (CPF)</option>
+                            </select>
+                          ) : isEnumCliSit ? (
+                            <select
+                              value={String(flt.value || 'ATIVO')}
+                              onChange={(e) => handleUpdateFilter(idx, { operator: 'eq', value: e.target.value })}
+                              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-[13px] text-slate-900 dark:text-white"
+                            >
+                              <option value="ATIVO">Somente Ativos</option>
+                              <option value="INATIVO">Somente Inativos</option>
+                            </select>
+                          ) : fType === 'currency' ? (
                             <CurrencyInput
                               value={Number(flt.value) || 0}
                               onChangeValue={(v) => handleUpdateFilter(idx, { value: v })}
@@ -1557,7 +1827,9 @@ export default function HorusRelatoriosDinamicosPage() {
                               value={String(flt.value ?? '')}
                               onChange={(e) => {
                                 const cleaned = e.target.value.replace(/[^0-9-]/g, '');
-                                handleUpdateFilter(idx, { value: cleaned === '' || cleaned === '-' ? cleaned : Number(cleaned) });
+                                handleUpdateFilter(idx, {
+                                  value: cleaned === '' || cleaned === '-' ? cleaned : Number(cleaned),
+                                });
                               }}
                               placeholder="0"
                               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] font-mono text-slate-900 dark:text-white"
@@ -1580,9 +1852,7 @@ export default function HorusRelatoriosDinamicosPage() {
                                   }
                                 }}
                                 placeholder={
-                                  flt.field === 'editora'
-                                    ? 'Digite a editora (autocomplete Horus)...'
-                                    : 'Digite o valor...'
+                                  flt.field === 'editora' ? 'Digite a editora...' : 'Digite o valor...'
                                 }
                                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
                               />
@@ -1617,7 +1887,7 @@ export default function HorusRelatoriosDinamicosPage() {
               )}
             </div>
 
-            {/* Ordenação & Paginação */}
+            {/* Ordenação */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white mb-3 flex items-center gap-2">
                 <ArrowUpDown className="w-4 h-4 text-indigo-600" />
@@ -1680,7 +1950,7 @@ export default function HorusRelatoriosDinamicosPage() {
       )}
 
       {/* ════════════════════════════════════════════════════════════════════ */}
-      {/* ETAPA 3 — PLANILHA RESULTADO (ESTILO EXCEL DE ALTA PRODUTIVIDADE)   */}
+      {/* ETAPA 3 — PLANILHA RESULTADO                                        */}
       {/* ════════════════════════════════════════════════════════════════════ */}
       {activeTab === 3 && (
         <div className="space-y-4">
@@ -1688,7 +1958,7 @@ export default function HorusRelatoriosDinamicosPage() {
             <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/30 p-4 flex items-start gap-3 text-[13px] text-rose-800 dark:text-rose-200">
               <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
               <div>
-                <p className="font-bold">Erro ao consultar o Horus ERP</p>
+                <p className="font-bold">Erro ao consultar o relatório</p>
                 <p className="mt-0.5">{executeError}</p>
               </div>
             </div>
@@ -1701,59 +1971,58 @@ export default function HorusRelatoriosDinamicosPage() {
                 Nenhum relatório executado ainda
               </p>
               <p className="text-[13px] text-slate-500">
-                Use <strong>Executar (F2)</strong> na barra superior para consultar os dados em tempo real no Horus ERP.
+                Clique em <strong>Executar (F2)</strong> no topo para consultar os dados em tempo real.
               </p>
             </div>
           )}
 
           {result && (
             <>
-              {/* KPIs Consolidados */}
+              {/* KPIs Dinâmicos do Domínio */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-                  <p className="text-xs font-semibold text-slate-500 uppercase">Registros / SKUs</p>
-                  <p className="text-lg font-bold font-mono text-slate-900 dark:text-white mt-1">
-                    {formatInt(result.summary.total_rows)}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    SKUs ativos: <span className="font-mono">{formatInt(result.summary.total_skus)}</span>
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-                  <p className="text-xs font-semibold text-slate-500 uppercase">Unidades Disponíveis</p>
-                  <p className="text-lg font-bold font-mono text-indigo-700 dark:text-indigo-400 mt-1">
-                    {formatInt(result.summary.total_units_available)}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Saldo Físico: <span className="font-mono">{formatInt(result.summary.total_units_physical)}</span>
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-                  <p className="text-xs font-semibold text-slate-500 uppercase">Valor Estoque (Custo)</p>
-                  <p className="text-lg font-bold font-mono text-emerald-700 dark:text-emerald-400 mt-1">
-                    {formatMoney(result.summary.total_value_cost)}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">Base: Custo Médio por Filial</p>
-                </div>
-
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-                  <p className="text-xs font-semibold text-slate-500 uppercase">Valor Estoque (Capa)</p>
-                  <p className="text-lg font-bold font-mono text-slate-900 dark:text-white mt-1">
-                    {formatMoney(result.summary.total_value_cover)}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">Base: Preço de Capa Horus</p>
-                </div>
+                {result.kpi_cards.map((kpi, idx) => (
+                  <div
+                    key={`${kpi.title}-${idx}`}
+                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4"
+                  >
+                    <p className="text-xs font-semibold text-slate-500 uppercase">{kpi.title}</p>
+                    <p
+                      className={`text-lg font-bold font-mono mt-1 ${
+                        idx === 1
+                          ? 'text-indigo-700 dark:text-indigo-400'
+                          : idx === 2
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-900 dark:text-white'
+                      }`}
+                    >
+                      {formatMetric(kpi.value, kpi.type)}
+                    </p>
+                    {kpi.sub_label && (
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {kpi.sub_label}
+                        {kpi.sub_value !== null && kpi.sub_value !== undefined && kpi.sub_type ? (
+                          <>
+                            :{' '}
+                            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                              {formatMetric(kpi.sub_value, kpi.sub_type)}
+                            </span>
+                          </>
+                        ) : null}
+                      </p>
+                    )}
+                  </div>
+                ))}
               </div>
 
-              {/* Faixa de Auditoria Transparente */}
+              {/* Faixa de Resumo */}
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 px-3.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    Executado em {result.applied_rule.executed_at_brt} ({(result.applied_rule.duration_ms / 1000).toFixed(2)}s)
+                    Atualizado em {result.applied_rule.executed_at_brt} ({(result.applied_rule.duration_ms / 1000).toFixed(2)}s)
                   </span>
-                  <span>• Filiais: {result.applied_rule.branches_used.join(' | ')}</span>
+                  {result.applied_rule.branches_used.length > 0 && (
+                    <span>• Filiais: {result.applied_rule.branches_used.join(' | ')}</span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1761,11 +2030,11 @@ export default function HorusRelatoriosDinamicosPage() {
                   className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer"
                 >
                   <ShieldCheck className="w-4 h-4" />
-                  Ver Regra Aplicada
+                  Detalhes da Consulta
                 </button>
               </div>
 
-              {/* Grade Estilo Excel (Mobile First com overflow-x-auto) */}
+              {/* Grade Estilo Excel */}
               <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
                 <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800">
                   <thead className="bg-slate-50 dark:bg-slate-950 sticky top-0 z-10">
@@ -1808,7 +2077,7 @@ export default function HorusRelatoriosDinamicosPage() {
                           colSpan={result.columns.length + 1}
                           className="px-4 py-10 text-center text-[13px] text-slate-500"
                         >
-                          Nenhum registro encontrado no Horus para os filtros informados.
+                          Nenhum registro encontrado para os filtros informados.
                         </td>
                       </tr>
                     ) : (
@@ -1832,6 +2101,11 @@ export default function HorusRelatoriosDinamicosPage() {
                             </td>
                             {result.columns.map((col) => {
                               const isMono = col.type !== 'text';
+                              const rawVal = row[col.key];
+                              const isDanger =
+                                (col.key === 'saldo_disponivel' && Number(rawVal) <= 0) ||
+                                (col.key === 'status_titulo' && String(rawVal) === 'VENCIDO') ||
+                                (col.key === 'valor_vencido' && Number(rawVal) > 0);
                               return (
                                 <td
                                   key={col.key}
@@ -1844,13 +2118,13 @@ export default function HorusRelatoriosDinamicosPage() {
                                       ? 'text-center'
                                       : 'text-left'
                                   } ${
-                                    col.key === 'saldo_disponivel' && Number(row[col.key]) <= 0
+                                    isDanger
                                       ? 'text-rose-600 dark:text-rose-400 font-semibold'
                                       : 'text-slate-800 dark:text-slate-200'
                                   }`}
-                                  title={String(row[col.key] ?? '')}
+                                  title={String(rawVal ?? '')}
                                 >
-                                  {formatCellValue(row[col.key], col.type)}
+                                  {formatCellValue(rawVal, col.type)}
                                 </td>
                               );
                             })}
@@ -1862,7 +2136,7 @@ export default function HorusRelatoriosDinamicosPage() {
                 </table>
               </div>
 
-              {/* Barra Inferior de Navegação Estilo Access / Excel (|< < Registro X de N > >|) */}
+              {/* Rodapé Navegação de Registros */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[13px]">
                 <div className="flex items-center gap-1.5">
                   <button
@@ -1919,18 +2193,17 @@ export default function HorusRelatoriosDinamicosPage() {
       )}
 
       {/* ════════════════════════════════════════════════════════════════════ */}
-      {/* ETAPA 4 — MODELOS SALVOS DA EMPRESA & PRESETS PRONTOS               */}
+      {/* ETAPA 4 — MODELOS SALVOS & PRESETS PRONTOS                          */}
       {/* ════════════════════════════════════════════════════════════════════ */}
       {activeTab === 4 && (
         <div className="space-y-6">
-          {/* Modelos Salvos do Seller */}
           <div className="space-y-3">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">
               Meus Modelos Salvos ({templates.length})
             </h2>
             {templates.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center text-[13px] text-slate-500">
-                Você ainda não salvou nenhum modelo próprio. Monte seu relatório nas abas anteriores e clique em <strong>Salvar Modelo</strong> no topo.
+                Você ainda não salvou nenhum modelo próprio. Monte seu relatório e clique em <strong>Salvar Modelo</strong> no topo.
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -1941,7 +2214,14 @@ export default function HorusRelatoriosDinamicosPage() {
                   >
                     <div>
                       <div className="flex items-start justify-between gap-2">
-                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">{tpl.name}</h3>
+                        <div>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold">
+                            {datasets[tpl.dataset_id]?.short_label || tpl.dataset_id}
+                          </span>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white mt-1.5">
+                            {tpl.name}
+                          </h3>
+                        </div>
                         <button
                           type="button"
                           onClick={() => handleDeleteTemplate(tpl)}
@@ -1980,7 +2260,6 @@ export default function HorusRelatoriosDinamicosPage() {
             )}
           </div>
 
-          {/* Presets Oficiais Prontos */}
           <div className="space-y-3">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">
               Modelos Prontos do Sistema ({systemPresets.length})
@@ -1994,10 +2273,7 @@ export default function HorusRelatoriosDinamicosPage() {
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold">
-                        OFICIAL
-                      </span>
-                      <span className="text-xs text-slate-500">
-                        {groupModes.find((m) => m.id === preset.spec.group_by)?.label}
+                        {datasets[preset.spec.dataset_id]?.short_label || 'OFICIAL'}
                       </span>
                     </div>
                     <h3 className="text-sm font-bold text-slate-900 dark:text-white mt-2">
@@ -2054,7 +2330,7 @@ export default function HorusRelatoriosDinamicosPage() {
                   type="text"
                   value={saveName}
                   onChange={(e) => setSaveName(e.target.value)}
-                  placeholder="Ex.: Estoque Filial 02 com Custo e Capa"
+                  placeholder="Ex.: Saldo Devedor de Clientes - Matriz"
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
                 />
               </div>
@@ -2105,14 +2381,14 @@ export default function HorusRelatoriosDinamicosPage() {
         </div>
       )}
 
-      {/* ── MODAL: VER REGRA APLICADA (TRANSPARÊNCIA TOTAL) ────────────────── */}
+      {/* ── MODAL: DETALHES DA CONSULTA ────────────────────────────────────── */}
       {showRuleModal && result && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-5 space-y-4 max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-emerald-600" />
-                Auditoria — Regra Aplicada no Horus ERP
+                Detalhes da Consulta Executada
               </h3>
               <button
                 type="button"
@@ -2125,14 +2401,7 @@ export default function HorusRelatoriosDinamicosPage() {
 
             <div className="space-y-3 text-[13px]">
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                <p className="text-xs font-bold uppercase text-slate-500">Tabelas Horus Consultadas (Somente Leitura)</p>
-                <p className="font-mono text-xs text-slate-800 dark:text-slate-200 mt-1">
-                  {result.applied_rule.tables_used.join(' • ')}
-                </p>
-              </div>
-
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                <p className="text-xs font-bold uppercase text-slate-500">Filiais e Locais Aplicados</p>
+                <p className="text-xs font-bold uppercase text-slate-500">Filiais Consideradas</p>
                 <ul className="list-disc pl-5 mt-1 space-y-0.5 text-slate-800 dark:text-slate-200">
                   {result.applied_rule.branches_used.map((b) => (
                     <li key={b}>{b}</li>
@@ -2140,25 +2409,28 @@ export default function HorusRelatoriosDinamicosPage() {
                 </ul>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                  <p className="text-xs font-bold uppercase text-slate-500">Paginação Horus</p>
-                  <p className="font-mono text-xs text-slate-800 dark:text-slate-200 mt-1">
-                    {result.applied_rule.pagination_mode}
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                  <p className="text-xs font-bold uppercase text-slate-500">Tempo &amp; Horário (Brasília)</p>
-                  <p className="font-mono text-xs text-slate-800 dark:text-slate-200 mt-1">
-                    {result.applied_rule.executed_at_brt} ({result.applied_rule.duration_ms} ms)
-                  </p>
-                </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <p className="text-xs font-bold uppercase text-slate-500">Data e Tempo de Execução (Brasília)</p>
+                <p className="font-mono text-xs text-slate-800 dark:text-slate-200 mt-1">
+                  {result.applied_rule.executed_at_brt} ({result.applied_rule.duration_ms} ms)
+                </p>
               </div>
+
+              {isMaster && result.applied_rule.tables_used.length > 0 && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <p className="text-xs font-bold uppercase text-slate-500">
+                    Tabelas Horus Consultadas (Diagnóstico Master)
+                  </p>
+                  <p className="font-mono text-xs text-slate-800 dark:text-slate-200 mt-1">
+                    {result.applied_rule.tables_used.join(' • ')}
+                  </p>
+                </div>
+              )}
 
               {isMaster && result.applied_rule.sql_preview && (
                 <div className="p-3 rounded-xl bg-slate-950 text-emerald-300 overflow-x-auto">
                   <p className="text-xs font-bold uppercase text-slate-400 mb-1.5">
-                    T-SQL Compilado (Visível apenas para Master)
+                    T-SQL Compilado (Master)
                   </p>
                   <pre className="text-xs font-mono whitespace-pre-wrap">
                     {result.applied_rule.sql_preview}

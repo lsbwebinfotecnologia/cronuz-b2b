@@ -1,0 +1,1281 @@
+"""
+horus_report_compilers.py
+-------------------------
+Compiladores T-SQL Determinísticos READ-ONLY (`SELECT` + `WITH (NOLOCK)` + parâmetros `%s`)
+para os 6 domínios homologados do Horus ERP:
+  1. estoque_produtos
+  2. vendas_faturamento
+  3. fornecedores_cadastro
+  4. clientes_cnpj
+  5. financeiro_receber
+  6. financeiro_pagar
+
+Todos respeitam:
+- `horus_legacy_pagination` (ROW_NUMBER() vs OFFSET/FETCH)
+- Filiais e Locais de `/logistics/branches`
+- Exportação em streaming (`TOP(300000)` para XLSX | ilimitado para CSV)
+- Zero SQL Injection (todos os valores do usuário vão em `%s` e todas as colunas são validadas pelo catálogo)
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.core.horus_semantic_catalog import (
+    ReportFilter,
+    ReportSpec,
+    get_dataset_meta,
+)
+
+MAX_EXPORT_XLSX_ROWS = 300000
+
+DEFAULT_CFOP_VENDAS_TUPLE = (
+    "5101", "5102", "5103", "5104", "5107", "5108", "5113", "5114", "5115",
+    "5118", "5119", "5120", "5401", "5403", "5405",
+    "6101", "6102", "6103", "6104", "6107", "6108", "6113", "6114", "6115",
+    "6118", "6119", "6120", "6401", "6403", "6405",
+    "7101", "7102",
+)
+
+
+def _sql_escape_nstr(text: str) -> str:
+    return (text or "").replace("'", "''")
+
+
+def build_sargable_cfop_in(raw_cfops: Optional[str] = None) -> str:
+    codes: List[str] = []
+    if raw_cfops and str(raw_cfops).strip():
+        for part in str(raw_cfops).replace(";", ",").split(","):
+            digits = "".join(ch for ch in part if ch.isdigit())
+            if len(digits) == 4:
+                codes.append(digits)
+    if not codes:
+        codes = list(DEFAULT_CFOP_VENDAS_TUPLE)
+    variants = set()
+    for c in codes:
+        variants.add(c)
+        variants.add(f"{c[0]}.{c[1:]}")
+        variants.add(f"{c[0]},{c[1:]}")
+        variants.add(f"{c[0]}.{c[1:]}.")
+        variants.add(f"{c}-")
+        variants.add(f"{c[0]}.{c[1:]}-")
+        variants.add(f"{c} ")
+    return ", ".join(f"'{v}'" for v in sorted(variants))
+
+
+def _build_branches_cte(target_branches: List[Dict[str, Any]], include_locals: bool = False) -> Tuple[str, str, bool]:
+    branch_selects: List[str] = []
+    local_selects: List[str] = []
+    for b in target_branches:
+        bid = int(b["id"])
+        emp = int(b["cod_empresa"])
+        fil = int(b["cod_filial"])
+        bname = _sql_escape_nstr(str(b["nome"])[:120])
+        cnpj = _sql_escape_nstr(str(b.get("cnpj") or "")[:30])
+        locais = [int(x) for x in (b.get("locais") or [])]
+        use_local = 1 if (include_locals and locais) else 0
+        branch_selects.append(
+            f"SELECT {bid} AS branch_id, N'{bname}' AS filial_nome, N'{cnpj}' AS filial_cnpj, {emp} AS cod_empresa, {fil} AS cod_filial, {use_local} AS use_local"
+        )
+        if include_locals:
+            for loc in locais:
+                local_selects.append(
+                    f"SELECT {bid} AS branch_id, {emp} AS cod_empresa, {fil} AS cod_filial, {loc} AS cod_local"
+                )
+
+    cte_branches = "SelectedBranches AS (\n        " + "\n        UNION ALL\n        ".join(branch_selects) + "\n    )"
+    has_locals = bool(local_selects)
+    if has_locals:
+        cte_locals = (
+            ",\n    SelectedBranchLocals AS (\n        "
+            + "\n        UNION ALL\n        ".join(local_selects)
+            + "\n    ),\n    LocalBalances AS (\n"
+            "        SELECT\n"
+            "            SBL.branch_id,\n"
+            "            TSI.COD_ITEM AS cod_item,\n"
+            "            SUM(ISNULL(TSI.SALDO_TOTAL, 0)) AS saldo_local\n"
+            "        FROM TABELA_SALDO_ITENS TSI WITH (NOLOCK)\n"
+            "        INNER JOIN SelectedBranchLocals SBL\n"
+            "            ON SBL.cod_empresa = TSI.COD_EMPRESA\n"
+            "           AND SBL.cod_filial = TSI.COD_FILIAL\n"
+            "           AND SBL.cod_local = TSI.COD_LOCAL\n"
+            "        GROUP BY SBL.branch_id, TSI.COD_ITEM\n"
+            "    )"
+        )
+    else:
+        cte_locals = ""
+    return cte_branches, cte_locals, has_locals
+
+
+def _compile_filter_clause(
+    f: ReportFilter,
+    col_sql_map: Dict[str, str],
+    ds_fields: Dict[str, Dict[str, Any]],
+) -> Tuple[Optional[str], List[Any]]:
+    if f.field not in col_sql_map or f.field not in ds_fields:
+        return None, []
+    expr = col_sql_map[f.field]
+    ftype = ds_fields[f.field]["type"]
+    op = f.operator
+
+    if ftype in ("text", "code"):
+        val_str = str(f.value or "").strip()
+        if not val_str:
+            return None, []
+        if op == "contains":
+            return f"UPPER(CAST({expr} AS NVARCHAR(400))) LIKE UPPER(%s)", [f"%{val_str}%"]
+        if op == "eq":
+            if f.field in ("cod_item", "cod_cli", "cod_fornecedor", "nro_lancamento", "cod_pedido") and val_str.lstrip("-").isdigit():
+                return f"{expr} = %s", [int(val_str)]
+            return f"UPPER(CAST({expr} AS NVARCHAR(400))) = UPPER(%s)", [val_str]
+        if op == "neq":
+            if f.field in ("cod_item", "cod_cli", "cod_fornecedor", "nro_lancamento", "cod_pedido") and val_str.lstrip("-").isdigit():
+                return f"{expr} <> %s", [int(val_str)]
+            return f"UPPER(CAST({expr} AS NVARCHAR(400))) <> UPPER(%s)", [val_str]
+        return f"UPPER(CAST({expr} AS NVARCHAR(400))) LIKE UPPER(%s)", [f"%{val_str}%"]
+
+    try:
+        raw_num = str(f.value).replace("R$", "").replace("%", "").strip()
+        if "," in raw_num and "." in raw_num:
+            raw_num = raw_num.replace(".", "").replace(",", ".")
+        elif "," in raw_num:
+            raw_num = raw_num.replace(",", ".")
+        num_val = float(raw_num)
+    except Exception:
+        return None, []
+
+    op_sql = {"eq": "=", "neq": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}.get(op, "=")
+    return f"{expr} {op_sql} %s", [num_val]
+
+
+def _finalize_paginated_query(
+    cte_header: str,
+    clean_spec: ReportSpec,
+    post_where_sql: str,
+    tie_breaker: str,
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Tuple[str, str]:
+    select_cols_sql = ", ".join(f"F.{col}" for col in clean_spec.columns)
+    order_col = clean_spec.sort_by
+    order_dir = "ASC" if clean_spec.sort_dir == "ASC" else "DESC"
+    order_clause = f"ORDER BY F.{order_col} {order_dir}, {tie_breaker}"
+
+    if for_export:
+        if export_limit and export_limit > 0:
+            data_sql = f"""{cte_header}
+    SELECT TOP ({int(export_limit)})
+        {select_cols_sql}
+    FROM FinalSet F
+    WHERE {post_where_sql}
+    {order_clause}
+    """
+            pagination_mode = f"TOP ({int(export_limit)}) — Exportação Streaming"
+        else:
+            data_sql = f"""{cte_header}
+    SELECT
+        {select_cols_sql}
+    FROM FinalSet F
+    WHERE {post_where_sql}
+    {order_clause}
+    """
+            pagination_mode = "SELECT Streaming Integral (CSV sem limite)"
+        return data_sql, pagination_mode
+
+    offset = (page - 1) * page_size
+    if legacy_pagination:
+        data_sql = f"""{cte_header},
+    Paged AS (
+        SELECT
+            {select_cols_sql},
+            ROW_NUMBER() OVER ({order_clause}) AS _rn
+        FROM FinalSet F
+        WHERE {post_where_sql}
+    )
+    SELECT {", ".join(clean_spec.columns)}
+    FROM Paged
+    WHERE _rn > {offset} AND _rn <= {offset + page_size}
+    ORDER BY _rn ASC
+    """
+        pagination_mode = "ROW_NUMBER() (horus_legacy_pagination=True)"
+    else:
+        data_sql = f"""{cte_header}
+    SELECT
+        {select_cols_sql}
+    FROM FinalSet F
+    WHERE {post_where_sql}
+    {order_clause}
+    OFFSET {offset} ROWS
+    FETCH NEXT {page_size} ROWS ONLY
+    """
+        pagination_mode = "OFFSET/FETCH (SQL Server Moderno)"
+    return data_sql, pagination_mode
+
+
+# ── 1. COMPILADOR: estoque_produtos ──────────────────────────────────────────
+def _compile_estoque(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("estoque_produtos")["fields"]
+    cte_branches, cte_locals, has_locals = _build_branches_cte(target_branches, include_locals=True)
+    local_join_sql = "LEFT JOIN LocalBalances LB ON LB.branch_id = B.branch_id AND LB.cod_item = I.COD_ITEM" if has_locals else ""
+    saldo_disp_expr = (
+        "CASE WHEN B.use_local = 1 THEN CAST(ISNULL(LB.saldo_local, 0) AS FLOAT) "
+        "ELSE CAST(ISNULL(TSG.SALDO_VENDAVEL, 0) - ISNULL(TSG.SALDO_RESERVADO_VENDA, 0) AS FLOAT) END"
+        if has_locals
+        else "CAST(ISNULL(TSG.SALDO_VENDAVEL, 0) - ISNULL(TSG.SALDO_RESERVADO_VENDA, 0) AS FLOAT)"
+    )
+
+    pre_map = {
+        "cod_item": "I.COD_ITEM",
+        "isbn": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100))",
+        "titulo": "CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400))",
+        "editora": "CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS NVARCHAR(250))",
+        "assunto": "CAST(RTRIM(LTRIM(ISNULL(G.NOM_GENERO, ''))) AS NVARCHAR(250))",
+        "situacao": "CAST(RTRIM(LTRIM(ISNULL(I.SITUACAO_ITEM, ''))) AS NVARCHAR(60))",
+        "qtd_caixa": "ISNULL(I.QTD_ITENS_CAIXA, 0)",
+    }
+    post_fields = {
+        "saldo_disponivel", "saldo_fisico", "saldo_consignado_recebido", "saldo_consignado_enviado",
+        "preco_capa", "custo_medio", "valor_estoque_custo", "valor_estoque_capa", "margem_bruta_pct",
+    }
+    post_map = {k: f"F.{k}" for k in post_fields}
+
+    pre_parts, pre_params, post_parts, post_params = ["1 = 1"], [], ["1 = 1"], []
+    for f in clean_spec.filters:
+        if f.field in pre_map:
+            c, p = _compile_filter_clause(f, pre_map, ds_fields)
+            if c:
+                pre_parts.append(c)
+                pre_params.extend(p)
+        elif f.field in post_map:
+            c, p = _compile_filter_clause(f, post_map, ds_fields)
+            if c:
+                post_parts.append(c)
+                post_params.extend(p)
+
+    cte_base = f"""
+    BaseRows AS (
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            I.COD_ITEM AS cod_item,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
+            CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
+            CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS NVARCHAR(250)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(G.NOM_GENERO, ''))) AS NVARCHAR(250)) AS assunto,
+            ISNULL(I.QTD_ITENS_CAIXA, 0) AS qtd_caixa,
+            CAST(RTRIM(LTRIM(ISNULL(I.SITUACAO_ITEM, ''))) AS NVARCHAR(60)) AS situacao,
+            {saldo_disp_expr} AS saldo_disponivel,
+            CAST(ISNULL(TSG.SALDO_ESTOQUE, 0) AS FLOAT) AS saldo_fisico,
+            CAST(ISNULL(TSG.SALDO_CONSIGNADO_RECEBIDO, 0) AS FLOAT) AS saldo_consignado_recebido,
+            CAST(ISNULL(TSG.SALDO_CONSIGNADO_ENVIADO, 0) AS FLOAT) AS saldo_consignado_enviado,
+            CAST(ISNULL(PA.VLR_CAPA, ISNULL(I.VLR_CAPA, 0)) AS FLOAT) AS preco_capa,
+            CAST(CASE
+                WHEN ISNULL(TSG.CUSTO_MEDIO_ESTOQUE, 0) > 0 THEN TSG.CUSTO_MEDIO_ESTOQUE
+                ELSE ISNULL(TSG.CUSTO_MEDIO_ESTOQUE_REAL, 0)
+            END AS FLOAT) AS custo_medio
+        FROM TABELA_SALDO_ITENS_GERAL TSG WITH (NOLOCK)
+        INNER JOIN SelectedBranches B ON B.cod_empresa = TSG.COD_EMPRESA AND B.cod_filial = TSG.COD_FILIAL
+        INNER JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = TSG.COD_ITEM
+        LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO G WITH (NOLOCK) ON G.COD_GENERO = I.COD_GENERO
+        LEFT JOIN (SELECT COD_ITEM, MAX(VLR_CAPA) AS VLR_CAPA FROM ITENS_ESTPRECO_ATUAL WITH (NOLOCK) GROUP BY COD_ITEM) PA ON PA.COD_ITEM = I.COD_ITEM
+        {local_join_sql}
+        WHERE {' AND '.join(pre_parts)}
+    )"""
+
+    if clean_spec.group_by == "NONE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            cod_item, isbn, titulo, editora, assunto, situacao, qtd_caixa, filial_nome,
+            1 AS qtd_skus, saldo_disponivel, saldo_fisico, saldo_consignado_recebido, saldo_consignado_enviado,
+            preco_capa, custo_medio,
+            ROUND(saldo_disponivel * custo_medio, 2) AS valor_estoque_custo,
+            ROUND(saldo_disponivel * preco_capa, 2) AS valor_estoque_capa,
+            CASE WHEN preco_capa > 0 AND custo_medio > 0 THEN ROUND(((preco_capa - custo_medio) / preco_capa) * 100.0, 2) ELSE 0.0 END AS margem_bruta_pct
+        FROM BaseRows
+    )"""
+        tie = "F.cod_item ASC"
+    elif clean_spec.group_by == "ITEM":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            cod_item, MAX(isbn) AS isbn, MAX(titulo) AS titulo, MAX(editora) AS editora,
+            MAX(assunto) AS assunto, MAX(situacao) AS situacao, MAX(qtd_caixa) AS qtd_caixa,
+            N'Consolidado' AS filial_nome, 1 AS qtd_skus,
+            SUM(saldo_disponivel) AS saldo_disponivel, SUM(saldo_fisico) AS saldo_fisico,
+            SUM(saldo_consignado_recebido) AS saldo_consignado_recebido, SUM(saldo_consignado_enviado) AS saldo_consignado_enviado,
+            MAX(preco_capa) AS preco_capa,
+            CASE WHEN SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END) > 0
+                THEN ROUND(SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel * custo_medio ELSE 0 END) / SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END), 2)
+                ELSE ROUND(AVG(custo_medio), 2) END AS custo_medio,
+            ROUND(SUM(saldo_disponivel * custo_medio), 2) AS valor_estoque_custo,
+            ROUND(SUM(saldo_disponivel * preco_capa), 2) AS valor_estoque_capa,
+            CASE WHEN SUM(saldo_disponivel * preco_capa) > 0 AND SUM(saldo_disponivel * custo_medio) > 0
+                THEN ROUND(((SUM(saldo_disponivel * preco_capa) - SUM(saldo_disponivel * custo_medio)) / SUM(saldo_disponivel * preco_capa)) * 100.0, 2)
+                ELSE 0.0 END AS margem_bruta_pct
+        FROM BaseRows GROUP BY cod_item
+    )"""
+        tie = "F.cod_item ASC"
+    elif clean_spec.group_by == "EDITORA":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            0 AS cod_item, N'' AS isbn, N'' AS titulo,
+            CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END AS editora,
+            N'' AS assunto, N'' AS situacao, 0 AS qtd_caixa, N'Todas' AS filial_nome,
+            COUNT(DISTINCT CASE WHEN saldo_disponivel > 0 THEN cod_item ELSE NULL END) AS qtd_skus,
+            SUM(saldo_disponivel) AS saldo_disponivel, SUM(saldo_fisico) AS saldo_fisico,
+            SUM(saldo_consignado_recebido) AS saldo_consignado_recebido, SUM(saldo_consignado_enviado) AS saldo_consignado_enviado,
+            ROUND(AVG(NULLIF(preco_capa, 0)), 2) AS preco_capa,
+            CASE WHEN SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END) > 0
+                THEN ROUND(SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel * custo_medio ELSE 0 END) / SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END), 2)
+                ELSE ROUND(AVG(NULLIF(custo_medio, 0)), 2) END AS custo_medio,
+            ROUND(SUM(saldo_disponivel * custo_medio), 2) AS valor_estoque_custo,
+            ROUND(SUM(saldo_disponivel * preco_capa), 2) AS valor_estoque_capa,
+            CASE WHEN SUM(saldo_disponivel * preco_capa) > 0
+                THEN ROUND(((SUM(saldo_disponivel * preco_capa) - SUM(saldo_disponivel * custo_medio)) / SUM(saldo_disponivel * preco_capa)) * 100.0, 2)
+                ELSE 0.0 END AS margem_bruta_pct
+        FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END
+    )"""
+        tie = "F.editora ASC"
+    else:
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            0 AS cod_item, N'' AS isbn, N'' AS titulo, N'' AS editora, N'' AS assunto, N'' AS situacao, 0 AS qtd_caixa,
+            filial_nome,
+            COUNT(DISTINCT CASE WHEN saldo_disponivel > 0 THEN cod_item ELSE NULL END) AS qtd_skus,
+            SUM(saldo_disponivel) AS saldo_disponivel, SUM(saldo_fisico) AS saldo_fisico,
+            SUM(saldo_consignado_recebido) AS saldo_consignado_recebido, SUM(saldo_consignado_enviado) AS saldo_consignado_enviado,
+            ROUND(AVG(NULLIF(preco_capa, 0)), 2) AS preco_capa,
+            CASE WHEN SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END) > 0
+                THEN ROUND(SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel * custo_medio ELSE 0 END) / SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END), 2)
+                ELSE ROUND(AVG(NULLIF(custo_medio, 0)), 2) END AS custo_medio,
+            ROUND(SUM(saldo_disponivel * custo_medio), 2) AS valor_estoque_custo,
+            ROUND(SUM(saldo_disponivel * preco_capa), 2) AS valor_estoque_capa,
+            CASE WHEN SUM(saldo_disponivel * preco_capa) > 0
+                THEN ROUND(((SUM(saldo_disponivel * preco_capa) - SUM(saldo_disponivel * custo_medio)) / SUM(saldo_disponivel * preco_capa)) * 100.0, 2)
+                ELSE 0.0 END AS margem_bruta_pct
+        FROM BaseRows GROUP BY branch_id, filial_nome
+    )"""
+        tie = "F.filial_nome ASC"
+
+    cte_header = f";WITH {cte_branches}{cte_locals},{cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(ISNULL(F.qtd_skus, 0)) AS total_skus,
+        SUM(ISNULL(F.saldo_disponivel, 0)) AS metric_1,
+        SUM(ISNULL(F.saldo_fisico, 0)) AS metric_2,
+        ROUND(SUM(ISNULL(F.valor_estoque_custo, 0)), 2) AS metric_3,
+        ROUND(SUM(ISNULL(F.valor_estoque_capa, 0)), 2) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header, clean_spec, post_where_sql, tie, legacy_pagination, page, page_size, for_export, export_limit
+    )
+    tables = ["TABELA_SALDO_ITENS_GERAL (NOLOCK)", "ITENS_ESTOQUE_GERAL (NOLOCK)", "EDITORA (NOLOCK)", "TABELA_GENERO (NOLOCK)", "ITENS_ESTPRECO_ATUAL (NOLOCK)"]
+    if has_locals:
+        tables.append("TABELA_SALDO_ITENS (NOLOCK — por Local)")
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(pre_params + post_params),
+        "tables_used": tables,
+        "pagination_mode": pag_mode,
+        "uses_local_stock": has_locals,
+    }
+
+
+# ── 2. COMPILADOR: vendas_faturamento ────────────────────────────────────────
+def _compile_vendas(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    sales_cfops_raw: Optional[str],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("vendas_faturamento")["fields"]
+    cte_branches, _, _ = _build_branches_cte(target_branches, include_locals=False)
+    cfop_in = build_sargable_cfop_in(sales_cfops_raw)
+
+    dt_from = f"{clean_spec.date_from} 00:00:00"
+    dt_to = f"{clean_spec.date_to} 23:59:59"
+
+    pre_map = {
+        "nro_nf": "RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40)))))",
+        "cfop": "RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, '')))",
+        "cod_cli": "ISNULL(NF.COD_CLI, 0)",
+        "cliente_nome": "CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, ''))) AS NVARCHAR(255))",
+        "cliente_documento": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40))",
+        "isbn": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100))",
+        "titulo": "CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400))",
+        "editora": "CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS NVARCHAR(250))",
+    }
+    post_fields = {"qtd_vendida", "preco_unitario", "valor_bruto", "valor_liquido", "desconto_pct"}
+    post_map = {k: f"F.{k}" for k in post_fields}
+
+    pre_parts = [
+        "NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)",
+        "NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)",
+        "ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')",
+        f"NFI.COD_NATUREZA IN ({cfop_in})",
+    ]
+    pre_params: List[Any] = [dt_from, dt_to]
+    post_parts, post_params = ["1 = 1"], []
+
+    for f in clean_spec.filters:
+        if f.field in pre_map:
+            c, p = _compile_filter_clause(f, pre_map, ds_fields)
+            if c:
+                pre_parts.append(c)
+                pre_params.extend(p)
+        elif f.field in post_map:
+            c, p = _compile_filter_clause(f, post_map, ds_fields)
+            if c:
+                post_parts.append(c)
+                post_params.extend(p)
+
+    cte_base = f"""
+    BaseRows AS (
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            NF.COD_NF AS cod_nf,
+            CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            CAST(RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            ISNULL(NF.COD_CLI, 0) AS cod_cli,
+            CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS cliente_nome,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40)) AS cliente_documento,
+            NFI.COD_ITEM AS cod_item,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
+            CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
+            CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
+            CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_vendida,
+            CAST(ISNULL(NFI.VLR_BRUTO_ITEM, ISNULL(NFI.VLR_LIQUIDO_ITEM, 0)) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_bruto,
+            CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_liquido
+        FROM NF_ITENS NFI WITH (NOLOCK)
+        INNER JOIN NF_MESTRE NF WITH (NOLOCK)
+            ON NF.COD_NF = NFI.COD_NF AND NF.COD_FILIAL = NFI.COD_FILIAL AND NF.COD_EMPRESA = NFI.COD_EMPRESA
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NF.COD_EMPRESA AND B.cod_filial = NF.COD_FILIAL
+        LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
+        LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NF.COD_CLI
+        WHERE {' AND '.join(pre_parts)}
+    )"""
+
+    if clean_spec.group_by == "NONE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            data_emissao, nro_nf, cfop, filial_nome, cod_cli, cliente_nome, cliente_documento,
+            isbn, titulo, editora, 1 AS qtd_nfs, 1 AS qtd_skus,
+            qtd_vendida,
+            CASE WHEN qtd_vendida > 0 THEN ROUND(valor_liquido / qtd_vendida, 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(valor_bruto, 2) AS valor_bruto,
+            ROUND(valor_liquido, 2) AS valor_liquido,
+            CASE WHEN valor_bruto > 0 THEN ROUND(((valor_bruto - valor_liquido) / valor_bruto) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows
+    )"""
+        tie = "F.nro_nf DESC"
+    elif clean_spec.group_by == "ITEM":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            MAX(isbn) AS isbn, MAX(titulo) AS titulo, MAX(editora) AS editora,
+            COUNT(DISTINCT cod_nf) AS qtd_nfs, 1 AS qtd_skus,
+            SUM(qtd_vendida) AS qtd_vendida,
+            CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows GROUP BY cod_item
+    )"""
+        tie = "F.isbn ASC"
+    elif clean_spec.group_by == "EDITORA":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            N'' AS isbn, N'' AS titulo,
+            CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END AS editora,
+            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            SUM(qtd_vendida) AS qtd_vendida,
+            CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END
+    )"""
+        tie = "F.editora ASC"
+    elif clean_spec.group_by == "CLIENTE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, N'Todas' AS filial_nome,
+            cod_cli, MAX(cliente_nome) AS cliente_nome, MAX(cliente_documento) AS cliente_documento,
+            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            SUM(qtd_vendida) AS qtd_vendida,
+            CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows GROUP BY cod_cli
+    )"""
+        tie = "F.cliente_nome ASC"
+    else:  # FILIAL
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            SUM(qtd_vendida) AS qtd_vendida,
+            CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows GROUP BY branch_id, filial_nome
+    )"""
+        tie = "F.filial_nome ASC"
+
+    cte_header = f";WITH {cte_branches},{cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(ISNULL(F.qtd_nfs, 0)) AS total_skus,
+        SUM(ISNULL(F.qtd_vendida, 0)) AS metric_1,
+        CASE WHEN SUM(ISNULL(F.valor_bruto, 0)) > 0
+            THEN ROUND(((SUM(ISNULL(F.valor_bruto, 0)) - SUM(ISNULL(F.valor_liquido, 0))) / SUM(ISNULL(F.valor_bruto, 0))) * 100.0, 2)
+            ELSE 0.0 END AS metric_2,
+        ROUND(SUM(ISNULL(F.valor_bruto, 0)), 2) AS metric_3,
+        ROUND(SUM(ISNULL(F.valor_liquido, 0)), 2) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header, clean_spec, post_where_sql, tie, legacy_pagination, page, page_size, for_export, export_limit
+    )
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(pre_params + post_params),
+        "tables_used": ["NF_MESTRE (NOLOCK)", "NF_ITENS (NOLOCK)", "ITENS_ESTOQUE_GERAL (NOLOCK)", "EDITORA (NOLOCK)", "CLIENTES (NOLOCK)"],
+        "pagination_mode": pag_mode,
+        "uses_local_stock": False,
+    }
+
+
+# ── 3. COMPILADOR: fornecedores_cadastro ─────────────────────────────────────
+def _compile_fornecedores(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("fornecedores_cadastro")["fields"]
+    cte_branches, _, _ = _build_branches_cte(target_branches, include_locals=False)
+
+    pre_map = {
+        "cod_fornecedor": "FG.COD_FORNECEDOR",
+        "razao_social": "CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, ''))) AS NVARCHAR(255))",
+        "nome_fantasia": "CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FANTASIA, ''))) AS NVARCHAR(255))",
+        "cnpj": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.CNPF_CNPJ, ''), ISNULL(FG.CPF, '')))) AS NVARCHAR(40))",
+        "grupo_fornecedor": "CAST(RTRIM(LTRIM(ISNULL(GF.NOM_GRP_FORNECEDOR, ''))) AS NVARCHAR(200))",
+        "email": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.END_EMAIL_PED_COMPRAS, ''), ISNULL(FG.END_EMAIL, '')))) AS NVARCHAR(255))",
+        "prazo_pagamentos": "CAST(RTRIM(LTRIM(ISNULL(FG.PRAZO_PAGAMENTOS, ''))) AS NVARCHAR(100))",
+        "prazo_entrega": "ISNULL(FG.PRAZO_ENTREGA, 0)",
+        "faturamento_minimo": "ISNULL(FG.FAT_MINIMO, 0)",
+    }
+    post_map = {"qtd_editoras": "F.qtd_editoras"}
+    pre_parts, pre_params, post_parts, post_params = ["1 = 1"], [], ["1 = 1"], []
+    for f in clean_spec.filters:
+        if f.field in pre_map:
+            c, p = _compile_filter_clause(f, pre_map, ds_fields)
+            if c:
+                pre_parts.append(c)
+                pre_params.extend(p)
+        elif f.field in post_map:
+            c, p = _compile_filter_clause(f, post_map, ds_fields)
+            if c:
+                post_parts.append(c)
+                post_params.extend(p)
+
+    cte_base = f"""
+    EdCount AS (
+        SELECT COD_EMPRESA, COD_FILIAL, COD_GRP_FORNECEDOR, COD_FORNECEDOR, COUNT(DISTINCT COD_EDITORA) AS qtd_ed
+        FROM EDITORAS_FORNEC WITH (NOLOCK)
+        GROUP BY COD_EMPRESA, COD_FILIAL, COD_GRP_FORNECEDOR, COD_FORNECEDOR
+    ),
+    BaseRows AS (
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            FG.COD_FORNECEDOR AS cod_fornecedor,
+            CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, ''))) AS NVARCHAR(255)) AS razao_social,
+            CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FANTASIA, ''))) AS NVARCHAR(255)) AS nome_fantasia,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.CNPF_CNPJ, ''), ISNULL(FG.CPF, '')))) AS NVARCHAR(40)) AS cnpj,
+            CAST(RTRIM(LTRIM(ISNULL(GF.NOM_GRP_FORNECEDOR, N'(SEM GRUPO)'))) AS NVARCHAR(200)) AS grupo_fornecedor,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.END_EMAIL_PED_COMPRAS, ''), ISNULL(FG.END_EMAIL, '')))) AS NVARCHAR(255)) AS email,
+            CAST(RTRIM(LTRIM(ISNULL(FG.PRAZO_PAGAMENTOS, ''))) AS NVARCHAR(100)) AS prazo_pagamentos,
+            ISNULL(FG.PRAZO_ENTREGA, 0) AS prazo_entrega,
+            CAST(ISNULL(FG.FAT_MINIMO, 0) AS FLOAT) AS faturamento_minimo,
+            ISNULL(EC.qtd_ed, 0) AS qtd_editoras
+        FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+        INNER JOIN SelectedBranches B ON B.cod_empresa = FG.COD_EMPRESA AND B.cod_filial = FG.COD_FILIAL
+        LEFT JOIN GRUPO_FORNECEDORES GF WITH (NOLOCK)
+            ON GF.COD_EMPRESA = FG.COD_EMPRESA AND GF.COD_FILIAL = FG.COD_FILIAL AND GF.COD_GRP_FORNECEDOR = FG.COD_GRP_FORNECEDOR
+        LEFT JOIN EdCount EC
+            ON EC.COD_EMPRESA = FG.COD_EMPRESA AND EC.COD_FILIAL = FG.COD_FILIAL
+           AND EC.COD_GRP_FORNECEDOR = FG.COD_GRP_FORNECEDOR AND EC.COD_FORNECEDOR = FG.COD_FORNECEDOR
+        WHERE {' AND '.join(pre_parts)}
+    )"""
+
+    if clean_spec.group_by == "NONE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, cod_fornecedor, razao_social, nome_fantasia, cnpj, grupo_fornecedor,
+            email, prazo_pagamentos, prazo_entrega, faturamento_minimo,
+            1 AS qtd_fornecedores, qtd_editoras
+        FROM BaseRows
+    )"""
+        tie = "F.cod_fornecedor ASC"
+    elif clean_spec.group_by == "GRUPO":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            N'Todas' AS filial_nome, 0 AS cod_fornecedor, N'' AS razao_social, N'' AS nome_fantasia, N'' AS cnpj,
+            grupo_fornecedor, N'' AS email, N'' AS prazo_pagamentos,
+            ROUND(AVG(CAST(NULLIF(prazo_entrega, 0) AS FLOAT)), 0) AS prazo_entrega,
+            ROUND(AVG(NULLIF(faturamento_minimo, 0)), 2) AS faturamento_minimo,
+            COUNT(*) AS qtd_fornecedores, SUM(qtd_editoras) AS qtd_editoras
+        FROM BaseRows GROUP BY grupo_fornecedor
+    )"""
+        tie = "F.grupo_fornecedor ASC"
+    else:
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, 0 AS cod_fornecedor, N'' AS razao_social, N'' AS nome_fantasia, N'' AS cnpj,
+            N'' AS grupo_fornecedor, N'' AS email, N'' AS prazo_pagamentos,
+            ROUND(AVG(CAST(NULLIF(prazo_entrega, 0) AS FLOAT)), 0) AS prazo_entrega,
+            ROUND(AVG(NULLIF(faturamento_minimo, 0)), 2) AS faturamento_minimo,
+            COUNT(*) AS qtd_fornecedores, SUM(qtd_editoras) AS qtd_editoras
+        FROM BaseRows GROUP BY branch_id, filial_nome
+    )"""
+        tie = "F.filial_nome ASC"
+
+    cte_header = f";WITH {cte_branches},{cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(CASE WHEN LEN(RTRIM(LTRIM(ISNULL(F.cnpj, '')))) >= 11 THEN 1 ELSE 0 END) AS total_skus,
+        SUM(ISNULL(F.qtd_editoras, 0)) AS metric_1,
+        ISNULL(ROUND(AVG(CAST(NULLIF(F.prazo_entrega, 0) AS FLOAT)), 0), 0) AS metric_2,
+        ISNULL(ROUND(AVG(NULLIF(F.faturamento_minimo, 0)), 2), 0) AS metric_3,
+        COUNT(DISTINCT NULLIF(F.grupo_fornecedor, '')) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header, clean_spec, post_where_sql, tie, legacy_pagination, page, page_size, for_export, export_limit
+    )
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(pre_params + post_params),
+        "tables_used": ["FORNECEDORES_GERAL (NOLOCK)", "GRUPO_FORNECEDORES (NOLOCK)", "EDITORAS_FORNEC (NOLOCK)"],
+        "pagination_mode": pag_mode,
+        "uses_local_stock": False,
+    }
+
+
+# ── 4. COMPILADOR: clientes_cnpj ─────────────────────────────────────────────
+def _compile_clientes_cnpj(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("clientes_cnpj")["fields"]
+    cte_branches, _, _ = _build_branches_cte(target_branches, include_locals=False)
+
+    if clean_spec.group_by == "FILIAIS_EMPRESA":
+        cte_header = f""";WITH {cte_branches},
+    FinalSet AS (
+        SELECT
+            B.filial_nome,
+            0 AS cod_cli,
+            B.filial_nome AS razao_social,
+            B.filial_nome AS nome_fantasia,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.CNPJ, ''), B.filial_cnpj))) AS NVARCHAR(40)) AS documento,
+            N'PJ' AS tipo_pessoa,
+            N'ATIVA' AS situacao,
+            N'' AS email, N'' AS cidade, N'' AS uf, N'' AS cep,
+            1 AS qtd_cadastros, 1 AS qtd_pj, 0 AS qtd_pf
+        FROM SelectedBranches B
+        LEFT JOIN FILIAL_GERAL FG WITH (NOLOCK)
+            ON FG.COD_EMPRESA = B.cod_empresa AND FG.COD_FILIAL = B.cod_filial
+    )"""
+        summary_sql = f"""{cte_header}
+        SELECT COUNT(*) AS total_rows, COUNT(*) AS total_skus, COUNT(*) AS metric_1, 0 AS metric_2, 0 AS metric_3, 0 AS metric_4
+        FROM FinalSet F
+        """
+        data_sql, pag_mode = _finalize_paginated_query(
+            cte_header, clean_spec, "1 = 1", "F.filial_nome ASC", legacy_pagination, page, page_size, for_export, export_limit
+        )
+        return {
+            "spec": clean_spec,
+            "summary_sql": summary_sql,
+            "data_sql": data_sql,
+            "params": (),
+            "tables_used": ["FILIAL_GERAL (NOLOCK)"],
+            "pagination_mode": pag_mode,
+            "uses_local_stock": False,
+        }
+
+    # Lista de clientes Horus (CLIENTES + ENDERECOS_CLIENTE + TABELA_UF + LOCALIDADES)
+    post_map = {
+        "cod_cli": "F.cod_cli",
+        "razao_social": "F.razao_social",
+        "nome_fantasia": "F.nome_fantasia",
+        "documento": "F.documento",
+        "tipo_pessoa": "F.tipo_pessoa",
+        "situacao": "F.situacao",
+        "email": "F.email",
+        "cidade": "F.cidade",
+        "uf": "F.uf",
+        "cep": "F.cep",
+    }
+    post_parts, post_params = ["1 = 1"], []
+    for f in clean_spec.filters:
+        c, p = _compile_filter_clause(f, post_map, ds_fields)
+        if c:
+            post_parts.append(c)
+            post_params.extend(p)
+
+    cte_base = """
+    BaseRows AS (
+        SELECT
+            N'' AS filial_nome,
+            C.COD_CLI AS cod_cli,
+            CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, ''))) AS NVARCHAR(255)) AS razao_social,
+            CAST(RTRIM(LTRIM(ISNULL(C.NOM_REDUZIDO, ''))) AS NVARCHAR(255)) AS nome_fantasia,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40)) AS documento,
+            CASE WHEN LEN(REPLACE(REPLACE(REPLACE(RTRIM(LTRIM(ISNULL(C.CNPJ, ''))), '.', ''), '/', ''), '-', '')) >= 14 THEN N'PJ' ELSE N'PF' END AS tipo_pessoa,
+            CASE WHEN UPPER(ISNULL(C.STA_ATIVO, 'S')) = 'S' THEN N'ATIVO' ELSE N'INATIVO' END AS situacao,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.EMAIL, ''), ISNULL(C.EMAILB2B, '')))) AS NVARCHAR(255)) AS email,
+            CAST(RTRIM(LTRIM(ISNULL(LOC.NOM_LOCAL, ''))) AS NVARCHAR(150)) AS cidade,
+            CAST(RTRIM(LTRIM(ISNULL(UF.SIGLA_UF, ''))) AS NVARCHAR(10)) AS uf,
+            CAST(RTRIM(LTRIM(ISNULL(E.CEP, ''))) AS NVARCHAR(20)) AS cep
+        FROM CLIENTES C WITH (NOLOCK)
+        OUTER APPLY (
+            SELECT TOP 1 CEP, COD_UF, COD_MUNICIPIO
+            FROM ENDERECOS_CLIENTE EC WITH (NOLOCK)
+            WHERE EC.COD_CLI = C.COD_CLI
+            ORDER BY CASE WHEN EC.STA_DEFAULT = 'S' THEN 0 ELSE 1 END, EC.COD_TPO_END ASC, EC.COD_END ASC
+        ) E
+        LEFT JOIN TABELA_UF UF WITH (NOLOCK) ON UF.COD_UF = E.COD_UF
+        OUTER APPLY (
+            SELECT TOP 1 NOM_LOCAL
+            FROM LOCALIDADES L WITH (NOLOCK)
+            WHERE L.COD_UF = E.COD_UF AND L.COD_LOCAL = E.COD_MUNICIPIO
+        ) LOC
+    )"""
+
+    if clean_spec.group_by == "UF":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            N'' AS filial_nome, 0 AS cod_cli, N'' AS razao_social, N'' AS nome_fantasia, N'' AS documento,
+            N'' AS tipo_pessoa, N'' AS situacao, N'' AS email, N'' AS cidade,
+            CASE WHEN RTRIM(LTRIM(ISNULL(uf, ''))) = '' THEN N'(SEM UF)' ELSE uf END AS uf,
+            N'' AS cep,
+            COUNT(*) AS qtd_cadastros,
+            SUM(CASE WHEN tipo_pessoa = N'PJ' THEN 1 ELSE 0 END) AS qtd_pj,
+            SUM(CASE WHEN tipo_pessoa = N'PF' THEN 1 ELSE 0 END) AS qtd_pf
+        FROM BaseRows
+        GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(uf, ''))) = '' THEN N'(SEM UF)' ELSE uf END
+    )"""
+        tie = "F.uf ASC"
+        post_parts = [p for p in post_parts if "F.uf" in p or p == "1 = 1"]
+        post_params = [param for f, param in zip(clean_spec.filters, post_params) if f.field == "uf"]
+    else:
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, cod_cli, razao_social, nome_fantasia, documento, tipo_pessoa,
+            situacao, email, cidade, uf, cep,
+            1 AS qtd_cadastros,
+            CASE WHEN tipo_pessoa = N'PJ' THEN 1 ELSE 0 END AS qtd_pj,
+            CASE WHEN tipo_pessoa = N'PF' THEN 1 ELSE 0 END AS qtd_pf
+        FROM BaseRows
+    )"""
+        tie = "F.cod_cli ASC"
+
+    cte_header = f";WITH {cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(CASE WHEN F.situacao = N'ATIVO' OR F.qtd_cadastros > 1 THEN F.qtd_cadastros ELSE 0 END) AS total_skus,
+        SUM(ISNULL(F.qtd_pj, 0)) AS metric_1,
+        SUM(ISNULL(F.qtd_pf, 0)) AS metric_2,
+        COUNT(DISTINCT NULLIF(F.uf, '')) AS metric_3,
+        SUM(CASE WHEN LEN(RTRIM(LTRIM(ISNULL(F.email, '')))) > 3 THEN 1 ELSE 0 END) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header, clean_spec, post_where_sql, tie, legacy_pagination, page, page_size, for_export, export_limit
+    )
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(post_params),
+        "tables_used": ["CLIENTES (NOLOCK)", "ENDERECOS_CLIENTE (NOLOCK)", "TABELA_UF (NOLOCK)", "LOCALIDADES (NOLOCK)"],
+        "pagination_mode": pag_mode,
+        "uses_local_stock": False,
+    }
+
+
+# ── 5. COMPILADOR: financeiro_receber (Contas a Receber — Clientes) ──────────
+def _compile_financeiro_receber(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("financeiro_receber")["fields"]
+    cte_branches, _, _ = _build_branches_cte(target_branches, include_locals=False)
+
+    pre_parts, pre_params = ["1 = 1"], []
+    if clean_spec.date_from:
+        pre_parts.append("LR.DAT_VENC_CRECEBER >= CONVERT(DATETIME, %s, 120)")
+        pre_params.append(f"{clean_spec.date_from} 00:00:00")
+    if clean_spec.date_to:
+        pre_parts.append("LR.DAT_VENC_CRECEBER <= CONVERT(DATETIME, %s, 120)")
+        pre_params.append(f"{clean_spec.date_to} 23:59:59")
+
+    pre_map = {
+        "nro_lancamento": "LR.NRO_LANCTO_CRECEBER",
+        "cod_pedido": "ISNULL(LR.COD_PED_VENDA, 0)",
+        "cod_cli": "ISNULL(LR.COD_CLI, 0)",
+        "cliente_nome": "CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, ''))) AS NVARCHAR(255))",
+        "cliente_documento": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40))",
+    }
+    post_fields = {"nro_nf", "dias_atraso", "valor_original", "valor_liquido", "valor_pago", "valor_vencido", "saldo_aberto"}
+    post_map = {k: f"F.{k}" for k in post_fields}
+    post_parts, post_params = ["1 = 1"], []
+
+    for f in clean_spec.filters:
+        if f.field == "status_titulo":
+            st = str(f.value or "").strip().upper()
+            if st == "ABERTO":
+                pre_parts.append("LR.STA_LANCTO_CRECEBER = 'AB'")
+            elif st == "VENCIDO":
+                pre_parts.append("LR.STA_LANCTO_CRECEBER = 'AB' AND LR.DAT_VENC_CRECEBER < CAST(GETDATE() AS DATE)")
+            elif st == "PAGO":
+                pre_parts.append("LR.STA_LANCTO_CRECEBER = 'PG'")
+        elif f.field in pre_map:
+            c, p = _compile_filter_clause(f, pre_map, ds_fields)
+            if c:
+                pre_parts.append(c)
+                pre_params.extend(p)
+        elif f.field in post_map:
+            c, p = _compile_filter_clause(f, post_map, ds_fields)
+            if c:
+                post_parts.append(c)
+                post_params.extend(p)
+
+    cte_base = f"""
+    BaseRows AS (
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            LR.NRO_LANCTO_CRECEBER AS nro_lancamento,
+            ISNULL(LR.COD_PED_VENDA, 0) AS cod_pedido,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), ISNULL(CAST(LR.COD_NF AS VARCHAR(40)), '')))) AS NVARCHAR(40)) AS nro_nf,
+            ISNULL(LR.COD_CLI, 0) AS cod_cli,
+            CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, N'(CLIENTE NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS cliente_nome,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40)) AS cliente_documento,
+            CASE
+                WHEN LR.STA_LANCTO_CRECEBER = 'PG' THEN N'PAGO'
+                WHEN LR.STA_LANCTO_CRECEBER = 'AB' AND LR.DAT_VENC_CRECEBER < CAST(GETDATE() AS DATE) THEN N'VENCIDO'
+                WHEN LR.STA_LANCTO_CRECEBER = 'AB' THEN N'ABERTO'
+                ELSE CAST(ISNULL(LR.STA_LANCTO_CRECEBER, '') AS NVARCHAR(20))
+            END AS status_titulo,
+            CAST(LR.DAT_VENC_CRECEBER AS DATE) AS data_vencimento,
+            CAST(LR.DAT_PAGTO_CRECEBER AS DATE) AS data_pagamento,
+            CASE
+                WHEN LR.STA_LANCTO_CRECEBER = 'AB' AND LR.DAT_VENC_CRECEBER < CAST(GETDATE() AS DATE)
+                    THEN DATEDIFF(day, LR.DAT_VENC_CRECEBER, CAST(GETDATE() AS DATE))
+                ELSE 0
+            END AS dias_atraso,
+            CASE WHEN LR.STA_LANCTO_CRECEBER = 'AB' AND LR.DAT_VENC_CRECEBER < CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END AS is_vencido,
+            CAST(ISNULL(LR.VLR_LANCTO_CRECEBER, 0) AS FLOAT) AS valor_original,
+            CAST(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) AS FLOAT) AS valor_liquido,
+            CAST(ISNULL(LR.VLR_LANCTO_PAGO, 0) AS FLOAT) AS valor_pago,
+            CASE
+                WHEN LR.STA_LANCTO_CRECEBER = 'AB' THEN
+                    CASE
+                        WHEN ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) - ISNULL(LR.VLR_LANCTO_PAGO, 0) > 0
+                            THEN CAST(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) - ISNULL(LR.VLR_LANCTO_PAGO, 0) AS FLOAT)
+                        ELSE CAST(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) AS FLOAT)
+                    END
+                ELSE 0.0
+            END AS saldo_aberto
+        FROM LANCTOS_CRECEBER LR WITH (NOLOCK)
+        INNER JOIN SelectedBranches B ON B.cod_empresa = LR.COD_EMPRESA AND B.cod_filial = LR.COD_FILIAL
+        LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = LR.COD_CLI
+        OUTER APPLY (
+            SELECT TOP 1 NRO_NOTA_FISCAL
+            FROM NF_MESTRE NFM WITH (NOLOCK)
+            WHERE NFM.COD_EMPRESA = LR.COD_EMPRESA
+              AND NFM.COD_FILIAL = LR.COD_FILIAL
+              AND ((LR.COD_NF IS NOT NULL AND NFM.COD_NF = LR.COD_NF) OR (LR.COD_PED_VENDA IS NOT NULL AND NFM.COD_PED_VENDA = LR.COD_PED_VENDA))
+            ORDER BY NFM.COD_NF DESC
+        ) NF
+        WHERE {' AND '.join(pre_parts)}
+    )"""
+
+    if clean_spec.group_by == "NONE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, nro_lancamento, nro_nf, cod_pedido, cod_cli, cliente_nome, cliente_documento,
+            status_titulo, data_vencimento, data_pagamento, dias_atraso,
+            1 AS qtd_titulos, is_vencido AS qtd_vencidos,
+            ROUND(valor_original, 2) AS valor_original,
+            ROUND(valor_liquido, 2) AS valor_liquido,
+            ROUND(valor_pago, 2) AS valor_pago,
+            ROUND(CASE WHEN is_vencido = 1 THEN saldo_aberto ELSE 0.0 END, 2) AS valor_vencido,
+            ROUND(saldo_aberto, 2) AS saldo_aberto
+        FROM BaseRows
+    )"""
+        tie = "F.nro_lancamento DESC"
+    elif clean_spec.group_by == "CLIENTE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            N'Todas' AS filial_nome, 0 AS nro_lancamento, N'' AS nro_nf, 0 AS cod_pedido,
+            cod_cli, MAX(cliente_nome) AS cliente_nome, MAX(cliente_documento) AS cliente_documento,
+            N'' AS status_titulo, NULL AS data_vencimento, NULL AS data_pagamento, MAX(dias_atraso) AS dias_atraso,
+            COUNT(*) AS qtd_titulos, SUM(is_vencido) AS qtd_vencidos,
+            ROUND(SUM(valor_original), 2) AS valor_original,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_pago), 2) AS valor_pago,
+            ROUND(SUM(CASE WHEN is_vencido = 1 THEN saldo_aberto ELSE 0.0 END), 2) AS valor_vencido,
+            ROUND(SUM(saldo_aberto), 2) AS saldo_aberto
+        FROM BaseRows GROUP BY cod_cli
+    )"""
+        tie = "F.cliente_nome ASC"
+    else:
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, 0 AS nro_lancamento, N'' AS nro_nf, 0 AS cod_pedido,
+            0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            N'' AS status_titulo, NULL AS data_vencimento, NULL AS data_pagamento, MAX(dias_atraso) AS dias_atraso,
+            COUNT(*) AS qtd_titulos, SUM(is_vencido) AS qtd_vencidos,
+            ROUND(SUM(valor_original), 2) AS valor_original,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_pago), 2) AS valor_pago,
+            ROUND(SUM(CASE WHEN is_vencido = 1 THEN saldo_aberto ELSE 0.0 END), 2) AS valor_vencido,
+            ROUND(SUM(saldo_aberto), 2) AS saldo_aberto
+        FROM BaseRows GROUP BY branch_id, filial_nome
+    )"""
+        tie = "F.filial_nome ASC"
+
+    cte_header = f";WITH {cte_branches},{cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(ISNULL(F.qtd_titulos, 0)) AS total_skus,
+        SUM(ISNULL(F.qtd_vencidos, 0)) AS metric_1,
+        ROUND(SUM(ISNULL(F.valor_vencido, 0)), 2) AS metric_2,
+        ROUND(SUM(ISNULL(F.saldo_aberto, 0)), 2) AS metric_3,
+        ROUND(SUM(ISNULL(F.valor_pago, 0)), 2) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header, clean_spec, post_where_sql, tie, legacy_pagination, page, page_size, for_export, export_limit
+    )
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(pre_params + post_params),
+        "tables_used": ["LANCTOS_CRECEBER (NOLOCK)", "CLIENTES (NOLOCK)", "NF_MESTRE (NOLOCK)"],
+        "pagination_mode": pag_mode,
+        "uses_local_stock": False,
+    }
+
+
+# ── 6. COMPILADOR: financeiro_pagar (Contas a Pagar — Fornecedores) ──────────
+def _compile_financeiro_pagar(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("financeiro_pagar")["fields"]
+    cte_branches, _, _ = _build_branches_cte(target_branches, include_locals=False)
+
+    pre_parts, pre_params = ["1 = 1"], []
+    if clean_spec.date_from:
+        pre_parts.append("CP.DAT_VENC_CPAGAR >= CONVERT(DATETIME, %s, 120)")
+        pre_params.append(f"{clean_spec.date_from} 00:00:00")
+    if clean_spec.date_to:
+        pre_parts.append("CP.DAT_VENC_CPAGAR <= CONVERT(DATETIME, %s, 120)")
+        pre_params.append(f"{clean_spec.date_to} 23:59:59")
+
+    pre_map = {
+        "nro_lancamento": "CP.NRO_LANCTO_CPAGAR",
+        "nro_duplicata": "CAST(RTRIM(LTRIM(ISNULL(CP.NRO_DUPLICATA, ''))) AS NVARCHAR(60))",
+        "cod_fornecedor": "ISNULL(CP.COD_FORNECEDOR, 0)",
+        "fornecedor_nome": "CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, ''))) AS NVARCHAR(255))",
+        "fornecedor_cnpj": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.CNPF_CNPJ, ''), ISNULL(FG.CPF, '')))) AS NVARCHAR(40))",
+        "despesa_nome": "CAST(RTRIM(LTRIM(ISNULL(DG.NOM_DESPESA, ''))) AS NVARCHAR(200))",
+        "observacao": "CAST(RTRIM(LTRIM(ISNULL(CP.OBS_CPAGAR, ''))) AS NVARCHAR(400))",
+    }
+    post_fields = {"dias_atraso", "valor_original", "valor_liquido", "valor_pago", "valor_vencido", "saldo_aberto"}
+    post_map = {k: f"F.{k}" for k in post_fields}
+    post_parts, post_params = ["1 = 1"], []
+
+    for f in clean_spec.filters:
+        if f.field == "status_titulo":
+            st = str(f.value or "").strip().upper()
+            if st == "ABERTO":
+                pre_parts.append("CP.STA_LANCTO_CPAGAR = 'AB'")
+            elif st == "VENCIDO":
+                pre_parts.append("CP.STA_LANCTO_CPAGAR = 'AB' AND CP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE)")
+            elif st == "PAGO":
+                pre_parts.append("CP.STA_LANCTO_CPAGAR = 'PG'")
+        elif f.field in pre_map:
+            c, p = _compile_filter_clause(f, pre_map, ds_fields)
+            if c:
+                pre_parts.append(c)
+                pre_params.extend(p)
+        elif f.field in post_map:
+            c, p = _compile_filter_clause(f, post_map, ds_fields)
+            if c:
+                post_parts.append(c)
+                post_params.extend(p)
+
+    cte_base = f"""
+    BaseRows AS (
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            CP.NRO_LANCTO_CPAGAR AS nro_lancamento,
+            CAST(RTRIM(LTRIM(ISNULL(CP.NRO_DUPLICATA, ''))) AS NVARCHAR(60)) AS nro_duplicata,
+            ISNULL(CP.COD_FORNECEDOR, 0) AS cod_fornecedor,
+            CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS fornecedor_nome,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.CNPF_CNPJ, ''), ISNULL(FG.CPF, '')))) AS NVARCHAR(40)) AS fornecedor_cnpj,
+            CAST(RTRIM(LTRIM(ISNULL(DG.NOM_DESPESA, ''))) AS NVARCHAR(200)) AS despesa_nome,
+            CAST(RTRIM(LTRIM(ISNULL(CP.OBS_CPAGAR, ''))) AS NVARCHAR(400)) AS observacao,
+            CASE
+                WHEN CP.STA_LANCTO_CPAGAR = 'PG' THEN N'PAGO'
+                WHEN CP.STA_LANCTO_CPAGAR = 'AB' AND CP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE) THEN N'VENCIDO'
+                WHEN CP.STA_LANCTO_CPAGAR = 'AB' THEN N'ABERTO'
+                ELSE CAST(ISNULL(CP.STA_LANCTO_CPAGAR, '') AS NVARCHAR(20))
+            END AS status_titulo,
+            CAST(CP.DAT_EMISS_CPAGAR AS DATE) AS data_emissao,
+            CAST(CP.DAT_VENC_CPAGAR AS DATE) AS data_vencimento,
+            CAST(CP.DAT_PAGTO_CPAGAR AS DATE) AS data_pagamento,
+            CASE
+                WHEN CP.STA_LANCTO_CPAGAR = 'AB' AND CP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE)
+                    THEN DATEDIFF(day, CP.DAT_VENC_CPAGAR, CAST(GETDATE() AS DATE))
+                ELSE 0
+            END AS dias_atraso,
+            CASE WHEN CP.STA_LANCTO_CPAGAR = 'AB' AND CP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END AS is_vencido,
+            CAST(ISNULL(CP.VLR_LANCTO_CPAGAR, 0) AS FLOAT) AS valor_original,
+            CAST(ISNULL(CP.VLR_LANCTO_TOTAL, ISNULL(CP.VLR_LANCTO_CPAGAR, 0)) AS FLOAT) AS valor_liquido,
+            CAST(ISNULL(CP.VLR_LANCTO_PAGO, 0) AS FLOAT) AS valor_pago,
+            CASE
+                WHEN CP.STA_LANCTO_CPAGAR = 'AB' THEN
+                    CASE
+                        WHEN ISNULL(CP.VLR_LANCTO_TOTAL, ISNULL(CP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(CP.VLR_LANCTO_PAGO, 0) > 0
+                            THEN CAST(ISNULL(CP.VLR_LANCTO_TOTAL, ISNULL(CP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(CP.VLR_LANCTO_PAGO, 0) AS FLOAT)
+                        ELSE CAST(ISNULL(CP.VLR_LANCTO_TOTAL, ISNULL(CP.VLR_LANCTO_CPAGAR, 0)) AS FLOAT)
+                    END
+                ELSE 0.0
+            END AS saldo_aberto
+        FROM LANCTOS_CPAGAR_GERAL CP WITH (NOLOCK)
+        INNER JOIN SelectedBranches B ON B.cod_empresa = CP.COD_EMPRESA AND B.cod_filial = CP.COD_FILIAL
+        LEFT JOIN FORNECEDORES_GERAL FG WITH (NOLOCK)
+            ON FG.COD_EMPRESA = CP.COD_EMPRESA AND FG.COD_FILIAL = CP.COD_FILIAL AND FG.COD_FORNECEDOR = CP.COD_FORNECEDOR
+        LEFT JOIN DESPESAS_GERAL DG WITH (NOLOCK) ON DG.COD_DESPESA = CP.COD_DESPESA
+        WHERE {' AND '.join(pre_parts)}
+    )"""
+
+    if clean_spec.group_by == "NONE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, nro_lancamento, nro_duplicata, cod_fornecedor, fornecedor_nome, fornecedor_cnpj,
+            despesa_nome, observacao, status_titulo, data_emissao, data_vencimento, data_pagamento, dias_atraso,
+            1 AS qtd_titulos, is_vencido AS qtd_vencidos,
+            ROUND(valor_original, 2) AS valor_original,
+            ROUND(valor_liquido, 2) AS valor_liquido,
+            ROUND(valor_pago, 2) AS valor_pago,
+            ROUND(CASE WHEN is_vencido = 1 THEN saldo_aberto ELSE 0.0 END, 2) AS valor_vencido,
+            ROUND(saldo_aberto, 2) AS saldo_aberto
+        FROM BaseRows
+    )"""
+        tie = "F.nro_lancamento DESC"
+    elif clean_spec.group_by == "FORNECEDOR":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            N'Todas' AS filial_nome, 0 AS nro_lancamento, N'' AS nro_duplicata,
+            cod_fornecedor, MAX(fornecedor_nome) AS fornecedor_nome, MAX(fornecedor_cnpj) AS fornecedor_cnpj,
+            N'' AS despesa_nome, N'' AS observacao, N'' AS status_titulo,
+            NULL AS data_emissao, NULL AS data_vencimento, NULL AS data_pagamento, MAX(dias_atraso) AS dias_atraso,
+            COUNT(*) AS qtd_titulos, SUM(is_vencido) AS qtd_vencidos,
+            ROUND(SUM(valor_original), 2) AS valor_original,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_pago), 2) AS valor_pago,
+            ROUND(SUM(CASE WHEN is_vencido = 1 THEN saldo_aberto ELSE 0.0 END), 2) AS valor_vencido,
+            ROUND(SUM(saldo_aberto), 2) AS saldo_aberto
+        FROM BaseRows GROUP BY cod_fornecedor
+    )"""
+        tie = "F.fornecedor_nome ASC"
+    else:
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            filial_nome, 0 AS nro_lancamento, N'' AS nro_duplicata,
+            0 AS cod_fornecedor, N'' AS fornecedor_nome, N'' AS fornecedor_cnpj,
+            N'' AS despesa_nome, N'' AS observacao, N'' AS status_titulo,
+            NULL AS data_emissao, NULL AS data_vencimento, NULL AS data_pagamento, MAX(dias_atraso) AS dias_atraso,
+            COUNT(*) AS qtd_titulos, SUM(is_vencido) AS qtd_vencidos,
+            ROUND(SUM(valor_original), 2) AS valor_original,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_pago), 2) AS valor_pago,
+            ROUND(SUM(CASE WHEN is_vencido = 1 THEN saldo_aberto ELSE 0.0 END), 2) AS valor_vencido,
+            ROUND(SUM(saldo_aberto), 2) AS saldo_aberto
+        FROM BaseRows GROUP BY branch_id, filial_nome
+    )"""
+        tie = "F.filial_nome ASC"
+
+    cte_header = f";WITH {cte_branches},{cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(ISNULL(F.qtd_titulos, 0)) AS total_skus,
+        SUM(ISNULL(F.qtd_vencidos, 0)) AS metric_1,
+        ROUND(SUM(ISNULL(F.valor_vencido, 0)), 2) AS metric_2,
+        ROUND(SUM(ISNULL(F.saldo_aberto, 0)), 2) AS metric_3,
+        ROUND(SUM(ISNULL(F.valor_pago, 0)), 2) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header, clean_spec, post_where_sql, tie, legacy_pagination, page, page_size, for_export, export_limit
+    )
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(pre_params + post_params),
+        "tables_used": ["LANCTOS_CPAGAR_GERAL (NOLOCK)", "FORNECEDORES_GERAL (NOLOCK)", "DESPESAS_GERAL (NOLOCK)"],
+        "pagination_mode": pag_mode,
+        "uses_local_stock": False,
+    }
+
+
+# ── Dispatcher Principal ─────────────────────────────────────────────────────
+def compile_report_sql(
+    spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int = 1,
+    page_size: int = 100,
+    for_export: bool = False,
+    export_limit: Optional[int] = MAX_EXPORT_XLSX_ROWS,
+    sales_cfops_raw: Optional[str] = None,
+) -> Dict[str, Any]:
+    clean_spec = spec.sanitize()
+    ds_id = clean_spec.dataset_id
+    if ds_id == "estoque_produtos":
+        return _compile_estoque(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
+    if ds_id == "vendas_faturamento":
+        return _compile_vendas(clean_spec, target_branches, sales_cfops_raw, legacy_pagination, page, page_size, for_export, export_limit)
+    if ds_id == "fornecedores_cadastro":
+        return _compile_fornecedores(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
+    if ds_id == "clientes_cnpj":
+        return _compile_clientes_cnpj(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
+    if ds_id == "financeiro_receber":
+        return _compile_financeiro_receber(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
+    if ds_id == "financeiro_pagar":
+        return _compile_financeiro_pagar(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
+    raise ValueError(f"Domínio de relatório desconhecido: {ds_id}")
+
+
+def serialize_report_row(raw: Dict[str, Any], dataset_id: str, columns: List[str]) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta(dataset_id)["fields"]
+    out: Dict[str, Any] = {}
+    for col in columns:
+        val = raw.get(col)
+        ctype = ds_fields[col]["type"]
+        if ctype == "integer":
+            out[col] = int(round(float(val or 0)))
+        elif ctype in ("currency", "percent"):
+            out[col] = round(float(val or 0.0), 2)
+        elif ctype == "date":
+            if isinstance(val, (datetime, date)):
+                out[col] = val.strftime("%d/%m/%Y")
+            elif val:
+                s = str(val).strip()[:10]
+                if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                    out[col] = f"{s[8:10]}/{s[5:7]}/{s[0:4]}"
+                else:
+                    out[col] = s
+            else:
+                out[col] = ""
+        elif val is None:
+            out[col] = ""
+        else:
+            out[col] = str(val).strip()
+    return out
