@@ -146,6 +146,7 @@ class CompanySettings(Base):
     horus_sql_feature_analise_itens = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Análise de Itens Multi-Filial (Estoque, Custos, Consignado Enviado/Recebido & Reposição)
     horus_sql_feature_compras = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Compras Multi-Filial (PEDIDOS_COMPRA AP/AE, Fornecedores/Editoras/Descontos & Conciliação de Selo)
     horus_sql_feature_relatorios_dinamicos = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Relatórios Dinâmicos Multi-Filial + Copiloto IA (Gemini API)
+    horus_sql_feature_consignacao_fornecedores = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Acertos de Consignação com Fornecedores (Cálculo SPA Multi-Filial/Local)
 
     # ── Horus SQL — Parâmetros Bancários para Borderô Financeiro ─────────────
     horus_banco_forma_pagto = Column(String(50), nullable=True)  # Código forma de pagamento (ex: 01, DIN, CAR)

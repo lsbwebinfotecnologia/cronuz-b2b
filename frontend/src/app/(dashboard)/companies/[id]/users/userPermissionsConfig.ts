@@ -62,6 +62,7 @@ export const INITIAL_PAGE_OPTIONS: InitialPageOption[] = [
   { value: '/bookinfo/orders', label: 'Bookinfo (Pedidos)', group: 'Horus, Logística & Estoque' },
   { value: '/orders/dropship', label: 'Dropship (Erdos)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/analise-itens', label: 'Horus Direct — Análise de Itens & Reposição', group: 'Horus, Logística & Estoque' },
+  { value: '/horus-direct/consignacao-fornecedores', label: 'Horus Direct — Acertos de Consignação (Fornecedores)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/pedidos', label: 'Horus Direct — Pedidos (SQL)', group: 'Horus, Logística & Estoque' },
   { value: '/dbm', label: 'DBM (Catálogo & Metadados)', group: 'Horus, Logística & Estoque' },
   { value: '/products', label: 'Catálogo de Produtos', group: 'CRM, Catálogo & Comercial' },

@@ -111,6 +111,8 @@ from app.api import dbm_reports as dbm_reports_api
 from app.api import horus_analise_itens as horus_analise_itens_api
 from app.api import horus_purchases as horus_purchases_api
 from app.api import horus_dynamic_reports as horus_dynamic_reports_api
+from app.api import horus_supplier_consignment as horus_supplier_consignment_api
+from app.models import horus_supplier_consignment as horus_supplier_consignment_models
 from app.api import cafeteria as cafeteria_api
 from app.api import bookinfo_metadata
 from app.api import backorders as backorders_api
@@ -201,10 +203,12 @@ horus_rec_closing_models.Base.metadata.create_all(bind=engine)
 horus_rec_template_models.Base.metadata.create_all(bind=engine)
 horus_purchase_models.Base.metadata.create_all(bind=engine)
 horus_dynamic_report_models.Base.metadata.create_all(bind=engine)
+horus_supplier_consignment_models.Base.metadata.create_all(bind=engine)
 try:
     from sqlalchemy import text as _sql_text
     with engine.begin() as _conn:
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_relatorios_dinamicos BOOLEAN NOT NULL DEFAULT FALSE"))
+        _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_consignacao_fornecedores BOOLEAN NOT NULL DEFAULT FALSE"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS b2c_showcases_config JSON"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS dbm_pdf_catalog_config JSON"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS acerto_cfops VARCHAR(500) DEFAULT '5113,5114,6113,6114'"))
@@ -450,6 +454,7 @@ if _SERVER_ROLE != "horus_api_only":
     app.include_router(horus_analise_itens_api.router)
     app.include_router(horus_purchases_api.router)
     app.include_router(horus_dynamic_reports_api.router)
+    app.include_router(horus_supplier_consignment_api.router)
     app.include_router(cafeteria_api.router)
     app.include_router(cafeteria_api.public_router)
     app.include_router(bookinfo_metadata.router)

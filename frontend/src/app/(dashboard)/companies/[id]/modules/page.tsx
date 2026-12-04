@@ -82,6 +82,7 @@ export default function CompanyModulesPage() {
     analise_itens?: boolean;
     compras?: boolean;
     relatorios_dinamicos?: boolean;
+    consignacao_fornecedores?: boolean;
   }
   const [horusSQLData, setHorusSQLData] = useState<{
     sql_configured: boolean;
@@ -1354,6 +1355,28 @@ export default function CompanyModulesPage() {
                                     onClick={() => handleToggleHorusSQLFeature('relatorios_dinamicos')}
                                     disabled={togglingHorusFeature !== null}
                                     colorClass="bg-violet-600"
+                                  />
+                                </div>
+
+                                <div className="p-4 flex items-center justify-between gap-3 bg-emerald-50/40 dark:bg-emerald-950/20 border-t border-slate-100 dark:border-slate-800">
+                                  <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-xs font-bold text-emerald-900 dark:text-emerald-300">
+                                        Horus Direct — Acertos de Consignação com Fornecedores (Cálculo SPA)
+                                      </p>
+                                      <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-emerald-600 text-white">
+                                        MULTI-FILIAL
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                      Levantamento massivo e analítico de consignação com fornecedores (SCF, SGC, SCC, SCE, SDE por filiais/locais, SEP, SPAG, SPA e QV desde o último acerto) com validação anti-negativação e exportação de lotes.
+                                    </p>
+                                  </div>
+                                  <Switch
+                                    active={horusSQLData?.features.consignacao_fornecedores ?? false}
+                                    onClick={() => handleToggleHorusSQLFeature('consignacao_fornecedores')}
+                                    disabled={togglingHorusFeature !== null}
+                                    colorClass="bg-emerald-600"
                                   />
                                 </div>
                               </div>

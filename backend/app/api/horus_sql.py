@@ -422,6 +422,7 @@ class HorusSQLFeaturesUpdate(BaseModel):
     horus_sql_feature_analise_itens: Optional[bool] = None
     horus_sql_feature_compras: Optional[bool] = None
     horus_sql_feature_relatorios_dinamicos: Optional[bool] = None
+    horus_sql_feature_consignacao_fornecedores: Optional[bool] = None
 
 
 @router.get("/companies/{company_id}/horus-sql/features")
@@ -455,6 +456,7 @@ def get_horus_sql_features(
             "analise_itens": getattr(settings, "horus_sql_feature_analise_itens", False),
             "compras": getattr(settings, "horus_sql_feature_compras", False),
             "relatorios_dinamicos": getattr(settings, "horus_sql_feature_relatorios_dinamicos", False),
+            "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
         }
     }
 
@@ -511,6 +513,10 @@ def update_horus_sql_features(
         settings.horus_sql_feature_relatorios_dinamicos = payload.horus_sql_feature_relatorios_dinamicos
         changed = True
 
+    if payload.horus_sql_feature_consignacao_fornecedores is not None:
+        settings.horus_sql_feature_consignacao_fornecedores = payload.horus_sql_feature_consignacao_fornecedores
+        changed = True
+
     if changed:
         # Se alguma feature do Horus SQL foi ativada, garante que usuários Seller com lista restrita enxerguem o módulo
         perms_to_add = []
@@ -521,6 +527,7 @@ def update_horus_sql_features(
             or payload.horus_sql_feature_analise_itens is True
             or payload.horus_sql_feature_compras is True
             or payload.horus_sql_feature_relatorios_dinamicos is True
+            or payload.horus_sql_feature_consignacao_fornecedores is True
         ):
             perms_to_add.append("horus_sql")
         if payload.horus_sql_feature_analise_itens is True:
@@ -557,6 +564,7 @@ def update_horus_sql_features(
             "analise_itens": getattr(settings, "horus_sql_feature_analise_itens", False),
             "compras": getattr(settings, "horus_sql_feature_compras", False),
             "relatorios_dinamicos": getattr(settings, "horus_sql_feature_relatorios_dinamicos", False),
+            "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
         }
     }
 
