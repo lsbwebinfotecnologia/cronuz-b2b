@@ -1,13 +1,15 @@
 """
 horus_dynamic_reports.py
 ------------------------
-API do Módulo "Relatórios Dinâmicos Horus Direct + Copiloto IA (Gemini API)" — V2 Multi-Domínio:
+API do Módulo "Relatórios Dinâmicos Horus Direct + Copiloto IA (Gemini API)" — V3 Multi-Domínio:
   - Estoque, Preços & Custos Multi-Filial
-  - Vendas Faturadas (Período, Produto, Editora, Cliente, Filial)
+  - Vendas Faturadas (Parâmetros Fiscais, Financeiro, Local de Estoque, Produto, Editora, Cliente, Filial)
+  - Notas Fiscais (Emitidas & Recebidas com Drill-Down de Itens e Financeiro)
   - Fornecedores Cadastrados (CNPJ, Grupos, Prazos, Editoras)
   - Clientes & CNPJs (+ CNPJs das Filiais)
-  - Contas a Receber (Saldo Devedor de Clientes)
-  - Contas a Pagar (Saldo a Pagar a Fornecedores)
+  - Contas a Receber (Clientes, Forma de Recebimento & Origem)
+  - Contas a Pagar (Fornecedores, 4 Vínculos de Despesas & Origem)
+  - Fluxo de Caixa (A Receber × A Pagar, Recebido × Pago, Projeção / Venda / Compra / Manual + Gráfico)
 
 Características Arquiteturais:
 - 100% isolado das rotas DBM (/dbm/*, /proposals/desk) e Análise de Itens (/horus-direct/analise-itens).
@@ -223,16 +225,25 @@ def _build_kpi_cards(dataset_id: str, summary_row: Dict[str, Any]) -> List[Dict[
         "total_rows": int(summary_row.get("total_rows") or 0),
         "total_skus": int(round(float(summary_row.get("total_skus") or 0))),
         "metric_1": int(round(float(summary_row.get("metric_1") or 0))),
+        "metric_1_money": round(float(summary_row.get("metric_1") or 0.0), 2),
         "metric_2": int(round(float(summary_row.get("metric_2") or 0))),
         "metric_2_pct": round(float(summary_row.get("metric_2") or 0.0), 2),
         "metric_2_money": round(float(summary_row.get("metric_2") or 0.0), 2),
         "metric_3": round(float(summary_row.get("metric_3") or 0.0), 2),
         "metric_4": round(float(summary_row.get("metric_4") or 0.0), 2),
+        "saldo_previsto": round(float(summary_row.get("saldo_previsto") or 0.0), 2),
+        "saldo_realizado": round(float(summary_row.get("saldo_realizado") or 0.0), 2),
+        "saldo_geral": round(float(summary_row.get("saldo_geral") or 0.0), 2),
     }
     cards: List[Dict[str, Any]] = []
     for title, val_key, val_type, sub_label, sub_key in ds["kpi_labels"]:
         sub_val = raw.get(sub_key) if sub_key else None
-        sub_type = "percent" if sub_key == "metric_2_pct" else ("currency" if sub_key == "metric_2_money" else "integer")
+        if sub_key == "metric_2_pct":
+            sub_type = "percent"
+        elif sub_key in ("metric_2_money", "metric_4", "saldo_geral"):
+            sub_type = "currency"
+        else:
+            sub_type = "integer"
         cards.append(
             {
                 "title": title,
@@ -260,6 +271,7 @@ class QuickAnswerPayload(BaseModel):
         "invoice_search",
         "client_scope",
         "fin_status",
+        "cashflow_origin",
         "entity_filter",
     ]
     value: Any
@@ -341,6 +353,7 @@ def get_reports_bootstrap(
             "supports_date_range": ds["supports_date_range"],
             "supports_branches": ds["supports_branches"],
             "supports_drilldown": bool(ds.get("supports_drilldown", False)),
+            "supports_chart": bool(ds.get("supports_chart", False)),
             "default_group_by": ds["default_group_by"],
             "default_spec": make_default_spec_for_dataset(ds_id).model_dump(),
             "fields": list(ds["fields"].values()),
@@ -373,13 +386,14 @@ def get_reports_bootstrap(
                 "clientes_cnpj",
                 "financeiro_receber",
                 "financeiro_pagar",
+                "fluxo_caixa",
             ],
             "operators": FILTER_OPERATORS,
             "system_presets": get_system_presets(),
         },
         "templates": templates,
         "quota": _sanitize_quota_for_role(quota_status, is_master),
-        "roadmap_note": "Domínios ativos: Estoque, Vendas (Parâmetros Fiscais + Financeiro), Notas Fiscais (Emitidas & Recebidas com Itens), Fornecedores, Clientes/CNPJs, Contas a Receber e Contas a Pagar.",
+        "roadmap_note": "Domínios ativos: Estoque, Vendas (Parâmetros Fiscais + Local de Estoque), Notas Fiscais (Emitidas & Recebidas com Itens), Fornecedores, Clientes/CNPJs, Contas a Receber, Contas a Pagar (4 Classificações de Despesas) e Fluxo de Caixa (com Gráfico).",
     }
 
 
@@ -426,7 +440,7 @@ async def assistant_plan_report(
         return {
             "spec": base_spec.model_dump(),
             "answered_steps": answered_steps,
-            "assistant_message": "Olá! Peça relatórios de Estoque, Vendas, Fornecedores, Clientes/CNPJs, Contas a Receber ou Contas a Pagar — vou montar com você passo a passo.",
+            "assistant_message": "Olá! Peça relatórios de Estoque, Vendas, Notas Fiscais, Fornecedores, Clientes/CNPJs, Contas a Receber, Contas a Pagar (com 4 classificações de despesas) ou Fluxo de Caixa — vou montar com você passo a passo.",
             "next_question": next_q,
             "ready_to_run": ready,
             "used_ai_provider": "LOCAL_GUIDED",

@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  BarChart3,
   BookmarkCheck,
   Building2,
   Calendar,
@@ -52,7 +53,8 @@ type DatasetId =
   | 'fornecedores_cadastro'
   | 'clientes_cnpj'
   | 'financeiro_receber'
-  | 'financeiro_pagar';
+  | 'financeiro_pagar'
+  | 'fluxo_caixa';
 
 type FieldType = 'text' | 'code' | 'integer' | 'decimal' | 'currency' | 'percent' | 'date';
 type FilterOperator = 'contains' | 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte';
@@ -79,6 +81,7 @@ interface DatasetCatalog {
   supports_date_range: boolean;
   supports_branches: boolean;
   supports_drilldown?: boolean;
+  supports_chart?: boolean;
   default_group_by: string;
   default_spec: ReportSpec;
   fields: FieldMeta[];
@@ -228,6 +231,7 @@ interface GuidedOption {
     | 'invoice_search'
     | 'client_scope'
     | 'fin_status'
+    | 'cashflow_origin'
     | 'entity_filter';
   value: any;
 }
@@ -300,13 +304,21 @@ const FALLBACK_SPEC: ReportSpec = {
 };
 
 const QUICK_PROMPTS = [
+  'Fluxo de caixa diário do mês atual (a receber, a pagar, recebido e pago)',
+  'Contas a pagar agrupado por grupo de despesa e centro de custo',
+  'Contas a pagar somente projeções dos próximos 30 dias',
+  'Contas a receber agrupado por forma de recebimento',
+  'Vendas confiáveis (SVENDA com financeiro) por local de estoque',
   'Notas fiscais emitidas e recebidas dos últimos 30 dias',
-  'Notas de compra com financeiro (ECOMPRA) do mês passado',
-  'Vendas confiáveis (SVENDA com financeiro) por editora',
-  'Estoque com ISBN, título, preço de capa e custo médio',
-  'Contas a receber: o que os clientes estão devendo?',
-  'Contas a pagar: o que precisamos pagar aos fornecedores?',
 ];
+
+function formatCompactMoney(v: number): string {
+  const abs = Math.abs(v);
+  const sign = v < 0 ? '-' : '';
+  if (abs >= 1_000_000) return `${sign}R$ ${(abs / 1_000_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })}M`;
+  if (abs >= 1_000) return `${sign}R$ ${(abs / 1_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })}k`;
+  return `${sign}R$ ${Math.round(abs).toLocaleString('pt-BR')}`;
+}
 
 function formatMoney(v: number): string {
   return (Number(v) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -362,6 +374,374 @@ function formatIsoDateBR(iso?: string | null): string {
   return s;
 }
 
+type CashflowChartMode = 'ambos' | 'previsto' | 'realizado';
+
+function CashflowChart({
+  rows,
+  groupBy,
+  selectedRowIndex,
+  onSelectRow,
+}: {
+  rows: Record<string, any>[];
+  groupBy: string;
+  selectedRowIndex: number;
+  onSelectRow: (idx: number) => void;
+}) {
+  const [mode, setMode] = useState<CashflowChartMode>('ambos');
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
+  const points = useMemo(() => {
+    return rows.map((r, idx) => {
+      let fullLabel = `#${idx + 1}`;
+      let shortLabel = `#${idx + 1}`;
+      if (groupBy === 'DIARIO') {
+        fullLabel = String(r.data_referencia || 'Sem data');
+        shortLabel = fullLabel.length >= 5 ? fullLabel.slice(0, 5) : fullLabel;
+      } else if (groupBy === 'MENSAL') {
+        fullLabel = String(r.competencia || 'Sem mês');
+        shortLabel = fullLabel;
+      } else if (groupBy === 'ORIGEM') {
+        fullLabel = String(r.origem_lancamento || 'Sem origem');
+        shortLabel = fullLabel.length > 14 ? `${fullLabel.slice(0, 13)}…` : fullLabel;
+      } else if (groupBy === 'FILIAL') {
+        fullLabel = String(r.filial_nome || 'Filial');
+        shortLabel = fullLabel.length > 14 ? `${fullLabel.slice(0, 13)}…` : fullLabel;
+      }
+      const aReceber = Number(r.valor_a_receber || 0);
+      const recebido = Number(r.valor_recebido || 0);
+      const aPagar = Number(r.valor_a_pagar || 0);
+      const pago = Number(r.valor_pago || 0);
+      const saldoPrevisto = r.saldo_previsto !== undefined ? Number(r.saldo_previsto) : aReceber - aPagar;
+      const saldoRealizado = r.saldo_realizado !== undefined ? Number(r.saldo_realizado) : recebido - pago;
+      const saldoLiquido =
+        r.saldo_liquido !== undefined ? Number(r.saldo_liquido) : aReceber + recebido - (aPagar + pago);
+      return {
+        idx,
+        fullLabel,
+        shortLabel,
+        aReceber,
+        recebido,
+        aPagar,
+        pago,
+        totalEntradas: aReceber + recebido,
+        totalSaidas: aPagar + pago,
+        saldoPrevisto,
+        saldoRealizado,
+        saldoLiquido,
+      };
+    });
+  }, [rows, groupBy]);
+
+  const maxVal = useMemo(() => {
+    let m = 0;
+    for (const p of points) {
+      if (mode === 'previsto') {
+        m = Math.max(m, p.aReceber, p.aPagar);
+      } else if (mode === 'realizado') {
+        m = Math.max(m, p.recebido, p.pago);
+      } else {
+        m = Math.max(m, p.totalEntradas, p.totalSaidas);
+      }
+    }
+    return m > 0 ? m : 1;
+  }, [points, mode]);
+
+  const activeIdx =
+    hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < points.length
+      ? hoveredIdx
+      : selectedRowIndex >= 0 && selectedRowIndex < points.length
+      ? selectedRowIndex
+      : 0;
+  const activePoint = points[activeIdx];
+  const yTicks = [1, 0.75, 0.5, 0.25, 0];
+
+  if (!points.length) return null;
+
+  return (
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-4">
+      {/* Cabeçalho + Seletor de Visão do Gráfico */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-900 flex items-center justify-center shrink-0">
+            <BarChart3 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Gráfico de Fluxo de Caixa — Entradas × Saídas
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Passe o mouse ou clique em uma barra para detalhar Previsto (A Receber × A Pagar) e Realizado (Recebido × Pago).
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'ambos' as const, label: 'Completo (Prev. + Real.)' },
+            { id: 'previsto' as const, label: 'Previsto (A Receber × A Pagar)' },
+            { id: 'realizado' as const, label: 'Realizado (Recebido × Pago)' },
+          ].map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setMode(opt.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                mode === opt.id
+                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                  : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Legenda */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">
+        {mode === 'ambos' && (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-emerald-600" />
+              Recebido (Realizado)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-emerald-300 dark:bg-emerald-400/70" />
+              A Receber (Previsto)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-rose-600" />
+              Pago (Realizado)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-rose-300 dark:bg-rose-400/70" />
+              A Pagar (Previsto)
+            </span>
+          </>
+        )}
+        {mode === 'previsto' && (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-emerald-500" />
+              A Receber (Previsto)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-rose-500" />
+              A Pagar (Previsto)
+            </span>
+          </>
+        )}
+        {mode === 'realizado' && (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-teal-600" />
+              Recebido (Realizado)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-3 rounded-xs bg-amber-600" />
+              Pago (Realizado)
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* Área do Gráfico com Eixo Y e Rolagem Horizontal Responsiva */}
+      <div className="flex items-stretch gap-2">
+        {/* Eixo Y */}
+        <div className="hidden sm:flex flex-col justify-between h-56 pb-7 text-right pr-2 shrink-0 w-20 text-xs font-mono text-slate-500 dark:text-slate-400 select-none">
+          {yTicks.map((t) => (
+            <span key={t}>{formatCompactMoney(maxVal * t)}</span>
+          ))}
+        </div>
+
+        {/* Barras */}
+        <div className="flex-1 overflow-x-auto pb-1">
+          <div
+            className="relative h-56 flex items-end gap-2 px-2 pt-2"
+            style={{ minWidth: points.length > 10 ? `${points.length * 64}px` : '100%' }}
+          >
+            {/* Linhas horizontais de referência */}
+            <div className="pointer-events-none absolute inset-x-0 top-2 bottom-7 flex flex-col justify-between">
+              {yTicks.map((t) => (
+                <div
+                  key={t}
+                  className="w-full border-t border-dashed border-slate-200 dark:border-slate-800"
+                />
+              ))}
+            </div>
+
+            {points.map((pt) => {
+              const isSelected = pt.idx === activeIdx;
+              const pct = (val: number) => Math.max(0, Math.min(100, (val / maxVal) * 100));
+
+              return (
+                <button
+                  key={`${pt.fullLabel}-${pt.idx}`}
+                  type="button"
+                  onMouseEnter={() => setHoveredIdx(pt.idx)}
+                  onMouseLeave={() => setHoveredIdx(null)}
+                  onClick={() => onSelectRow(pt.idx)}
+                  className={`relative z-10 flex-1 min-w-[52px] h-full flex flex-col items-center justify-end rounded-xl px-1 pt-1 transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-indigo-50/80 dark:bg-indigo-950/40 ring-1 ring-indigo-300 dark:ring-indigo-700'
+                      : 'hover:bg-slate-50/90 dark:hover:bg-slate-800/40'
+                  }`}
+                  title={`${pt.fullLabel} • A Receber: ${formatMoney(pt.aReceber)} | Recebido: ${formatMoney(pt.recebido)} | A Pagar: ${formatMoney(pt.aPagar)} | Pago: ${formatMoney(pt.pago)}`}
+                >
+                  <div className="w-full flex-1 flex items-end justify-center gap-1.5 pb-1">
+                    {mode === 'ambos' && (
+                      <>
+                        {/* Coluna Entradas (Empilhada: A Receber no topo, Recebido na base) */}
+                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                          {pt.aReceber > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.aReceber), 2)}%` }}
+                              className={`w-full bg-emerald-300 dark:bg-emerald-400/75 transition-all duration-300 ${
+                                pt.recebido > 0 ? 'rounded-t-md' : 'rounded-t-md'
+                              }`}
+                            />
+                          )}
+                          {pt.recebido > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.recebido), 2)}%` }}
+                              className={`w-full bg-emerald-600 dark:bg-emerald-500 transition-all duration-300 ${
+                                pt.aReceber > 0 ? '' : 'rounded-t-md'
+                              }`}
+                            />
+                          )}
+                        </div>
+                        {/* Coluna Saídas (Empilhada: A Pagar no topo, Pago na base) */}
+                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                          {pt.aPagar > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.aPagar), 2)}%` }}
+                              className="w-full bg-rose-300 dark:bg-rose-400/75 rounded-t-md transition-all duration-300"
+                            />
+                          )}
+                          {pt.pago > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.pago), 2)}%` }}
+                              className={`w-full bg-rose-600 dark:bg-rose-500 transition-all duration-300 ${
+                                pt.aPagar > 0 ? '' : 'rounded-t-md'
+                              }`}
+                            />
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {mode === 'previsto' && (
+                      <>
+                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                          {pt.aReceber > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.aReceber), 2)}%` }}
+                              className="w-full bg-emerald-500 rounded-t-md transition-all duration-300"
+                            />
+                          )}
+                        </div>
+                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                          {pt.aPagar > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.aPagar), 2)}%` }}
+                              className="w-full bg-rose-500 rounded-t-md transition-all duration-300"
+                            />
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {mode === 'realizado' && (
+                      <>
+                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                          {pt.recebido > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.recebido), 2)}%` }}
+                              className="w-full bg-teal-600 rounded-t-md transition-all duration-300"
+                            />
+                          )}
+                        </div>
+                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                          {pt.pago > 0 && (
+                            <div
+                              style={{ height: `${Math.max(pct(pt.pago), 2)}%` }}
+                              className="w-full bg-amber-600 rounded-t-md transition-all duration-300"
+                            />
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Rótulo X */}
+                  <span
+                    className={`h-6 flex items-center justify-center text-xs whitespace-nowrap ${
+                      groupBy === 'DIARIO' || groupBy === 'MENSAL' ? 'font-mono' : 'font-medium'
+                    } ${
+                      isSelected
+                        ? 'text-indigo-700 dark:text-indigo-300 font-bold'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {pt.shortLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Detalhe Interativo do Ponto Selecionado / Hover */}
+      {activePoint && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="px-2.5 py-1 rounded-lg bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-200 font-bold">
+              {activePoint.fullLabel}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 font-mono">
+            <span>
+              <span className="text-slate-500 font-sans">A Receber:</span>{' '}
+              <strong className="text-emerald-700 dark:text-emerald-400">{formatMoney(activePoint.aReceber)}</strong>
+            </span>
+            <span>
+              <span className="text-slate-500 font-sans">Recebido:</span>{' '}
+              <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activePoint.recebido)}</strong>
+            </span>
+            <span>
+              <span className="text-slate-500 font-sans">A Pagar:</span>{' '}
+              <strong className="text-rose-700 dark:text-rose-400">{formatMoney(activePoint.aPagar)}</strong>
+            </span>
+            <span>
+              <span className="text-slate-500 font-sans">Pago:</span>{' '}
+              <strong className="text-amber-700 dark:text-amber-400">{formatMoney(activePoint.pago)}</strong>
+            </span>
+            <span>
+              <span className="text-slate-500 font-sans">Saldo Prev.:</span>{' '}
+              <strong className={activePoint.saldoPrevisto < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}>
+                {formatMoney(activePoint.saldoPrevisto)}
+              </strong>
+            </span>
+            <span>
+              <span className="text-slate-500 font-sans">Saldo Real.:</span>{' '}
+              <strong className={activePoint.saldoRealizado < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}>
+                {formatMoney(activePoint.saldoRealizado)}
+              </strong>
+            </span>
+            <span>
+              <span className="text-slate-500 font-sans">Saldo Geral:</span>{' '}
+              <strong className={activePoint.saldoLiquido < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}>
+                {formatMoney(activePoint.saldoLiquido)}
+              </strong>
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function HorusRelatoriosDinamicosPage() {
   // ── Bootstrap & Catálogo ───────────────────────────────────────────────────
   const [loadingBootstrap, setLoadingBootstrap] = useState(true);
@@ -389,7 +769,7 @@ export default function HorusRelatoriosDinamicosPage() {
     {
       id: 'welcome',
       role: 'assistant',
-      text: 'Olá! Peça relatórios de Estoque, Vendas (com filtro fiscal e financeiro), Notas Fiscais (emitidas/recebidas, volumes e itens), Fornecedores, Clientes/CNPJs, Contas a Receber ou Contas a Pagar.',
+      text: 'Olá! Peça relatórios de Estoque, Vendas (fiscal + local de estoque), Notas Fiscais (emitidas/recebidas e itens), Fornecedores, Clientes/CNPJs, Contas a Receber, Contas a Pagar (4 classificações de despesas) ou Fluxo de Caixa (com gráfico).',
       provider: 'LOCAL_GUIDED',
     },
   ]);
@@ -1107,7 +1487,21 @@ export default function HorusRelatoriosDinamicosPage() {
     setSpec(targetSpec);
     setActiveTemplateId(tplId);
     setActiveTemplateName(name);
-    setAnsweredSteps(['branches', 'stock_scope', 'grouping', 'publisher_scope', 'date_range', 'client_scope', 'fin_status', 'entity_filter']);
+    setAnsweredSteps([
+      'branches',
+      'stock_scope',
+      'grouping',
+      'publisher_scope',
+      'date_range',
+      'fiscal_scope',
+      'invoice_direction',
+      'invoice_operation',
+      'invoice_search',
+      'client_scope',
+      'fin_status',
+      'cashflow_origin',
+      'entity_filter',
+    ]);
     setNextQuestion(null);
     setReadyToRun(true);
     toast.success(`Modelo "${name}" carregado.`);
@@ -1586,7 +1980,7 @@ export default function HorusRelatoriosDinamicosPage() {
                       sendAssistantPrompt();
                     }
                   }}
-                  placeholder="Peça em português: vendas, estoque, fornecedores, clientes com CNPJ ou contas a receber/pagar..."
+                  placeholder="Peça em português: fluxo de caixa, contas a pagar por despesa, vendas por local, notas fiscais ou estoque..."
                   className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
                 <button
@@ -2312,38 +2706,52 @@ export default function HorusRelatoriosDinamicosPage() {
             <>
               {/* KPIs Dinâmicos do Domínio */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                {result.kpi_cards.map((kpi, idx) => (
-                  <div
-                    key={`${kpi.title}-${idx}`}
-                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4"
-                  >
-                    <p className="text-xs font-semibold text-slate-500 uppercase">{kpi.title}</p>
-                    <p
-                      className={`text-lg font-bold font-mono mt-1 ${
-                        idx === 1
-                          ? 'text-indigo-700 dark:text-indigo-400'
-                          : idx === 2
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-slate-900 dark:text-white'
-                      }`}
+                {result.kpi_cards.map((kpi, idx) => {
+                  const isCashflow = result.spec.dataset_id === 'fluxo_caixa';
+                  const valueColorClass = isCashflow
+                    ? idx === 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : idx === 1
+                      ? 'text-rose-700 dark:text-rose-400'
+                      : Number(kpi.value) < 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                    : idx === 1
+                    ? 'text-indigo-700 dark:text-indigo-400'
+                    : idx === 2
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-slate-900 dark:text-white';
+                  return (
+                    <div
+                      key={`${kpi.title}-${idx}`}
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4"
                     >
-                      {formatMetric(kpi.value, kpi.type)}
-                    </p>
-                    {kpi.sub_label && (
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {kpi.sub_label}
-                        {kpi.sub_value !== null && kpi.sub_value !== undefined && kpi.sub_type ? (
-                          <>
-                            :{' '}
-                            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                              {formatMetric(kpi.sub_value, kpi.sub_type)}
-                            </span>
-                          </>
-                        ) : null}
+                      <p className="text-xs font-semibold text-slate-500 uppercase">{kpi.title}</p>
+                      <p className={`text-lg font-bold font-mono mt-1 ${valueColorClass}`}>
+                        {formatMetric(kpi.value, kpi.type)}
                       </p>
-                    )}
-                  </div>
-                ))}
+                      {kpi.sub_label && (
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {kpi.sub_label}
+                          {kpi.sub_value !== null && kpi.sub_value !== undefined && kpi.sub_type ? (
+                            <>
+                              :{' '}
+                              <span
+                                className={`font-mono font-semibold ${
+                                  isCashflow && idx >= 2 && Number(kpi.sub_value) < 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {formatMetric(kpi.sub_value, kpi.sub_type)}
+                              </span>
+                            </>
+                          ) : null}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {/* Faixa de Resumo */}
@@ -2365,6 +2773,18 @@ export default function HorusRelatoriosDinamicosPage() {
                   Detalhes da Consulta
                 </button>
               </div>
+
+              {/* Gráfico Interativo de Fluxo de Caixa (A Receber × A Pagar / Recebido × Pago) */}
+              {result.spec.dataset_id === 'fluxo_caixa' &&
+                result.spec.group_by !== 'NONE' &&
+                result.rows.length > 0 && (
+                  <CashflowChart
+                    rows={result.rows}
+                    groupBy={result.spec.group_by}
+                    selectedRowIndex={selectedRowIndex}
+                    onSelectRow={(idx) => setSelectedRowIndex(idx)}
+                  />
+                )}
 
               {/* Dica de Drill-Down em Notas Fiscais */}
               {result.spec.dataset_id === 'notas_fiscais' && result.spec.group_by === 'NONE' && result.rows.length > 0 && (
@@ -2454,11 +2874,17 @@ export default function HorusRelatoriosDinamicosPage() {
                               const isMono = col.type !== 'text';
                               const rawVal = row[col.key];
                               const strVal = String(rawVal ?? '');
+                              const isBalanceCol =
+                                col.key === 'saldo_previsto' ||
+                                col.key === 'saldo_realizado' ||
+                                col.key === 'saldo_liquido';
+                              const isPositiveBalance = isBalanceCol && Number(rawVal) > 0;
                               const isDanger =
                                 (col.key === 'saldo_disponivel' && Number(rawVal) <= 0) ||
                                 (col.key === 'status_titulo' && strVal === 'VENCIDO') ||
                                 (col.key === 'situacao_nf' && strVal === 'CANCELADA') ||
-                                (col.key === 'valor_vencido' && Number(rawVal) > 0);
+                                (col.key === 'valor_vencido' && Number(rawVal) > 0) ||
+                                (isBalanceCol && Number(rawVal) < 0);
                               return (
                                 <td
                                   key={col.key}
@@ -2473,6 +2899,8 @@ export default function HorusRelatoriosDinamicosPage() {
                                   } ${
                                     isDanger
                                       ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                      : isPositiveBalance
+                                      ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
                                       : 'text-slate-800 dark:text-slate-200'
                                   }`}
                                   title={strVal}
@@ -2503,6 +2931,30 @@ export default function HorusRelatoriosDinamicosPage() {
                                         strVal === 'ATIVA'
                                           ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
                                           : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                      }`}
+                                    >
+                                      {strVal}
+                                    </span>
+                                  ) : col.key === 'direcao' && (strVal === 'ENTRADA' || strVal === 'SAÍDA') ? (
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
+                                        strVal === 'ENTRADA'
+                                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                          : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                      }`}
+                                    >
+                                      {strVal}
+                                    </span>
+                                  ) : col.key === 'origem_lancamento' && strVal ? (
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
+                                        strVal === 'PROJEÇÃO'
+                                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                          : strVal === 'VENDA (NF)'
+                                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                          : strVal === 'COMPRA (NF)'
+                                          ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                                       }`}
                                     >
                                       {strVal}

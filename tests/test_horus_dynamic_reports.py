@@ -1,9 +1,9 @@
 """
-Testes unitários do módulo Relatórios Dinâmicos Horus Direct (V2 Multi-Domínio):
-- Compilação T-SQL READ-ONLY + WITH (NOLOCK) para os 6 domínios homologados
+Testes unitários do módulo Relatórios Dinâmicos Horus Direct (V4 Multi-Domínio):
+- Compilação T-SQL READ-ONLY + WITH (NOLOCK) para os 8 domínios homologados
 - Suporte a horus_legacy_pagination=True (ROW_NUMBER) e False (OFFSET/FETCH)
 - Exportação streaming: XLSX até 300.000 linhas e CSV integral sem limite TOP
-- Detecção automática de domínio no parser local (Vendas, Fornecedores, Clientes/CNPJs, A Receber, A Pagar, Estoque)
+- Detecção automática de domínio no parser local (Estoque, Vendas, Notas Fiscais, Fornecedores, Clientes/CNPJs, A Receber, A Pagar c/ 4 classificações e Fluxo de Caixa)
 - Perguntas guiadas limpas para Seller (sem códigos técnicos de filial)
 """
 
@@ -305,11 +305,125 @@ def test_parametros_fiscais_vendas_and_notas_fiscais():
     assert any(f.field == "cod_local" and str(f.value) == "12" for f in v_loc_c.filters)
 
 
+def test_financeiro_classifications_and_fluxo_caixa():
+    from app.api.horus_dynamic_reports import _build_kpi_cards
+
+    assert len(DATASETS) == 8
+    assert "fluxo_caixa" in DATASETS
+
+    base = make_default_spec_for_dataset("estoque_produtos")
+
+    # 1. Contas a Pagar — 4 vínculos de classificação de despesas + origem
+    cp_spec = make_default_spec_for_dataset("financeiro_pagar")
+    for mode, expected_tbl in (
+        ("DEPARTAMENTO", "DEPARTAMENTOS_GERAL"),
+        ("CENTRO_CUSTO", "CENTRO_CUSTOS_GERAL"),
+        ("GRUPO_DESPESA", "DESPESAGRP_GERAL"),
+        ("DESPESA", "DESPESAS_GERAL"),
+        ("ORIGEM", "NRO_LANCTO_PROJ"),
+    ):
+        cp_spec.group_by = mode
+        cp_spec.columns = list(DATASETS["financeiro_pagar"]["default_columns_by_group"][mode])
+        comp = compile_report_sql(cp_spec.sanitize(), SAMPLE_BRANCHES, legacy_pagination=False)
+        assert expected_tbl in comp["data_sql"], f"{expected_tbl} ausente em CP/{mode}"
+        assert comp["data_sql"].count("%s") == len(comp["params"])
+        _ = comp["data_sql"] % tuple(["'x'"] * len(comp["params"]))
+
+    # Parser local detecta agrupamento por centro de custo, grupo de despesa e projeção
+    cp_cc, _, _ = _parse_local_report_intent("contas a pagar agrupado por centro de custo", base, SAMPLE_BRANCHES, [])
+    assert cp_cc.dataset_id == "financeiro_pagar"
+    assert cp_cc.group_by == "CENTRO_CUSTO"
+
+    cp_grp, _, _ = _parse_local_report_intent("contas a pagar por grupo de despesa somente projecao", base, SAMPLE_BRANCHES, [])
+    assert cp_grp.dataset_id == "financeiro_pagar"
+    assert cp_grp.group_by == "GRUPO_DESPESA"
+    assert any(f.field == "origem_lancamento" and f.value == "PROJEÇÃO" for f in cp_grp.filters)
+
+    # 2. Contas a Receber — classificação única (Forma de Recebimento) + Origem
+    cr_spec = make_default_spec_for_dataset("financeiro_receber")
+    cr_spec.group_by = "FORMA_PAGTO"
+    cr_spec.columns = list(DATASETS["financeiro_receber"]["default_columns_by_group"]["FORMA_PAGTO"])
+    comp_cr = compile_report_sql(cr_spec.sanitize(), SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "LANCTOS_CRECEBERA" in comp_cr["data_sql"]
+    assert "FORMA_PAGTO" in comp_cr["data_sql"]
+    assert comp_cr["data_sql"].count("%s") == len(comp_cr["params"])
+    _ = comp_cr["data_sql"] % tuple(["'x'"] * len(comp_cr["params"]))
+
+    cr_intent, _, _ = _parse_local_report_intent("contas a receber agrupado por forma de recebimento", base, SAMPLE_BRANCHES, [])
+    assert cr_intent.dataset_id == "financeiro_receber"
+    assert cr_intent.group_by == "FORMA_PAGTO"
+
+    # 3. Fluxo de Caixa — compilação completa, poda de braços e poda de joins
+    fc_diario = make_default_spec_for_dataset("fluxo_caixa")
+    assert fc_diario.group_by == "DIARIO"
+    comp_fc = compile_report_sql(fc_diario, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "LANCTOS_CRECEBER" in comp_fc["data_sql"]
+    assert "LANCTOS_CPAGAR_GERAL" in comp_fc["data_sql"]
+    assert "UNION ALL" in comp_fc["data_sql"]
+    # No agrupado DIARIO sem filtro de parceiro/classificação, poda joins extras para alta performance
+    assert "LEFT JOIN CLIENTES" not in comp_fc["data_sql"]
+    assert "LEFT JOIN FORNECEDORES_GERAL" not in comp_fc["data_sql"]
+    assert comp_fc["data_sql"].count("%s") == len(comp_fc["params"])
+    assert comp_fc["summary_sql"].count("%s") == len(comp_fc["params"])
+    _ = comp_fc["data_sql"] % tuple(["'x'"] * len(comp_fc["params"]))
+
+    # Analítico NONE inclui joins de parceiro e classificação
+    fc_none = make_default_spec_for_dataset("fluxo_caixa")
+    fc_none.group_by = "NONE"
+    fc_none.columns = list(DATASETS["fluxo_caixa"]["default_columns_by_group"]["NONE"])
+    comp_fc_none = compile_report_sql(fc_none.sanitize(), SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "LEFT JOIN CLIENTES" in comp_fc_none["data_sql"]
+    assert "LEFT JOIN FORNECEDORES_GERAL" in comp_fc_none["data_sql"]
+
+    # Poda inteligente: somente PROJEÇÃO consulta apenas LANCTOS_CPAGAR_GERAL
+    fc_proj, _, ack_p = apply_quick_answer(fc_diario, ["branches", "date_range"], "cashflow_origin", "ONLY_PROJ")
+    assert "Projeção" in ack_p
+    comp_fc_proj = compile_report_sql(fc_proj, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "LANCTOS_CPAGAR_GERAL" in comp_fc_proj["data_sql"]
+    assert "LANCTOS_CRECEBER" not in comp_fc_proj["data_sql"]
+    assert comp_fc_proj["data_sql"].count("%s") == len(comp_fc_proj["params"])
+
+    # Poda inteligente: somente VENDA (NF) consulta apenas LANCTOS_CRECEBER
+    fc_venda = fc_diario.model_copy(deep=True)
+    fc_venda.filters = [ReportFilter(field="origem_lancamento", operator="eq", value="VENDA (NF)")]
+    comp_fc_venda = compile_report_sql(fc_venda, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "LANCTOS_CRECEBER" in comp_fc_venda["data_sql"]
+    assert "LANCTOS_CPAGAR_GERAL" not in comp_fc_venda["data_sql"]
+
+    # Parser local detecta fluxo de caixa mensal + mês explícito
+    fc_intent, _, _ = _parse_local_report_intent("fluxo de caixa mensal de novembro de 2026", base, SAMPLE_BRANCHES, [])
+    assert fc_intent.dataset_id == "fluxo_caixa"
+    assert fc_intent.group_by == "MENSAL"
+    assert fc_intent.date_from == "2026-11-01" and fc_intent.date_to == "2026-11-30"
+
+    # KPI cards do fluxo de caixa (todos monetários, incluindo sub_type currency)
+    kpis = _build_kpi_cards(
+        "fluxo_caixa",
+        {
+            "total_rows": 15,
+            "total_skus": 200,
+            "metric_1": 50000.5,
+            "metric_2": 30000.25,
+            "metric_3": 40000.0,
+            "metric_4": 25000.75,
+            "saldo_previsto": 10000.5,
+            "saldo_realizado": 4999.5,
+            "saldo_geral": 15000.0,
+        },
+    )
+    assert len(kpis) == 4
+    assert kpis[0]["value"] == 50000.5 and kpis[0]["sub_value"] == 30000.25 and kpis[0]["sub_type"] == "currency"
+    assert kpis[1]["value"] == 40000.0 and kpis[1]["sub_value"] == 25000.75 and kpis[1]["sub_type"] == "currency"
+    assert kpis[2]["value"] == 10000.5 and kpis[2]["type"] == "currency"
+    assert kpis[3]["value"] == 4999.5 and kpis[3]["sub_value"] == 15000.0 and kpis[3]["sub_type"] == "currency"
+
+
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()
     test_order_by_never_repeats_columns()
     test_local_intent_detection_all_domains()
     test_natural_language_date_ranges_and_custom_period()
     test_parametros_fiscais_vendas_and_notas_fiscais()
+    test_financeiro_classifications_and_fluxo_caixa()
     test_seller_guided_question_hides_technical_branch_codes()
-    print("ALL HORUS DYNAMIC REPORTS V3 TESTS PASSED OK!")
+    print("ALL HORUS DYNAMIC REPORTS V4 TESTS PASSED OK!")

@@ -46,6 +46,7 @@ DatasetId = Literal[
     "clientes_cnpj",
     "financeiro_receber",
     "financeiro_pagar",
+    "fluxo_caixa",
 ]
 
 
@@ -77,6 +78,12 @@ def default_date_range_for_days(days: int = 30) -> Tuple[str, str]:
     end = _today_brt()
     start = end - timedelta(days=max(1, days - 1))
     return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+
+def default_current_month_range() -> Tuple[str, str]:
+    today = _today_brt()
+    last_day = calendar.monthrange(today.year, today.month)[1]
+    return f"{today.year:04d}-{today.month:02d}-01", f"{today.year:04d}-{today.month:02d}-{last_day:02d}"
 
 
 # ── Helper para construir metadados de campos ────────────────────────────────
@@ -178,6 +185,29 @@ STATUS_TITULO_OPTIONS: List[Dict[str, str]] = [
     {"value": "ABERTO", "label": "ABERTO — Em Aberto"},
     {"value": "VENCIDO", "label": "VENCIDO — Em Atraso"},
     {"value": "PAGO", "label": "PAGO — Baixado"},
+]
+
+ORIGEM_CR_OPTIONS: List[Dict[str, str]] = [
+    {"value": "VENDA (NF)", "label": "VENDA (NF) — Gerado por Nota Fiscal / Pedido"},
+    {"value": "LANÇAMENTO MANUAL", "label": "LANÇAMENTO MANUAL — Avulso sem NF"},
+]
+
+ORIGEM_CP_OPTIONS: List[Dict[str, str]] = [
+    {"value": "COMPRA (NF)", "label": "COMPRA (NF) — Gerado por Nota Fiscal"},
+    {"value": "PROJEÇÃO", "label": "PROJEÇÃO — Lançamento de Projeção Financeira"},
+    {"value": "LANÇAMENTO MANUAL", "label": "LANÇAMENTO MANUAL — Avulso sem NF/Projeção"},
+]
+
+ORIGEM_FLUXO_OPTIONS: List[Dict[str, str]] = [
+    {"value": "VENDA (NF)", "label": "VENDA (NF) — Recebível de Venda"},
+    {"value": "COMPRA (NF)", "label": "COMPRA (NF) — Pagamento de Compra / NF"},
+    {"value": "PROJEÇÃO", "label": "PROJEÇÃO — Lançamento de Projeção"},
+    {"value": "LANÇAMENTO MANUAL", "label": "LANÇAMENTO MANUAL — Lançamento Avulso"},
+]
+
+DIRECAO_FLUXO_OPTIONS: List[Dict[str, str]] = [
+    {"value": "ENTRADA", "label": "ENTRADA — Contas a Receber"},
+    {"value": "SAÍDA", "label": "SAÍDA — Contas a Pagar"},
 ]
 
 
@@ -546,7 +576,7 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "id": "financeiro_receber",
         "label": "Contas a Receber (Clientes)",
         "short_label": "A Receber",
-        "description": "Títulos em aberto, vencidos ou pagos de clientes por filial — ideal para saber o que cada cliente está devendo.",
+        "description": "Títulos em aberto, vencidos ou pagos de clientes por filial — com forma de recebimento e origem (Venda NF x Lançamento Manual).",
         "requires_date_range": False,
         "supports_date_range": True,
         "supports_branches": True,
@@ -562,12 +592,16 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         ],
         "group_modes": [
             {"id": "CLIENTE", "label": "Resumo por Cliente (Saldo Devedor)", "description": "Total devido, títulos em aberto e vencidos por cliente."},
-            {"id": "NONE", "label": "Analítico Título a Título", "description": "Cada lançamento financeiro com NF, vencimento e atraso."},
+            {"id": "FORMA_PAGTO", "label": "Resumo por Forma de Recebimento", "description": "Consolida valores por classificação/forma de recebimento (Boleto, Cartão, Pix, etc.)."},
+            {"id": "ORIGEM", "label": "Resumo por Origem (Venda x Manual)", "description": "Separa títulos originados de Venda (NF) versus lançamentos manuais."},
+            {"id": "NONE", "label": "Analítico Título a Título", "description": "Cada lançamento financeiro com NF, forma de recebimento, origem, vencimento e atraso."},
             {"id": "FILIAL", "label": "Resumo por Filial", "description": "Total a receber e vencido consolidado por filial."},
         ],
         "default_columns_by_group": {
-            "NONE": ["filial_nome", "nro_lancamento", "cliente_nome", "cliente_documento", "nro_nf", "status_titulo", "data_vencimento", "dias_atraso", "valor_liquido", "saldo_aberto"],
+            "NONE": ["filial_nome", "nro_lancamento", "origem_lancamento", "forma_pagto_nome", "cliente_nome", "nro_nf", "status_titulo", "data_vencimento", "dias_atraso", "valor_liquido", "saldo_aberto"],
             "CLIENTE": ["cliente_nome", "cliente_documento", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "FORMA_PAGTO": ["forma_pagto_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "ORIGEM": ["origem_lancamento", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
             "FILIAL": ["filial_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
         },
         "fields": {
@@ -575,6 +609,8 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "nro_lancamento": _f("nro_lancamento", "Nº Lançamento", "Título", "code", ["NONE"], align="right"),
             "nro_nf": _f("nro_nf", "Nº Nota Fiscal", "Título", "code", ["NONE"], align="right"),
             "cod_pedido": _f("cod_pedido", "Nº Pedido", "Título", "code", ["NONE"], align="right"),
+            "origem_lancamento": _f("origem_lancamento", "Origem do Lançamento", "Classificação", "text", ["NONE", "ORIGEM"], align="center", default_visible=True, enum_options=ORIGEM_CR_OPTIONS),
+            "forma_pagto_nome": _f("forma_pagto_nome", "Forma de Recebimento", "Classificação", "text", ["NONE", "FORMA_PAGTO"], default_visible=True),
             "cod_cli": _f("cod_cli", "Cód. Cliente", "Cliente", "code", ["NONE", "CLIENTE"], align="right"),
             "cliente_nome": _f("cliente_nome", "Cliente", "Cliente", "text", ["NONE", "CLIENTE"], default_visible=True),
             "cliente_documento": _f("cliente_documento", "CNPJ / CPF", "Cliente", "code", ["NONE", "CLIENTE"]),
@@ -582,22 +618,22 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "data_vencimento": _f("data_vencimento", "Vencimento", "Datas", "date", ["NONE"], filterable=False),
             "data_pagamento": _f("data_pagamento", "Pagamento", "Datas", "date", ["NONE"], filterable=False),
             "dias_atraso": _f("dias_atraso", "Dias Atraso", "Status", "integer", ["NONE"]),
-            "qtd_titulos": _f("qtd_titulos", "Qtd. Títulos", "Valores", "integer", ["CLIENTE", "FILIAL"], filterable=False),
-            "qtd_vencidos": _f("qtd_vencidos", "Qtd. Vencidos", "Valores", "integer", ["CLIENTE", "FILIAL"], filterable=False),
-            "valor_original": _f("valor_original", "Valor Original", "Valores", "currency", ["NONE", "CLIENTE", "FILIAL"]),
-            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Valores", "currency", ["NONE", "CLIENTE", "FILIAL"]),
-            "valor_pago": _f("valor_pago", "Valor Pago", "Valores", "currency", ["NONE", "CLIENTE", "FILIAL"]),
-            "valor_vencido": _f("valor_vencido", "Valor Vencido", "Valores", "currency", ["NONE", "CLIENTE", "FILIAL"]),
-            "saldo_aberto": _f("saldo_aberto", "Saldo em Aberto", "Valores", "currency", ["NONE", "CLIENTE", "FILIAL"], default_visible=True),
+            "qtd_titulos": _f("qtd_titulos", "Qtd. Títulos", "Valores", "integer", ["CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"], filterable=False),
+            "qtd_vencidos": _f("qtd_vencidos", "Qtd. Vencidos", "Valores", "integer", ["CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"], filterable=False),
+            "valor_original": _f("valor_original", "Valor Original", "Valores", "currency", ["NONE", "CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"]),
+            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Valores", "currency", ["NONE", "CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"]),
+            "valor_pago": _f("valor_pago", "Valor Pago", "Valores", "currency", ["NONE", "CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"]),
+            "valor_vencido": _f("valor_vencido", "Valor Vencido", "Valores", "currency", ["NONE", "CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"]),
+            "saldo_aberto": _f("saldo_aberto", "Saldo em Aberto", "Valores", "currency", ["NONE", "CLIENTE", "FORMA_PAGTO", "ORIGEM", "FILIAL"], default_visible=True),
         },
     },
 
-    # 6. FINANCEIRO — CONTAS A PAGAR (FORNECEDORES)
+    # 6. FINANCEIRO — CONTAS A PAGAR (FORNECEDORES & 4 CLASSIFICAÇÕES DE DESPESA)
     "financeiro_pagar": {
         "id": "financeiro_pagar",
-        "label": "Contas a Pagar (Fornecedores)",
+        "label": "Contas a Pagar (Fornecedores & Despesas)",
         "short_label": "A Pagar",
-        "description": "Títulos a pagar, vencidos ou pagos a fornecedores por filial — ideal para saber o que precisamos pagar.",
+        "description": "Títulos a pagar, vencidos ou pagos — com os 4 vínculos de classificação de despesas (Departamento, Centro de Custo, Grupo de Despesa e Tipo de Despesa) e origem (Compra NF, Projeção ou Manual).",
         "requires_date_range": False,
         "supports_date_range": True,
         "supports_branches": True,
@@ -606,42 +642,114 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "default_sort_dir": "DESC",
         "default_filters": [{"field": "status_titulo", "operator": "eq", "value": "ABERTO"}],
         "kpi_labels": [
-            ("Registros / Fornecedores", "total_rows", "integer", "Qtd. Títulos", "total_skus"),
+            ("Registros / Grupos", "total_rows", "integer", "Qtd. Títulos", "total_skus"),
             ("Títulos Vencidos", "metric_1", "integer", "Valor Vencido", "metric_2_money"),
             ("Saldo Total a Pagar", "metric_3", "currency", "Em aberto", None),
             ("Valor Total Pago", "metric_4", "currency", "No escopo filtrado", None),
         ],
         "group_modes": [
-            {"id": "FORNECEDOR", "label": "Resumo por Fornecedor (A Pagar)", "description": "Total a pagar, vencido e pago consolidado por fornecedor."},
-            {"id": "NONE", "label": "Analítico Título a Título", "description": "Cada lançamento a pagar com duplicata, despesa e vencimento."},
+            {"id": "FORNECEDOR", "label": "Resumo por Fornecedor", "description": "Total a pagar, vencido e pago consolidado por fornecedor."},
+            {"id": "DEPARTAMENTO", "label": "Por Departamento (Classif. 1)", "description": "Consolida despesas por Departamento cadastrado no Horus."},
+            {"id": "CENTRO_CUSTO", "label": "Por Centro de Custo (Classif. 2)", "description": "Consolida despesas por Centro de Custo cadastrado no Horus."},
+            {"id": "GRUPO_DESPESA", "label": "Por Grupo de Despesa (Classif. 3)", "description": "Consolida despesas por Grupo de Despesa (DESPESAGRP_GERAL)."},
+            {"id": "DESPESA", "label": "Por Tipo de Despesa (Classif. 4)", "description": "Consolida despesas por Tipo de Despesa (DESPESAS_GERAL)."},
+            {"id": "ORIGEM", "label": "Por Origem (Compra x Projeção x Manual)", "description": "Separa títulos de Compra/NF, Projeções Financeiras e Lançamentos Manuais."},
+            {"id": "NONE", "label": "Analítico Título a Título", "description": "Cada lançamento a pagar com os 4 vínculos de despesa, origem e vencimento."},
             {"id": "FILIAL", "label": "Resumo por Filial", "description": "Total a pagar e vencido consolidado por filial."},
         ],
         "default_columns_by_group": {
-            "NONE": ["filial_nome", "nro_lancamento", "fornecedor_nome", "fornecedor_cnpj", "nro_duplicata", "despesa_nome", "status_titulo", "data_vencimento", "dias_atraso", "saldo_aberto"],
+            "NONE": ["filial_nome", "nro_lancamento", "origem_lancamento", "fornecedor_nome", "departamento_nome", "centro_custo_nome", "grupo_despesa_nome", "despesa_nome", "status_titulo", "data_vencimento", "saldo_aberto"],
             "FORNECEDOR": ["fornecedor_nome", "fornecedor_cnpj", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "DEPARTAMENTO": ["departamento_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "CENTRO_CUSTO": ["departamento_nome", "centro_custo_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "GRUPO_DESPESA": ["grupo_despesa_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "DESPESA": ["grupo_despesa_nome", "despesa_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+            "ORIGEM": ["origem_lancamento", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
             "FILIAL": ["filial_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
         },
         "fields": {
             "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["NONE", "FILIAL"], filterable=False, default_visible=True),
             "nro_lancamento": _f("nro_lancamento", "Nº Lançamento", "Título", "code", ["NONE"], align="right"),
             "nro_duplicata": _f("nro_duplicata", "Duplicata / Doc.", "Título", "code", ["NONE"]),
+            "origem_lancamento": _f("origem_lancamento", "Origem do Lançamento", "Classificação de Despesas", "text", ["NONE", "ORIGEM"], align="center", default_visible=True, enum_options=ORIGEM_CP_OPTIONS),
             "cod_fornecedor": _f("cod_fornecedor", "Cód. Fornecedor", "Fornecedor", "code", ["NONE", "FORNECEDOR"], align="right"),
             "fornecedor_nome": _f("fornecedor_nome", "Fornecedor", "Fornecedor", "text", ["NONE", "FORNECEDOR"], default_visible=True),
             "fornecedor_cnpj": _f("fornecedor_cnpj", "CNPJ / CPF", "Fornecedor", "code", ["NONE", "FORNECEDOR"]),
-            "despesa_nome": _f("despesa_nome", "Tipo Despesa", "Classificação", "text", ["NONE"]),
+            "departamento_nome": _f("departamento_nome", "1. Departamento", "Classificação de Despesas", "text", ["NONE", "DEPARTAMENTO", "CENTRO_CUSTO"], default_visible=True),
+            "centro_custo_nome": _f("centro_custo_nome", "2. Centro de Custo", "Classificação de Despesas", "text", ["NONE", "CENTRO_CUSTO"], default_visible=True),
+            "grupo_despesa_nome": _f("grupo_despesa_nome", "3. Grupo de Despesa", "Classificação de Despesas", "text", ["NONE", "GRUPO_DESPESA", "DESPESA"], default_visible=True),
+            "despesa_nome": _f("despesa_nome", "4. Tipo de Despesa", "Classificação de Despesas", "text", ["NONE", "DESPESA"], default_visible=True),
+            "forma_pagto_nome": _f("forma_pagto_nome", "Forma de Pagamento", "Classificação de Despesas", "text", ["NONE"]),
             "observacao": _f("observacao", "Observação", "Título", "text", ["NONE"]),
             "status_titulo": _f("status_titulo", "Situação (ABERTO/VENCIDO/PAGO)", "Status", "text", ["NONE"], align="center", enum_options=STATUS_TITULO_OPTIONS),
             "data_emissao": _f("data_emissao", "Emissão", "Datas", "date", ["NONE"], filterable=False),
             "data_vencimento": _f("data_vencimento", "Vencimento", "Datas", "date", ["NONE"], filterable=False),
             "data_pagamento": _f("data_pagamento", "Pagamento", "Datas", "date", ["NONE"], filterable=False),
             "dias_atraso": _f("dias_atraso", "Dias Atraso", "Status", "integer", ["NONE"]),
-            "qtd_titulos": _f("qtd_titulos", "Qtd. Títulos", "Valores", "integer", ["FORNECEDOR", "FILIAL"], filterable=False),
-            "qtd_vencidos": _f("qtd_vencidos", "Qtd. Vencidos", "Valores", "integer", ["FORNECEDOR", "FILIAL"], filterable=False),
-            "valor_original": _f("valor_original", "Valor Original", "Valores", "currency", ["NONE", "FORNECEDOR", "FILIAL"]),
-            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Valores", "currency", ["NONE", "FORNECEDOR", "FILIAL"]),
-            "valor_pago": _f("valor_pago", "Valor Pago", "Valores", "currency", ["NONE", "FORNECEDOR", "FILIAL"]),
-            "valor_vencido": _f("valor_vencido", "Valor Vencido", "Valores", "currency", ["NONE", "FORNECEDOR", "FILIAL"]),
-            "saldo_aberto": _f("saldo_aberto", "Saldo a Pagar", "Valores", "currency", ["NONE", "FORNECEDOR", "FILIAL"], default_visible=True),
+            "qtd_titulos": _f("qtd_titulos", "Qtd. Títulos", "Valores", "integer", ["FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"], filterable=False),
+            "qtd_vencidos": _f("qtd_vencidos", "Qtd. Vencidos", "Valores", "integer", ["FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"], filterable=False),
+            "valor_original": _f("valor_original", "Valor Original", "Valores", "currency", ["NONE", "FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"]),
+            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Valores", "currency", ["NONE", "FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"]),
+            "valor_pago": _f("valor_pago", "Valor Pago", "Valores", "currency", ["NONE", "FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"]),
+            "valor_vencido": _f("valor_vencido", "Valor Vencido", "Valores", "currency", ["NONE", "FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"]),
+            "saldo_aberto": _f("saldo_aberto", "Saldo a Pagar", "Valores", "currency", ["NONE", "FORNECEDOR", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "ORIGEM", "FILIAL"], default_visible=True),
+        },
+    },
+
+    # 7. FLUXO DE CAIXA (PREVISTO & REALIZADO — A RECEBER, A PAGAR, RECEBIDO, PAGO + GRÁFICO)
+    "fluxo_caixa": {
+        "id": "fluxo_caixa",
+        "label": "Fluxo de Caixa (Previsto & Realizado)",
+        "short_label": "Fluxo de Caixa",
+        "description": "Visão unificada de Entradas e Saídas do Horus com gráfico: A Receber × A Pagar (Previsto), Recebido × Pago (Realizado) e identificação de Venda, Compra, Projeção ou Lançamento Manual.",
+        "requires_date_range": True,
+        "supports_date_range": True,
+        "supports_branches": True,
+        "supports_chart": True,
+        "default_group_by": "DIARIO",
+        "default_sort_by": "data_referencia",
+        "default_sort_dir": "ASC",
+        "default_filters": [],
+        "kpi_labels": [
+            ("A Receber (Previsto)", "metric_1_money", "currency", "Recebido (Realizado)", "metric_2_money"),
+            ("A Pagar (Previsto)", "metric_3", "currency", "Pago (Realizado)", "metric_4"),
+            ("Saldo Previsto", "saldo_previsto", "currency", "A Receber − A Pagar", None),
+            ("Saldo Realizado", "saldo_realizado", "currency", "Saldo Geral", "saldo_geral"),
+        ],
+        "group_modes": [
+            {"id": "DIARIO", "label": "Fluxo de Caixa Diário (c/ Gráfico)", "description": "Consolida A Receber, Recebido, A Pagar, Pago e Saldos dia a dia."},
+            {"id": "MENSAL", "label": "Fluxo de Caixa Mensal (c/ Gráfico)", "description": "Evolução mensal de Previsto × Realizado com gráfico comparativo."},
+            {"id": "ORIGEM", "label": "Por Origem (Venda × Compra × Projeção × Manual)", "description": "Mostra exatamente o peso de vendas, compras, projeções e manuais no caixa."},
+            {"id": "FILIAL", "label": "Fluxo por Filial (c/ Gráfico)", "description": "Comparativo de entradas, saídas e saldos por filial."},
+            {"id": "NONE", "label": "Analítico Lançamento a Lançamento", "description": "Cada título de entrada ou saída com origem, classificação, parceiro e vencimento/pagamento."},
+        ],
+        "default_columns_by_group": {
+            "DIARIO": ["data_referencia", "qtd_titulos", "valor_a_receber", "valor_recebido", "valor_a_pagar", "valor_pago", "saldo_previsto", "saldo_realizado", "saldo_liquido"],
+            "MENSAL": ["competencia", "qtd_titulos", "valor_a_receber", "valor_recebido", "valor_a_pagar", "valor_pago", "saldo_previsto", "saldo_realizado", "saldo_liquido"],
+            "ORIGEM": ["origem_lancamento", "qtd_titulos", "valor_a_receber", "valor_recebido", "valor_a_pagar", "valor_pago", "saldo_liquido"],
+            "FILIAL": ["filial_nome", "qtd_titulos", "valor_a_receber", "valor_recebido", "valor_a_pagar", "valor_pago", "saldo_previsto", "saldo_realizado", "saldo_liquido"],
+            "NONE": ["data_referencia", "filial_nome", "direcao", "origem_lancamento", "status_titulo", "parceiro_nome", "classificacao", "valor_a_receber", "valor_recebido", "valor_a_pagar", "valor_pago"],
+        },
+        "fields": {
+            "data_referencia": _f("data_referencia", "Data (Venc. / Pagto.)", "Período", "date", ["DIARIO", "NONE"], filterable=False, default_visible=True),
+            "competencia": _f("competencia", "Competência (Mês)", "Período", "code", ["MENSAL"], align="center", filterable=False, default_visible=True),
+            "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["FILIAL", "NONE"], filterable=False, default_visible=True),
+            "direcao": _f("direcao", "Direção (Entrada/Saída)", "Classificação", "text", ["NONE"], align="center", default_visible=True, enum_options=DIRECAO_FLUXO_OPTIONS),
+            "origem_lancamento": _f("origem_lancamento", "Origem do Lançamento", "Classificação", "text", ["ORIGEM", "NONE"], align="center", default_visible=True, enum_options=ORIGEM_FLUXO_OPTIONS),
+            "status_titulo": _f("status_titulo", "Situação (ABERTO/VENCIDO/PAGO)", "Classificação", "text", ["NONE"], align="center", enum_options=STATUS_TITULO_OPTIONS),
+            "parceiro_nome": _f("parceiro_nome", "Cliente / Fornecedor", "Parceiro", "text", ["NONE"], default_visible=True),
+            "classificacao": _f("classificacao", "Classificação / Despesa", "Classificação", "text", ["NONE"]),
+            "nro_documento": _f("nro_documento", "Doc. / NF / Lançamento", "Título", "code", ["NONE"]),
+            "qtd_titulos": _f("qtd_titulos", "Qtd. Títulos", "Métricas", "integer", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL"], filterable=False),
+            "valor_a_receber": _f("valor_a_receber", "A Receber (Prev.)", "Entradas", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL", "NONE"], default_visible=True),
+            "valor_recebido": _f("valor_recebido", "Recebido (Real.)", "Entradas", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL", "NONE"], default_visible=True),
+            "valor_a_pagar": _f("valor_a_pagar", "A Pagar (Prev.)", "Saídas", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL", "NONE"], default_visible=True),
+            "valor_pago": _f("valor_pago", "Pago (Real.)", "Saídas", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL", "NONE"], default_visible=True),
+            "total_entradas": _f("total_entradas", "Total Entradas", "Totais", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL"]),
+            "total_saidas": _f("total_saidas", "Total Saídas", "Totais", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL"]),
+            "saldo_previsto": _f("saldo_previsto", "Saldo Previsto", "Saldos", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL"], default_visible=True),
+            "saldo_realizado": _f("saldo_realizado", "Saldo Realizado", "Saldos", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL"], default_visible=True),
+            "saldo_liquido": _f("saldo_liquido", "Saldo Líquido Geral", "Saldos", "currency", ["DIARIO", "MENSAL", "ORIGEM", "FILIAL"], default_visible=True),
         },
     },
 }
@@ -669,6 +777,7 @@ def get_dataset_meta(dataset_id: str) -> Dict[str, Any]:
 
 def get_system_presets() -> List[Dict[str, Any]]:
     d30_from, d30_to = default_date_range_for_days(30)
+    m_from, m_to = default_current_month_range()
     return [
         {
             "code": "estoque_capa_custo",
@@ -827,6 +936,38 @@ def get_system_presets() -> List[Dict[str, Any]]:
                 "limit": 100,
             },
         },
+        {
+            "code": "contas_pagar_grupo_despesa",
+            "name": "Contas a Pagar — Por Grupo de Despesa",
+            "description": "Agrupa títulos a pagar pelas classificações de despesa do Horus (Grupo de Despesa, Centro de Custo e Departamento).",
+            "spec": {
+                "dataset_id": "financeiro_pagar",
+                "group_by": "GRUPO_DESPESA",
+                "branch_ids": [],
+                "columns": ["grupo_despesa_nome", "qtd_titulos", "qtd_vencidos", "valor_vencido", "saldo_aberto", "valor_pago"],
+                "filters": [{"field": "status_titulo", "operator": "eq", "value": "ABERTO"}],
+                "sort_by": "saldo_aberto",
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+        },
+        {
+            "code": "fluxo_caixa_diario_mes",
+            "name": "Fluxo de Caixa Diário — Previsto & Realizado (Mês Atual)",
+            "description": "Gráfico e planilha dia a dia de A Receber × A Pagar e Recebido × Pago, incluindo Vendas, Compras, Projeções e Manuais.",
+            "spec": {
+                "dataset_id": "fluxo_caixa",
+                "group_by": "DIARIO",
+                "branch_ids": [],
+                "date_from": m_from,
+                "date_to": m_to,
+                "columns": ["data_referencia", "qtd_titulos", "valor_a_receber", "valor_recebido", "valor_a_pagar", "valor_pago", "saldo_previsto", "saldo_realizado", "saldo_liquido"],
+                "filters": [],
+                "sort_by": "data_referencia",
+                "sort_dir": "ASC",
+                "limit": 100,
+            },
+        },
     ]
 
 
@@ -906,7 +1047,12 @@ class ReportSpec(BaseModel):
 def make_default_spec_for_dataset(dataset_id: str) -> ReportSpec:
     ds = get_dataset_meta(dataset_id)
     grp = ds["default_group_by"]
-    d_from, d_to = default_date_range_for_days(30) if ds["requires_date_range"] else (None, None)
+    if ds["id"] == "fluxo_caixa":
+        d_from, d_to = default_current_month_range()
+    elif ds["requires_date_range"]:
+        d_from, d_to = default_date_range_for_days(30)
+    else:
+        d_from, d_to = (None, None)
     return ReportSpec(
         dataset_id=ds["id"],
         group_by=grp,
@@ -995,6 +1141,13 @@ def _norm_text(s: str) -> str:
 
 
 def _detect_dataset_from_text(txt: str, fallback: str) -> str:
+    # 0. Fluxo de Caixa (a receber + a pagar + recebido + pago + projeção)
+    if any(k in txt for k in (
+        "fluxo de caixa", "fluxo caixa", "previsto e realizado", "previsto x realizado",
+        "recebido e pago", "recebemos e pagamos", "a receber e a pagar", "receber e pagar",
+        "projecao financeira", "entradas e saidas financeiras",
+    )):
+        return "fluxo_caixa"
     # 1. Notas Fiscais (emitidas, recebidas, volume, parâmetros fiscais, compras, doações, nº da nota, itens da nota)
     if any(k in txt for k in (
         "nota fiscal", "notas fiscais", "notas emitidas", "notas recebidas",
@@ -1589,6 +1742,22 @@ def _parse_local_report_intent(
             spec.filters.append(ReportFilter(field="status_titulo", operator="eq", value="ABERTO"))
             steps.append("fin_status")
 
+        if any(k in txt for k in ("por forma", "forma de pagamento", "forma de recebimento")):
+            spec.group_by = "FORMA_PAGTO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["FORMA_PAGTO"])
+            steps.append("grouping")
+            notes.append("agrupado por Forma de Recebimento")
+        elif any(k in txt for k in ("por origem", "venda x manual", "manual x venda")):
+            spec.group_by = "ORIGEM"
+            spec.columns = list(ds_meta["default_columns_by_group"]["ORIGEM"])
+            steps.append("grouping")
+            notes.append("agrupado por Origem")
+
+        if any(k in txt for k in ("lancamento manual", "manuais", "avulso")):
+            spec.filters = [f for f in spec.filters if f.field != "origem_lancamento"]
+            spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="LANÇAMENTO MANUAL"))
+            notes.append("somente manuais")
+
         m_cli = re.search(r"cliente\s+([a-z0-9\s&\-\.]{2,40})", txt)
         if m_cli:
             raw_c = re.split(r"\b(?:esta|estao|deve|devendo|na filial|da filial|filial|em aberto|vencido)\b", m_cli.group(1).strip())[0].strip()
@@ -1614,6 +1783,41 @@ def _parse_local_report_intent(
             spec.filters.append(ReportFilter(field="status_titulo", operator="eq", value="ABERTO"))
             steps.append("fin_status")
 
+        if any(k in txt for k in ("por departamento", "departamentos")):
+            spec.group_by = "DEPARTAMENTO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["DEPARTAMENTO"])
+            steps.append("grouping")
+            notes.append("agrupado por Departamento")
+        elif any(k in txt for k in ("por centro de custo", "centro de custo", "centros de custo")):
+            spec.group_by = "CENTRO_CUSTO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["CENTRO_CUSTO"])
+            steps.append("grouping")
+            notes.append("agrupado por Centro de Custo")
+        elif any(k in txt for k in ("por grupo de despesa", "grupo de despesa", "grupos de despesa")):
+            spec.group_by = "GRUPO_DESPESA"
+            spec.columns = list(ds_meta["default_columns_by_group"]["GRUPO_DESPESA"])
+            steps.append("grouping")
+            notes.append("agrupado por Grupo de Despesa")
+        elif any(k in txt for k in ("por despesa", "por tipo de despesa", "tipos de despesa")):
+            spec.group_by = "DESPESA"
+            spec.columns = list(ds_meta["default_columns_by_group"]["DESPESA"])
+            steps.append("grouping")
+            notes.append("agrupado por Tipo de Despesa")
+        elif any(k in txt for k in ("por origem", "origem")):
+            spec.group_by = "ORIGEM"
+            spec.columns = list(ds_meta["default_columns_by_group"]["ORIGEM"])
+            steps.append("grouping")
+            notes.append("agrupado por Origem")
+
+        if any(k in txt for k in ("projecao", "projecoes")):
+            spec.filters = [f for f in spec.filters if f.field != "origem_lancamento"]
+            spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="PROJEÇÃO"))
+            notes.append("somente Projeções")
+        elif any(k in txt for k in ("lancamento manual", "manuais", "avulso")):
+            spec.filters = [f for f in spec.filters if f.field != "origem_lancamento"]
+            spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="LANÇAMENTO MANUAL"))
+            notes.append("somente Manuais")
+
         m_forn = re.search(r"fornecedor\s+([a-z0-9\s&\-\.]{2,40})", txt)
         if m_forn:
             raw_f = re.split(r"\b(?:esta|estao|precisamos|pagar|na filial|da filial|filial|em aberto|vencido)\b", m_forn.group(1).strip())[0].strip()
@@ -1622,6 +1826,57 @@ def _parse_local_report_intent(
                 spec.filters.append(ReportFilter(field="fornecedor_nome", operator="contains", value=raw_f.upper()))
                 steps.append("entity_filter")
                 notes.append(f"fornecedor '{raw_f.upper()}'")
+
+    elif spec.dataset_id == "fluxo_caixa":
+        if any(k in txt for k in ("mensal", "por mes", "mes a mes")):
+            spec.group_by = "MENSAL"
+            spec.columns = list(ds_meta["default_columns_by_group"]["MENSAL"])
+            spec.sort_by = "competencia"
+            spec.sort_dir = "ASC"
+            steps.append("grouping")
+            notes.append("visão Mensal")
+        elif any(k in txt for k in ("por origem", "por tipo de lancamento")):
+            spec.group_by = "ORIGEM"
+            spec.columns = list(ds_meta["default_columns_by_group"]["ORIGEM"])
+            spec.sort_by = "total_entradas"
+            spec.sort_dir = "DESC"
+            steps.append("grouping")
+            notes.append("por Origem")
+        elif any(k in txt for k in ("por filial", "entre filiais")):
+            spec.group_by = "FILIAL"
+            spec.columns = list(ds_meta["default_columns_by_group"]["FILIAL"])
+            steps.append("grouping")
+            notes.append("por Filial")
+        elif any(k in txt for k in ("analitico", "titulo a titulo", "detalhado", "lancamento a lancamento")):
+            spec.group_by = "NONE"
+            spec.columns = list(ds_meta["default_columns_by_group"]["NONE"])
+            spec.sort_by = "data_referencia"
+            spec.sort_dir = "ASC"
+            steps.append("grouping")
+            notes.append("analítico título a título")
+        elif any(k in txt for k in ("diario", "dia a dia", "por dia")):
+            spec.group_by = "DIARIO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["DIARIO"])
+            spec.sort_by = "data_referencia"
+            spec.sort_dir = "ASC"
+            steps.append("grouping")
+            notes.append("visão Diária")
+
+        if any(k in txt for k in ("sem projecao", "sem projecoes", "excluir projecao")):
+            spec.filters = [f for f in spec.filters if f.field != "origem_lancamento"]
+            spec.filters.append(ReportFilter(field="origem_lancamento", operator="neq", value="PROJEÇÃO"))
+            steps.append("cashflow_origin")
+            notes.append("sem projeções")
+        elif any(k in txt for k in ("so projecao", "somente projecao", "apenas projecao", "so projecoes")):
+            spec.filters = [f for f in spec.filters if f.field != "origem_lancamento"]
+            spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="PROJEÇÃO"))
+            steps.append("cashflow_origin")
+            notes.append("somente Projeções")
+        elif any(k in txt for k in ("so manual", "somente manual", "lancamentos manuais")):
+            spec.filters = [f for f in spec.filters if f.field != "origem_lancamento"]
+            spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="LANÇAMENTO MANUAL"))
+            steps.append("cashflow_origin")
+            notes.append("somente Manuais")
 
     steps_unique = list(dict.fromkeys(steps))
     spec = spec.sanitize()
@@ -1894,26 +2149,35 @@ def build_next_guided_question(
                 False,
             )
         if "grouping" not in answered_steps:
+            if is_rec:
+                grp_opts = [
+                    {"id": "grouping:CLIENTE", "label": "Consolidado por Cliente (quanto cada um deve)", "badge": "Recomendado", "step": "grouping", "value": "CLIENTE"},
+                    {"id": "grouping:FORMA_PAGTO", "label": "Por Forma de Recebimento (Boleto, Cartão, Pix...)", "step": "grouping", "value": "FORMA_PAGTO"},
+                    {"id": "grouping:ORIGEM", "label": "Por Origem (Venda NF × Manual)", "step": "grouping", "value": "ORIGEM"},
+                    {"id": "grouping:NONE", "label": "Analítico (Título a Título com Vencimento)", "step": "grouping", "value": "NONE"},
+                    {"id": "grouping:FILIAL", "label": "Resumo por Filial", "step": "grouping", "value": "FILIAL"},
+                ]
+            else:
+                grp_opts = [
+                    {"id": "grouping:FORNECEDOR", "label": "Por Fornecedor", "badge": "Recomendado", "step": "grouping", "value": "FORNECEDOR"},
+                    {"id": "grouping:DEPARTAMENTO", "label": "1. Por Departamento", "step": "grouping", "value": "DEPARTAMENTO"},
+                    {"id": "grouping:CENTRO_CUSTO", "label": "2. Por Centro de Custo", "step": "grouping", "value": "CENTRO_CUSTO"},
+                    {"id": "grouping:GRUPO_DESPESA", "label": "3. Por Grupo de Despesa", "step": "grouping", "value": "GRUPO_DESPESA"},
+                    {"id": "grouping:DESPESA", "label": "4. Por Tipo de Despesa", "step": "grouping", "value": "DESPESA"},
+                    {"id": "grouping:ORIGEM", "label": "Por Origem (Compra × Projeção × Manual)", "step": "grouping", "value": "ORIGEM"},
+                    {"id": "grouping:NONE", "label": "Analítico (Título a Título c/ 4 Classificações)", "step": "grouping", "value": "NONE"},
+                    {"id": "grouping:FILIAL", "label": "Resumo por Filial", "step": "grouping", "value": "FILIAL"},
+                ]
             return (
                 {
                     "step": "grouping",
-                    "question": "Prefere ver o total consolidado ou título por título?",
-                    "options": [
-                        {
-                            "id": f"grouping:{'CLIENTE' if is_rec else 'FORNECEDOR'}",
-                            "label": "Consolidado por Cliente (quanto cada um deve)" if is_rec else "Consolidado por Fornecedor (quanto pagar)",
-                            "badge": "Recomendado",
-                            "step": "grouping",
-                            "value": "CLIENTE" if is_rec else "FORNECEDOR",
-                        },
-                        {"id": "grouping:NONE", "label": "Analítico (Título a Título com Vencimento)", "step": "grouping", "value": "NONE"},
-                        {"id": "grouping:FILIAL", "label": "Resumo por Filial", "step": "grouping", "value": "FILIAL"},
-                    ],
+                    "question": "Como deseja agrupar ou classificar os títulos financeiros?",
+                    "options": grp_opts,
                 },
                 False,
             )
         entity_field = "cliente_nome" if is_rec else "fornecedor_nome"
-        if "entity_filter" not in answered_steps and not any(f.field == entity_field for f in spec.filters) and spec.group_by != "FILIAL":
+        if "entity_filter" not in answered_steps and not any(f.field == entity_field for f in spec.filters) and spec.group_by not in ("FILIAL", "DEPARTAMENTO", "CENTRO_CUSTO", "GRUPO_DESPESA", "DESPESA", "FORMA_PAGTO", "ORIGEM"):
             lbl = "cliente" if is_rec else "fornecedor"
             return (
                 {
@@ -1922,6 +2186,55 @@ def build_next_guided_question(
                     "allow_text_input": True,
                     "text_placeholder": f"Digite o nome do {lbl}...",
                     "options": [{"id": "entity_filter:ALL", "label": f"Todos os {lbl}s", "step": "entity_filter", "value": "ALL"}],
+                },
+                False,
+            )
+
+    elif spec.dataset_id == "fluxo_caixa":
+        if "date_range" not in answered_steps:
+            return (
+                {
+                    "step": "date_range",
+                    "question": "Qual período você deseja analisar no Fluxo de Caixa?",
+                    "helper": "Títulos pagos/recebidos entram na data de pagamento; títulos em aberto entram na data de vencimento.",
+                    "allow_date_range_input": True,
+                    "options": [
+                        {"id": "date_range:MONTH", "label": "Mês Atual (Completo)", "badge": "Recomendado", "step": "date_range", "value": "MONTH"},
+                        {"id": "date_range:NEXT_30", "label": "Próximos 30 dias (Previsto)", "step": "date_range", "value": "NEXT_30"},
+                        {"id": "date_range:30", "label": "Últimos 30 dias", "step": "date_range", "value": "30"},
+                        {"id": "date_range:LAST_MONTH", "label": "Mês Passado", "step": "date_range", "value": "LAST_MONTH"},
+                        {"id": "date_range:90", "label": "Últimos 90 dias", "step": "date_range", "value": "90"},
+                    ],
+                },
+                False,
+            )
+        if "cashflow_origin" not in answered_steps:
+            return (
+                {
+                    "step": "cashflow_origin",
+                    "question": "Quais origens de lançamento deseja incluir no Fluxo de Caixa?",
+                    "helper": "Você pode incluir projeções de despesas futuras ou restringir apenas a títulos efetivos (Vendas/Compras).",
+                    "options": [
+                        {"id": "cashflow_origin:ALL", "label": "Tudo (Vendas + Compras + Projeções + Manuais)", "badge": "Visão completa", "step": "cashflow_origin", "value": "ALL"},
+                        {"id": "cashflow_origin:NO_PROJ", "label": "Somente Efetivos (exclui Projeções)", "step": "cashflow_origin", "value": "NO_PROJ"},
+                        {"id": "cashflow_origin:ONLY_PROJ", "label": "Somente Lançamentos de Projeção", "step": "cashflow_origin", "value": "ONLY_PROJ"},
+                        {"id": "cashflow_origin:ONLY_MANUAL", "label": "Somente Lançamentos Manuais / Avulsos", "step": "cashflow_origin", "value": "ONLY_MANUAL"},
+                    ],
+                },
+                False,
+            )
+        if "grouping" not in answered_steps:
+            return (
+                {
+                    "step": "grouping",
+                    "question": "Qual visão (com gráfico) prefere para o Fluxo de Caixa?",
+                    "options": [
+                        {"id": "grouping:DIARIO", "label": "Fluxo Diário (Dia a Dia + Gráfico)", "badge": "Recomendado", "step": "grouping", "value": "DIARIO"},
+                        {"id": "grouping:MENSAL", "label": "Fluxo Mensal (Mês a Mês + Gráfico)", "step": "grouping", "value": "MENSAL"},
+                        {"id": "grouping:ORIGEM", "label": "Por Origem (Venda × Compra × Projeção × Manual)", "step": "grouping", "value": "ORIGEM"},
+                        {"id": "grouping:FILIAL", "label": "Comparativo por Filial (+ Gráfico)", "step": "grouping", "value": "FILIAL"},
+                        {"id": "grouping:NONE", "label": "Analítico Título a Título (Entradas e Saídas)", "step": "grouping", "value": "NONE"},
+                    ],
                 },
                 False,
             )
@@ -1975,10 +2288,22 @@ def apply_quick_answer(
             new_spec.date_to = d2
             ack = f"Período definido: {_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)}."
         elif value == "MONTH":
+            if new_spec.dataset_id == "fluxo_caixa":
+                d1, d2 = default_current_month_range()
+            else:
+                today = _today_brt()
+                d1 = today.replace(day=1).strftime("%Y-%m-%d")
+                d2 = today.strftime("%Y-%m-%d")
+            new_spec.date_from = d1
+            new_spec.date_to = d2
+            ack = f"Período definido: Mês Atual ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})."
+        elif value == "NEXT_30":
             today = _today_brt()
-            new_spec.date_from = today.replace(day=1).strftime("%Y-%m-%d")
-            new_spec.date_to = today.strftime("%Y-%m-%d")
-            ack = f"Período definido: Mês Atual ({_fmt_iso_to_br(new_spec.date_from)} até {_fmt_iso_to_br(new_spec.date_to)})."
+            d1 = today.strftime("%Y-%m-%d")
+            d2 = (today + timedelta(days=30)).strftime("%Y-%m-%d")
+            new_spec.date_from = d1
+            new_spec.date_to = d2
+            ack = f"Período definido: Próximos 30 dias ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})."
         elif value == "LAST_MONTH":
             today = _today_brt()
             prev_last = today.replace(day=1) - timedelta(days=1)
@@ -2023,6 +2348,16 @@ def apply_quick_answer(
         if value in valid_groups:
             new_spec.group_by = value
             new_spec.columns = list(ds_meta["default_columns_by_group"].get(value, new_spec.columns))
+            if new_spec.dataset_id == "fluxo_caixa":
+                if value == "DIARIO" or value == "NONE":
+                    new_spec.sort_by = "data_referencia"
+                    new_spec.sort_dir = "ASC"
+                elif value == "MENSAL":
+                    new_spec.sort_by = "competencia"
+                    new_spec.sort_dir = "ASC"
+                else:
+                    new_spec.sort_by = "saldo_liquido"
+                    new_spec.sort_dir = "DESC"
             lbl = next((m["label"] for m in ds_meta["group_modes"] if m["id"] == value), value)
             ack = f"Visualização definida: {lbl}."
 
@@ -2134,6 +2469,20 @@ def apply_quick_answer(
             new_spec.filters.append(ReportFilter(field="parceiro_nome", operator="contains", value=raw_v.upper()))
             ack = f"Filtrado por Cliente / Fornecedor contendo '{raw_v.upper()}'."
 
+    elif step == "cashflow_origin":
+        new_spec.filters = [f for f in new_spec.filters if f.field != "origem_lancamento"]
+        if value == "NO_PROJ":
+            new_spec.filters.append(ReportFilter(field="origem_lancamento", operator="neq", value="PROJEÇÃO"))
+            ack = "Fluxo de Caixa filtrado: somente lançamentos efetivos (sem projeções)."
+        elif value == "ONLY_PROJ":
+            new_spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="PROJEÇÃO"))
+            ack = "Fluxo de Caixa filtrado: somente lançamentos de Projeção."
+        elif value == "ONLY_MANUAL":
+            new_spec.filters.append(ReportFilter(field="origem_lancamento", operator="eq", value="LANÇAMENTO MANUAL"))
+            ack = "Fluxo de Caixa filtrado: somente lançamentos manuais / avulsos."
+        else:
+            ack = "Perfeito! Considerando todas as origens (Vendas, Compras, Projeções e Manuais)."
+
     elif step == "entity_filter":
         field_key = "cliente_nome" if new_spec.dataset_id == "financeiro_receber" else "fornecedor_nome"
         if value == "ALL" or not str(value or "").strip():
@@ -2179,9 +2528,9 @@ async def call_gemini_report_planner(
     system_instruction = (
         "Você é o assistente planejador de relatórios do Cronuz B2B para o ERP Horus. "
         "NUNCA escreva SQL. Retorne EXCLUSIVAMENTE um JSON válido.\n"
-        "Domínios disponíveis: estoque_produtos, vendas_faturamento, notas_fiscais, fornecedores_cadastro, clientes_cnpj, financeiro_receber, financeiro_pagar.\n"
+        "Domínios disponíveis: estoque_produtos, vendas_faturamento, notas_fiscais, fornecedores_cadastro, clientes_cnpj, financeiro_receber, financeiro_pagar, fluxo_caixa.\n"
         "Regras:\n"
-        "1. Escolha o dataset_id mais adequado ao pedido do usuário. Use 'notas_fiscais' para notas emitidas/recebidas, compras, doações (SDOACAO/EDOACAO), volumes, número de nota, ou quando o usuário quiser ver se a nota gerou financeiro e clicar para ver itens.\n"
+        "1. Escolha o dataset_id mais adequado ao pedido do usuário. Use 'fluxo_caixa' para fluxo de caixa, previsto x realizado, a receber e a pagar juntos, recebido e pago, ou projeções no caixa. Use 'notas_fiscais' para notas emitidas/recebidas, compras, doações (SDOACAO/EDOACAO), volumes ou itens da nota.\n"
         "2. Use apenas colunas existentes no dataset_id escolhido e compatíveis com group_by.\n"
         "3. branch_ids deve conter IDs inteiros da lista available_branches, ou [] para todas.\n"
         "4. Em vendas_faturamento e notas_fiscais, quando o usuário falar de VENDAS use identificador_fiscal='SVENDA' e gerou_financeiro='SIM'; quando falar de COMPRAS use tipo_nota='RECEBIDA', identificador_fiscal='ECOMPRA' e gerou_financeiro='SIM'. Para remessa de consignação use SCONSIG/ECONSIG; para doação SDOACAO/EDOACAO; para acerto de consignação use operacao_fiscal contendo 'ACERTO CONSIGNAÇÃO'.\n"
