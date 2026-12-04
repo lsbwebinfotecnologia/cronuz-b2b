@@ -40,6 +40,10 @@ from starlette.background import BackgroundTask
 from app.core.dependencies import get_current_user
 from app.core.horus_report_compilers import (
     MAX_EXPORT_XLSX_ROWS,
+    _sql_identificador_entrada_expr,
+    _sql_identificador_saida_expr,
+    _sql_operacao_entrada_expr,
+    _sql_operacao_saida_expr,
     compile_report_sql,
     serialize_report_row,
 )
@@ -250,6 +254,10 @@ class QuickAnswerPayload(BaseModel):
         "grouping",
         "publisher_scope",
         "date_range",
+        "fiscal_scope",
+        "invoice_direction",
+        "invoice_operation",
+        "invoice_search",
         "client_scope",
         "fin_status",
         "entity_filter",
@@ -332,6 +340,7 @@ def get_reports_bootstrap(
             "requires_date_range": ds["requires_date_range"],
             "supports_date_range": ds["supports_date_range"],
             "supports_branches": ds["supports_branches"],
+            "supports_drilldown": bool(ds.get("supports_drilldown", False)),
             "default_group_by": ds["default_group_by"],
             "default_spec": make_default_spec_for_dataset(ds_id).model_dump(),
             "fields": list(ds["fields"].values()),
@@ -359,6 +368,7 @@ def get_reports_bootstrap(
             "dataset_order": [
                 "estoque_produtos",
                 "vendas_faturamento",
+                "notas_fiscais",
                 "fornecedores_cadastro",
                 "clientes_cnpj",
                 "financeiro_receber",
@@ -369,7 +379,7 @@ def get_reports_bootstrap(
         },
         "templates": templates,
         "quota": _sanitize_quota_for_role(quota_status, is_master),
-        "roadmap_note": "Domínios ativos: Estoque, Vendas, Fornecedores, Clientes/CNPJs, Contas a Receber e Contas a Pagar. Relatórios por Contrato de Consignação entrarão após homologação dedicada.",
+        "roadmap_note": "Domínios ativos: Estoque, Vendas (Parâmetros Fiscais + Financeiro), Notas Fiscais (Emitidas & Recebidas com Itens), Fornecedores, Clientes/CNPJs, Contas a Receber e Contas a Pagar.",
     }
 
 
@@ -853,7 +863,7 @@ def export_dynamic_report_csv(
                     out_vals = []
                     for c in cols:
                         val = clean_row[c]
-                        if ds_fields[c]["type"] in ("currency", "percent"):
+                        if ds_fields[c]["type"] in ("currency", "percent", "decimal"):
                             out_vals.append(f"{float(val):.2f}".replace(".", ","))
                         else:
                             out_vals.append(val)
@@ -900,6 +910,372 @@ def export_dynamic_report_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+def _fmt_horus_date(val: Any) -> str:
+    if val is None:
+        return ""
+    if hasattr(val, "strftime"):
+        return val.strftime("%d/%m/%Y")
+    s = str(val).strip()[:10]
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[8:10]}/{s[5:7]}/{s[0:4]}"
+    return s
+
+
+@router.get("/invoice-details")
+def get_horus_invoice_details(
+    tipo: Literal["EMITIDA", "RECEBIDA"] = Query(...),
+    cod_nf: int = Query(..., ge=1),
+    cod_empresa: int = Query(..., ge=1),
+    cod_filial: int = Query(..., ge=1),
+    company_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Drill-down completo de uma Nota Fiscal (Emitida ou Recebida):
+    - Cabeçalho geral (Operação Fiscal / Parâmetro Fiscal, Volumes, Peso, Chave NFe, Parceiro, Valores)
+    - Títulos Financeiros gerados (Contas a Receber para Emitida | Contas a Pagar para Recebida)
+    - Todos os Itens da Nota (ISBN, Título, Editora, CFOP, Quantidade, Preço Bruto/Líquido, Desconto %)
+    """
+    _, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, company_id)
+    settings = _assert_feature_access(db, cid, is_master)
+
+    if not settings.horus_sql_enabled:
+        raise HTTPException(status_code=400, detail="Horus SQL Direct não está habilitado para esta empresa.")
+
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branch_match = next(
+        (b for b in branches if int(b["cod_empresa"]) == int(cod_empresa) and int(b["cod_filial"]) == int(cod_filial)),
+        None,
+    )
+    if not branch_match:
+        raise HTTPException(status_code=403, detail="Filial informada não está vinculada a esta empresa.")
+
+    filial_nome = branch_match["nome"]
+    sql_client = HorusSQLClient(db, cid, pool_slot="dynamic_reports")
+
+    try:
+        if tipo == "EMITIDA":
+            id_expr = _sql_identificador_saida_expr("NF.COD_NATUREZA", "PF")
+            op_expr = _sql_operacao_saida_expr("NF.COD_NATUREZA", "PF")
+            header_sql = f"""
+                SELECT TOP 1
+                    NF.COD_NF AS cod_nf,
+                    CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+                    CAST(RTRIM(LTRIM(ISNULL(NF.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
+                    CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+                    CAST(ISNULL(NF.DAT_SAIDA_NF, NF.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
+                    CASE WHEN ISNULL(NF.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
+                    {id_expr} AS identificador_fiscal,
+                    {op_expr} AS operacao_fiscal,
+                    CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS parametro_fiscal,
+                    CAST(RTRIM(LTRIM(ISNULL(NF.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+                    CASE WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
+                    ISNULL(NF.COD_CLI, 0) AS cod_parceiro,
+                    CAST(RTRIM(LTRIM(CASE
+                        WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN ISNULL(F_OUT.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
+                        ELSE ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)')
+                    END)) AS NVARCHAR(255)) AS parceiro_nome,
+                    CAST(RTRIM(LTRIM(CASE
+                        WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN ISNULL(NULLIF(F_OUT.CNPF_CNPJ, ''), ISNULL(F_OUT.CPF, ''))
+                        ELSE ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, ''))
+                    END)) AS NVARCHAR(40)) AS parceiro_documento,
+                    ISNULL(CAST(NF.VOLUME_NF AS INT), 0) AS volume_nf,
+                    CAST(ISNULL(NF.PES_VOLUME, ISNULL(NF.PESO_LIQUIDO, 0)) AS FLOAT) AS peso_bruto,
+                    CAST(ISNULL(NF.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
+                    CAST(ISNULL(NF.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
+                    CAST(ISNULL(NF.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
+                    CAST(ISNULL(NF.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido,
+                    ISNULL(NF.COD_PED_VENDA, 0) AS cod_pedido,
+                    CAST(RTRIM(LTRIM(ISNULL(NF.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
+                    CAST(RTRIM(LTRIM(ISNULL(NF.DADOS_ADICIONAIS, ''))) AS NVARCHAR(500)) AS observacao
+                FROM NF_MESTRE NF WITH (NOLOCK)
+                LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+                    ON PF.COD_EMPRESA = NF.COD_EMPRESA AND PF.COD_FILIAL = NF.COD_FILIAL AND PF.COD_PARAM_FISCAL = NF.COD_PARAM_FISCAL
+                LEFT JOIN CLIENTES C WITH (NOLOCK)
+                    ON UPPER(ISNULL(NF.STA_CLI, 'C')) <> 'F' AND C.COD_CLI = NF.COD_CLI
+                OUTER APPLY (
+                    SELECT TOP 1 FG.NOM_FORNECEDOR, FG.CNPF_CNPJ, FG.CPF
+                    FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+                    WHERE UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F'
+                      AND FG.COD_EMPRESA = NF.COD_EMPRESA
+                      AND FG.COD_FILIAL = NF.COD_FILIAL
+                      AND FG.COD_FORNECEDOR = NF.COD_CLI
+                ) F_OUT
+                WHERE NF.COD_EMPRESA = %s AND NF.COD_FILIAL = %s AND NF.COD_NF = %s
+            """
+            h_rows = sql_client.query(header_sql, (cod_empresa, cod_filial, cod_nf), max_rows=1)
+            if not h_rows:
+                raise HTTPException(status_code=404, detail="Nota fiscal emitida não encontrada no Horus.")
+            h = h_rows[0]
+            cod_ped_v = int(h.get("cod_pedido") or 0)
+
+            fin_sql = """
+                SELECT
+                    LR.NRO_LANCTO_CRECEBER AS nro_lancamento,
+                    CAST(ISNULL(CAST(LR.COD_PED_VENDA AS VARCHAR(40)), '') AS NVARCHAR(60)) AS parcela_doc,
+                    CASE
+                        WHEN LR.STA_LANCTO_CRECEBER = 'PG' THEN N'PAGO'
+                        WHEN LR.STA_LANCTO_CRECEBER = 'AB' AND LR.DAT_VENC_CRECEBER < CAST(GETDATE() AS DATE) THEN N'VENCIDO'
+                        WHEN LR.STA_LANCTO_CRECEBER = 'AB' THEN N'ABERTO'
+                        ELSE CAST(ISNULL(LR.STA_LANCTO_CRECEBER, '') AS NVARCHAR(20))
+                    END AS status_titulo,
+                    CAST(LR.DAT_VENC_CRECEBER AS DATE) AS data_vencimento,
+                    CAST(LR.DAT_PAGTO_CRECEBER AS DATE) AS data_pagamento,
+                    CAST(ISNULL(LR.VLR_LANCTO_CRECEBER, 0) AS FLOAT) AS valor_original,
+                    CAST(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) AS FLOAT) AS valor_liquido,
+                    CAST(ISNULL(LR.VLR_LANCTO_PAGO, 0) AS FLOAT) AS valor_pago,
+                    CASE
+                        WHEN LR.STA_LANCTO_CRECEBER = 'AB' THEN
+                            CASE
+                                WHEN ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) - ISNULL(LR.VLR_LANCTO_PAGO, 0) > 0
+                                    THEN CAST(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) - ISNULL(LR.VLR_LANCTO_PAGO, 0) AS FLOAT)
+                                ELSE CAST(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0)) AS FLOAT)
+                            END
+                        ELSE 0.0
+                    END AS saldo_aberto
+                FROM LANCTOS_CRECEBER LR WITH (NOLOCK)
+                WHERE LR.COD_EMPRESA = %s
+                  AND LR.COD_FILIAL = %s
+                  AND (LR.COD_NF = %s OR (%s > 0 AND LR.COD_PED_VENDA = %s))
+                  AND ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')
+                ORDER BY LR.DAT_VENC_CRECEBER ASC, LR.NRO_LANCTO_CRECEBER ASC
+            """
+            fin_rows = sql_client.query(fin_sql, (cod_empresa, cod_filial, cod_nf, cod_ped_v, cod_ped_v), max_rows=200) or []
+
+            items_sql = """
+                SELECT
+                    NFI.COD_ITEM AS cod_item,
+                    CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
+                    CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
+                    CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS NVARCHAR(250)) AS editora,
+                    CAST(RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+                    CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS quantidade,
+                    CAST(ISNULL(NFI.VLR_BRUTO_ITEM, ISNULL(NFI.VLR_LIQUIDO_ITEM, 0)) AS FLOAT) AS valor_bruto_unit,
+                    CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) AS FLOAT) AS valor_liquido_unit
+                FROM NF_ITENS NFI WITH (NOLOCK)
+                LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
+                LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+                WHERE NFI.COD_EMPRESA = %s AND NFI.COD_FILIAL = %s AND NFI.COD_NF = %s
+                ORDER BY I.NOM_ITEM ASC, NFI.COD_ITEM ASC
+            """
+            item_rows = sql_client.query(items_sql, (cod_empresa, cod_filial, cod_nf), max_rows=2000) or []
+            tipo_fin_label = "Contas a Receber"
+
+        else:
+            id_expr = _sql_identificador_entrada_expr("NE.COD_NATUREZA", "PF")
+            op_expr = _sql_operacao_entrada_expr("NE.COD_NATUREZA", "PF")
+            header_sql = f"""
+                SELECT TOP 1
+                    NE.COD_NF_ENTRADA AS cod_nf,
+                    CAST(RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+                    CAST(RTRIM(LTRIM(ISNULL(NE.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
+                    CAST(NE.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+                    CAST(ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
+                    CASE WHEN ISNULL(NE.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
+                    {id_expr} AS identificador_fiscal,
+                    {op_expr} AS operacao_fiscal,
+                    CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS parametro_fiscal,
+                    CAST(RTRIM(LTRIM(ISNULL(NE.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+                    CASE WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
+                    CASE WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(NE.COD_FORNECEDOR, 0) ELSE ISNULL(NE.COD_CLI, 0) END AS cod_parceiro,
+                    CAST(RTRIM(LTRIM(CASE
+                        WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(F_IN.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
+                        ELSE ISNULL(C_IN.NOM_CLI, N'(CLIENTE NÃO IDENTIFICADO)')
+                    END)) AS NVARCHAR(255)) AS parceiro_nome,
+                    CAST(RTRIM(LTRIM(CASE
+                        WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(NULLIF(F_IN.CNPF_CNPJ, ''), ISNULL(F_IN.CPF, ''))
+                        ELSE ISNULL(NULLIF(C_IN.CNPJ, ''), ISNULL(C_IN.CPF, ''))
+                    END)) AS NVARCHAR(40)) AS parceiro_documento,
+                    ISNULL(CAST(NE.VOLUME_NF AS INT), 0) AS volume_nf,
+                    CAST(0.0 AS FLOAT) AS peso_bruto,
+                    CAST(ISNULL(NE.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
+                    CAST(ISNULL(NE.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
+                    CAST(ISNULL(NE.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
+                    CAST(ISNULL(NE.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido,
+                    ISNULL(NE.COD_PEDIDO, 0) AS cod_pedido,
+                    CAST(RTRIM(LTRIM(ISNULL(NE.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
+                    CAST(RTRIM(LTRIM(ISNULL(NE.OBSERVACAO_NF, ''))) AS NVARCHAR(500)) AS observacao
+                FROM NF_ENTRADA NE WITH (NOLOCK)
+                LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+                    ON PF.COD_EMPRESA = NE.COD_EMPRESA AND PF.COD_FILIAL = NE.COD_FILIAL AND PF.COD_PARAM_FISCAL = NE.COD_PARAM_FISCAL
+                OUTER APPLY (
+                    SELECT TOP 1 FG.NOM_FORNECEDOR, FG.CNPF_CNPJ, FG.CPF
+                    FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+                    WHERE ISNULL(NE.COD_FORNECEDOR, 0) > 0
+                      AND FG.COD_EMPRESA = NE.COD_EMPRESA
+                      AND FG.COD_FILIAL = NE.COD_FILIAL
+                      AND FG.COD_FORNECEDOR = NE.COD_FORNECEDOR
+                      AND (NE.COD_GRP_FORNECEDOR IS NULL OR FG.COD_GRP_FORNECEDOR = NE.COD_GRP_FORNECEDOR)
+                ) F_IN
+                LEFT JOIN CLIENTES C_IN WITH (NOLOCK)
+                    ON ISNULL(NE.COD_FORNECEDOR, 0) <= 0 AND ISNULL(NE.COD_CLI, 0) > 0 AND C_IN.COD_CLI = NE.COD_CLI
+                WHERE NE.COD_EMPRESA = %s AND NE.COD_FILIAL = %s AND NE.COD_NF_ENTRADA = %s
+            """
+            h_rows = sql_client.query(header_sql, (cod_empresa, cod_filial, cod_nf), max_rows=1)
+            if not h_rows:
+                raise HTTPException(status_code=404, detail="Nota fiscal recebida não encontrada no Horus.")
+            h = h_rows[0]
+
+            fin_sql = """
+                SELECT
+                    LP.NRO_LANCTO_CPAGAR AS nro_lancamento,
+                    CAST(RTRIM(LTRIM(ISNULL(LP.NRO_DUPLICATA, ''))) AS NVARCHAR(60)) AS parcela_doc,
+                    CASE
+                        WHEN LP.STA_LANCTO_CPAGAR = 'PG' THEN N'PAGO'
+                        WHEN LP.STA_LANCTO_CPAGAR = 'AB' AND LP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE) THEN N'VENCIDO'
+                        WHEN LP.STA_LANCTO_CPAGAR = 'AB' THEN N'ABERTO'
+                        ELSE CAST(ISNULL(LP.STA_LANCTO_CPAGAR, '') AS NVARCHAR(20))
+                    END AS status_titulo,
+                    CAST(LP.DAT_VENC_CPAGAR AS DATE) AS data_vencimento,
+                    CAST(LP.DAT_PAGTO_CPAGAR AS DATE) AS data_pagamento,
+                    CAST(ISNULL(LP.VLR_LANCTO_CPAGAR, 0) AS FLOAT) AS valor_original,
+                    CAST(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) AS FLOAT) AS valor_liquido,
+                    CAST(ISNULL(LP.VLR_LANCTO_PAGO, 0) AS FLOAT) AS valor_pago,
+                    CASE
+                        WHEN LP.STA_LANCTO_CPAGAR = 'AB' THEN
+                            CASE
+                                WHEN ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(LP.VLR_LANCTO_PAGO, 0) > 0
+                                    THEN CAST(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(LP.VLR_LANCTO_PAGO, 0) AS FLOAT)
+                                ELSE CAST(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) AS FLOAT)
+                            END
+                        ELSE 0.0
+                    END AS saldo_aberto
+                FROM LANCTOS_CPAGAR_GERAL LP WITH (NOLOCK)
+                WHERE LP.COD_EMPRESA = %s
+                  AND LP.COD_FILIAL = %s
+                  AND LP.COD_NF_ENTRADA = %s
+                  AND ISNULL(LP.STA_LANCTO_CPAGAR, '') NOT IN ('C', 'CA', 'CAN')
+                ORDER BY LP.DAT_VENC_CPAGAR ASC, LP.NRO_LANCTO_CPAGAR ASC
+            """
+            fin_rows = sql_client.query(fin_sql, (cod_empresa, cod_filial, cod_nf), max_rows=200) or []
+
+            items_sql = """
+                SELECT
+                    INF.COD_ITEM AS cod_item,
+                    CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
+                    CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
+                    CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS NVARCHAR(250)) AS editora,
+                    CAST(RTRIM(LTRIM(ISNULL(INF.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+                    CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT) AS quantidade,
+                    CAST(ISNULL(INF.VLR_BRUTO_ITEM, ISNULL(INF.VLR_LIQUIDO_ITEM, 0)) AS FLOAT) AS valor_bruto_unit,
+                    CAST(ISNULL(INF.VLR_LIQUIDO_ITEM, 0) AS FLOAT) AS valor_liquido_unit
+                FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+                LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = INF.COD_ITEM
+                LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+                WHERE INF.COD_EMPRESA = %s AND INF.COD_FILIAL = %s AND INF.COD_NF_ENTRADA = %s
+                ORDER BY I.NOM_ITEM ASC, INF.COD_ITEM ASC
+            """
+            item_rows = sql_client.query(items_sql, (cod_empresa, cod_filial, cod_nf), max_rows=2000) or []
+            tipo_fin_label = "Contas a Pagar"
+
+        titles_clean = []
+        fin_total = 0.0
+        fin_pago = 0.0
+        fin_aberto = 0.0
+        for fr in fin_rows:
+            vl_liq = round(float(fr.get("valor_liquido") or 0.0), 2)
+            vl_pg = round(float(fr.get("valor_pago") or 0.0), 2)
+            vl_ab = round(float(fr.get("saldo_aberto") or 0.0), 2)
+            fin_total += vl_liq
+            fin_pago += vl_pg
+            fin_aberto += vl_ab
+            titles_clean.append(
+                {
+                    "nro_lancamento": int(fr.get("nro_lancamento") or 0),
+                    "parcela_doc": str(fr.get("parcela_doc") or "").strip(),
+                    "status_titulo": str(fr.get("status_titulo") or "").strip(),
+                    "data_vencimento": _fmt_horus_date(fr.get("data_vencimento")),
+                    "data_pagamento": _fmt_horus_date(fr.get("data_pagamento")),
+                    "valor_original": round(float(fr.get("valor_original") or 0.0), 2),
+                    "valor_liquido": vl_liq,
+                    "valor_pago": vl_pg,
+                    "saldo_aberto": vl_ab,
+                }
+            )
+
+        items_clean = []
+        tot_exemplares = 0
+        tot_bruto_items = 0.0
+        tot_liq_items = 0.0
+        for ir in item_rows:
+            qty = int(round(float(ir.get("quantidade") or 0)))
+            v_bruto_u = round(float(ir.get("valor_bruto_unit") or 0.0), 2)
+            v_liq_u = round(float(ir.get("valor_liquido_unit") or 0.0), 2)
+            t_bruto = round(v_bruto_u * qty, 2)
+            t_liq = round(v_liq_u * qty, 2)
+            desc_pct = round(((t_bruto - t_liq) / t_bruto) * 100.0, 2) if t_bruto > 0 else 0.0
+            tot_exemplares += qty
+            tot_bruto_items += t_bruto
+            tot_liq_items += t_liq
+            items_clean.append(
+                {
+                    "cod_item": int(ir.get("cod_item") or 0),
+                    "isbn": str(ir.get("isbn") or "").strip(),
+                    "titulo": str(ir.get("titulo") or "").strip(),
+                    "editora": str(ir.get("editora") or "").strip(),
+                    "cfop": str(ir.get("cfop") or "").strip(),
+                    "quantidade": qty,
+                    "valor_bruto_unit": v_bruto_u,
+                    "valor_liquido_unit": v_liq_u,
+                    "desconto_pct": desc_pct,
+                    "valor_total_bruto": t_bruto,
+                    "valor_total_liquido": t_liq,
+                }
+            )
+
+        return {
+            "header": {
+                "tipo_nota": tipo,
+                "cod_nf": int(h.get("cod_nf") or cod_nf),
+                "nro_nf": str(h.get("nro_nf") or "").strip(),
+                "serie": str(h.get("serie") or "").strip(),
+                "filial_nome": filial_nome,
+                "data_emissao": _fmt_horus_date(h.get("data_emissao")),
+                "data_recepcao": _fmt_horus_date(h.get("data_recepcao")),
+                "situacao_nf": str(h.get("situacao_nf") or "ATIVA").strip(),
+                "identificador_fiscal": str(h.get("identificador_fiscal") or "").strip(),
+                "operacao_fiscal": str(h.get("operacao_fiscal") or "").strip(),
+                "parametro_fiscal": str(h.get("parametro_fiscal") or "").strip(),
+                "cfop": str(h.get("cfop") or "").strip(),
+                "tipo_parceiro": str(h.get("tipo_parceiro") or "").strip(),
+                "cod_parceiro": int(h.get("cod_parceiro") or 0),
+                "parceiro_nome": str(h.get("parceiro_nome") or "").strip(),
+                "parceiro_documento": str(h.get("parceiro_documento") or "").strip(),
+                "volume_nf": int(h.get("volume_nf") or 0),
+                "peso_bruto": round(float(h.get("peso_bruto") or 0.0), 2),
+                "valor_bruto": round(float(h.get("valor_bruto") or 0.0), 2),
+                "valor_desconto": round(float(h.get("valor_desconto") or 0.0), 2),
+                "valor_frete": round(float(h.get("valor_frete") or 0.0), 2),
+                "valor_liquido": round(float(h.get("valor_liquido") or 0.0), 2),
+                "cod_pedido": int(h.get("cod_pedido") or 0),
+                "chave_nfe": str(h.get("chave_nfe") or "").strip(),
+                "observacao": str(h.get("observacao") or "").strip(),
+            },
+            "financial": {
+                "gerou_financeiro": len(titles_clean) > 0,
+                "tipo_financeiro": tipo_fin_label,
+                "qtd_titulos": len(titles_clean),
+                "valor_total": round(fin_total, 2),
+                "valor_pago": round(fin_pago, 2),
+                "saldo_aberto": round(fin_aberto, 2),
+                "titles": titles_clean,
+            },
+            "items": items_clean,
+            "items_summary": {
+                "qtd_skus": len(items_clean),
+                "qtd_exemplares": tot_exemplares,
+                "total_bruto": round(tot_bruto_items, 2),
+                "total_liquido": round(tot_liq_items, 2),
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao carregar detalhes da nota fiscal no Horus: {exc}")
 
 
 @router.get("/publishers")

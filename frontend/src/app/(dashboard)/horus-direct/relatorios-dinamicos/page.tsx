@@ -16,15 +16,19 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Columns3,
+  Copy,
   DatabaseZap,
   Download,
   FileSpreadsheet,
+  FileText,
   Filter,
   Info,
   Layers,
   Loader2,
+  Package,
   Play,
   Plus,
+  Receipt,
   RotateCcw,
   Save,
   Search,
@@ -44,12 +48,13 @@ const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 type DatasetId =
   | 'estoque_produtos'
   | 'vendas_faturamento'
+  | 'notas_fiscais'
   | 'fornecedores_cadastro'
   | 'clientes_cnpj'
   | 'financeiro_receber'
   | 'financeiro_pagar';
 
-type FieldType = 'text' | 'code' | 'integer' | 'currency' | 'percent' | 'date';
+type FieldType = 'text' | 'code' | 'integer' | 'decimal' | 'currency' | 'percent' | 'date';
 type FilterOperator = 'contains' | 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte';
 
 interface FieldMeta {
@@ -62,6 +67,7 @@ interface FieldMeta {
   sortable: boolean;
   default_visible: boolean;
   modes: string[];
+  enum_options?: { value: string; label: string }[];
 }
 
 interface DatasetCatalog {
@@ -72,11 +78,80 @@ interface DatasetCatalog {
   requires_date_range: boolean;
   supports_date_range: boolean;
   supports_branches: boolean;
+  supports_drilldown?: boolean;
   default_group_by: string;
   default_spec: ReportSpec;
   fields: FieldMeta[];
   group_modes: { id: string; label: string; description: string }[];
   default_columns_by_group: Record<string, string[]>;
+}
+
+interface InvoiceDetailData {
+  header: {
+    tipo_nota: 'EMITIDA' | 'RECEBIDA';
+    cod_nf: number;
+    nro_nf: string;
+    serie: string;
+    filial_nome: string;
+    data_emissao: string;
+    data_recepcao: string;
+    situacao_nf: string;
+    identificador_fiscal: string;
+    operacao_fiscal: string;
+    parametro_fiscal: string;
+    cfop: string;
+    tipo_parceiro: string;
+    cod_parceiro: number;
+    parceiro_nome: string;
+    parceiro_documento: string;
+    volume_nf: number;
+    peso_bruto: number;
+    valor_bruto: number;
+    valor_desconto: number;
+    valor_frete: number;
+    valor_liquido: number;
+    cod_pedido: number;
+    chave_nfe: string;
+    observacao: string;
+  };
+  financial: {
+    gerou_financeiro: boolean;
+    tipo_financeiro: string;
+    qtd_titulos: number;
+    valor_total: number;
+    valor_pago: number;
+    saldo_aberto: number;
+    titles: {
+      nro_lancamento: number;
+      parcela_doc: string;
+      status_titulo: string;
+      data_vencimento: string;
+      data_pagamento: string;
+      valor_original: number;
+      valor_liquido: number;
+      valor_pago: number;
+      saldo_aberto: number;
+    }[];
+  };
+  items: {
+    cod_item: number;
+    isbn: string;
+    titulo: string;
+    editora: string;
+    cfop: string;
+    quantidade: number;
+    valor_bruto_unit: number;
+    valor_liquido_unit: number;
+    desconto_pct: number;
+    valor_total_bruto: number;
+    valor_total_liquido: number;
+  }[];
+  items_summary: {
+    qtd_skus: number;
+    qtd_exemplares: number;
+    total_bruto: number;
+    total_liquido: number;
+  };
 }
 
 interface BranchOption {
@@ -147,6 +222,10 @@ interface GuidedOption {
     | 'grouping'
     | 'publisher_scope'
     | 'date_range'
+    | 'fiscal_scope'
+    | 'invoice_direction'
+    | 'invoice_operation'
+    | 'invoice_search'
     | 'client_scope'
     | 'fin_status'
     | 'entity_filter';
@@ -221,10 +300,10 @@ const FALLBACK_SPEC: ReportSpec = {
 };
 
 const QUICK_PROMPTS = [
+  'Notas fiscais emitidas e recebidas dos últimos 30 dias',
+  'Notas de compra com financeiro (ECOMPRA) do mês passado',
+  'Vendas confiáveis (SVENDA com financeiro) por editora',
   'Estoque com ISBN, título, preço de capa e custo médio',
-  'Relatório de vendas dos últimos 30 dias por editora',
-  'Fornecedores cadastrados com CNPJ e prazo',
-  'Quais clientes com CNPJ estão cadastrados?',
   'Contas a receber: o que os clientes estão devendo?',
   'Contas a pagar: o que precisamos pagar aos fornecedores?',
 ];
@@ -250,10 +329,18 @@ function formatMetric(v: number, type: 'integer' | 'currency' | 'percent'): stri
   return formatInt(v);
 }
 
+function formatDecimal(v: number): string {
+  return (Number(v) || 0).toLocaleString('pt-BR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
 function formatCellValue(val: any, type: FieldType): string {
   if (val === null || val === undefined || val === '') return '—';
   if (type === 'currency') return formatMoney(Number(val));
   if (type === 'integer') return formatInt(Number(val));
+  if (type === 'decimal') return formatDecimal(Number(val));
   if (type === 'percent') return formatPercent(Number(val));
   return String(val);
 }
@@ -302,7 +389,7 @@ export default function HorusRelatoriosDinamicosPage() {
     {
       id: 'welcome',
       role: 'assistant',
-      text: 'Olá! Peça relatórios de Estoque, Vendas, Fornecedores, Clientes/CNPJs, Contas a Receber ou Contas a Pagar. Escolha um tema acima ou escreva o que precisa.',
+      text: 'Olá! Peça relatórios de Estoque, Vendas (com filtro fiscal e financeiro), Notas Fiscais (emitidas/recebidas, volumes e itens), Fornecedores, Clientes/CNPJs, Contas a Receber ou Contas a Pagar.',
       provider: 'LOCAL_GUIDED',
     },
   ]);
@@ -335,6 +422,12 @@ export default function HorusRelatoriosDinamicosPage() {
   const [saveShared, setSaveShared] = useState(true);
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [showRuleModal, setShowRuleModal] = useState(false);
+
+  // ── Drill-down de Nota Fiscal (Cabeçalho + Financeiro + Itens) ─────────────
+  const [showInvoiceModal, setShowInvoiceModal] = useState(false);
+  const [loadingInvoiceDetail, setLoadingInvoiceDetail] = useState(false);
+  const [invoiceDetail, setInvoiceDetail] = useState<InvoiceDetailData | null>(null);
+  const [invoiceDetailError, setInvoiceDetailError] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -553,7 +646,50 @@ export default function HorusRelatoriosDinamicosPage() {
     [spec, activeTemplateId]
   );
 
-  // ── Atalhos de Teclado (Alt+1..4, F2, ↑ ↓ Home End Esc) ────────────────────
+  // ── Abrir Detalhes da Nota Fiscal (Cabeçalho + Financeiro + Itens) ─────────
+  const openInvoiceDetails = useCallback(async (row: Record<string, any>) => {
+    const codNf = Number(row._cod_nf || 0);
+    const codEmp = Number(row._cod_empresa || 0);
+    const codFil = Number(row._cod_filial || 0);
+    const tipo = String(row._tipo_nota || row.tipo_nota || '').toUpperCase();
+    if (!codNf || !codEmp || !codFil || (tipo !== 'EMITIDA' && tipo !== 'RECEBIDA')) {
+      toast.warning('Não foi possível identificar os dados internos desta nota fiscal.');
+      return;
+    }
+    const token = getToken();
+    const user = getUser();
+    if (!token) return;
+
+    setShowInvoiceModal(true);
+    setLoadingInvoiceDetail(true);
+    setInvoiceDetail(null);
+    setInvoiceDetailError(null);
+    try {
+      const qs = new URLSearchParams({
+        tipo,
+        cod_nf: String(codNf),
+        cod_empresa: String(codEmp),
+        cod_filial: String(codFil),
+      });
+      if (user?.company_id) qs.set('company_id', String(user.company_id));
+      const res = await fetch(`${API}/horus-direct/reports/invoice-details?${qs.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setInvoiceDetailError(err?.detail || `Erro ao carregar detalhes da nota (HTTP ${res.status}).`);
+        return;
+      }
+      const data: InvoiceDetailData = await res.json();
+      setInvoiceDetail(data);
+    } catch (err: any) {
+      setInvoiceDetailError(`Erro de rede ao consultar detalhes da nota: ${err?.message || err}`);
+    } finally {
+      setLoadingInvoiceDetail(false);
+    }
+  }, []);
+
+  // ── Atalhos de Teclado (Alt+1..4, F2, ↑ ↓ Home End Enter Esc) ──────────────
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && e.key === '1') {
@@ -572,10 +708,11 @@ export default function HorusRelatoriosDinamicosPage() {
         e.preventDefault();
         if (!executing) executeReport(spec, 1);
       } else if (e.key === 'Escape') {
+        if (showInvoiceModal) setShowInvoiceModal(false);
         if (showSaveModal) setShowSaveModal(false);
         if (showRuleModal) setShowRuleModal(false);
         if (showExportMenu) setShowExportMenu(false);
-      } else if (activeTab === 3 && result && result.rows.length > 0) {
+      } else if (activeTab === 3 && result && result.rows.length > 0 && !showInvoiceModal) {
         const tag = (e.target as HTMLElement)?.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
         if (e.key === 'ArrowDown') {
@@ -590,12 +727,32 @@ export default function HorusRelatoriosDinamicosPage() {
         } else if (e.key === 'End') {
           e.preventDefault();
           setSelectedRowIndex(result.rows.length - 1);
+        } else if (
+          e.key === 'Enter' &&
+          result.spec.dataset_id === 'notas_fiscais' &&
+          result.spec.group_by === 'NONE'
+        ) {
+          e.preventDefault();
+          const row = result.rows[selectedRowIndex];
+          if (row) openInvoiceDetails(row);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, executing, executeReport, result, showExportMenu, showRuleModal, showSaveModal, spec]);
+  }, [
+    activeTab,
+    executing,
+    executeReport,
+    openInvoiceDetails,
+    result,
+    selectedRowIndex,
+    showExportMenu,
+    showInvoiceModal,
+    showRuleModal,
+    showSaveModal,
+    spec,
+  ]);
 
   // ── Assistente Guiado ──────────────────────────────────────────────────────
   const sendAssistantPrompt = async (customText?: string) => {
@@ -764,13 +921,19 @@ export default function HorusRelatoriosDinamicosPage() {
     if (!firstFilterable) return;
     const isNum =
       firstFilterable.type === 'integer' ||
+      firstFilterable.type === 'decimal' ||
       firstFilterable.type === 'currency' ||
       firstFilterable.type === 'percent';
+    const hasEnum = Boolean(firstFilterable.enum_options && firstFilterable.enum_options.length > 0);
     setSpec((prev) => ({
       ...prev,
       filters: [
         ...prev.filters,
-        { field: firstFilterable.key, operator: isNum ? 'gt' : 'contains', value: isNum ? 0 : '' },
+        {
+          field: firstFilterable.key,
+          operator: hasEnum ? 'eq' : isNum ? 'gt' : 'contains',
+          value: hasEnum ? firstFilterable.enum_options![0].value : isNum ? 0 : '',
+        },
       ],
     }));
   };
@@ -783,8 +946,15 @@ export default function HorusRelatoriosDinamicosPage() {
         if (patch.field && patch.field !== f.field) {
           const fMeta = fieldMap[patch.field];
           if (fMeta) {
-            const isNumeric = fMeta.type === 'integer' || fMeta.type === 'currency' || fMeta.type === 'percent';
-            if (patch.field === 'status_titulo') {
+            const isNumeric =
+              fMeta.type === 'integer' ||
+              fMeta.type === 'decimal' ||
+              fMeta.type === 'currency' ||
+              fMeta.type === 'percent';
+            if (fMeta.enum_options && fMeta.enum_options.length > 0) {
+              merged.operator = 'eq';
+              merged.value = fMeta.enum_options[0].value;
+            } else if (patch.field === 'status_titulo') {
               merged.operator = 'eq';
               merged.value = 'ABERTO';
             } else if (patch.field === 'tipo_pessoa') {
@@ -1825,6 +1995,10 @@ export default function HorusRelatoriosDinamicosPage() {
                     const meta = fieldMap[flt.field];
                     const fType: FieldType = meta?.type || 'text';
                     const validOps = operators.filter((op) => op.types.includes(fType));
+                    const enumOptions = meta?.enum_options;
+                    const useEnumDropdown =
+                      Boolean(enumOptions && enumOptions.length > 0) &&
+                      (flt.operator === 'eq' || flt.operator === 'neq');
                     const isEnumStatus = flt.field === 'status_titulo';
                     const isEnumTipoPessoa = flt.field === 'tipo_pessoa';
                     const isEnumCliSit = flt.field === 'situacao' && spec.dataset_id === 'clientes_cnpj';
@@ -1864,15 +2038,20 @@ export default function HorusRelatoriosDinamicosPage() {
                         </select>
 
                         <div className="md:col-span-4">
-                          {isEnumStatus ? (
+                          {useEnumDropdown && enumOptions ? (
                             <select
-                              value={String(flt.value || 'ABERTO')}
-                              onChange={(e) => handleUpdateFilter(idx, { operator: 'eq', value: e.target.value })}
+                              value={String(flt.value || enumOptions[0].value)}
+                              onChange={(e) => handleUpdateFilter(idx, { value: e.target.value })}
                               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 text-[13px] text-slate-900 dark:text-white"
                             >
-                              <option value="ABERTO">Em Aberto (Todos)</option>
-                              <option value="VENCIDO">Somente Vencidos</option>
-                              <option value="PAGO">Somente Pagos</option>
+                              {!enumOptions.some((o) => o.value === String(flt.value)) && flt.value ? (
+                                <option value={String(flt.value)}>{String(flt.value)}</option>
+                              ) : null}
+                              {enumOptions.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
                             </select>
                           ) : isEnumTipoPessoa ? (
                             <select
@@ -1905,6 +2084,12 @@ export default function HorusRelatoriosDinamicosPage() {
                               onChangeValue={(v) => handleUpdateFilter(idx, { value: v })}
                               suffixStr="%"
                               max={100}
+                              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] font-mono text-slate-900 dark:text-white"
+                            />
+                          ) : fType === 'decimal' ? (
+                            <CurrencyInput
+                              value={Number(flt.value) || 0}
+                              onChangeValue={(v) => handleUpdateFilter(idx, { value: v })}
                               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] font-mono text-slate-900 dark:text-white"
                             />
                           ) : fType === 'integer' ? (
@@ -2121,6 +2306,16 @@ export default function HorusRelatoriosDinamicosPage() {
                 </button>
               </div>
 
+              {/* Dica de Drill-Down em Notas Fiscais */}
+              {result.spec.dataset_id === 'notas_fiscais' && result.spec.group_by === 'NONE' && result.rows.length > 0 && (
+                <div className="rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 px-3.5 py-2 flex items-center gap-2 text-xs text-indigo-900 dark:text-indigo-200">
+                  <Receipt className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span>
+                    Clique em qualquer nota fiscal (ou pressione <strong>Enter</strong> na linha selecionada) para abrir <strong>volumes, status financeiro (títulos) e todos os itens da nota</strong>.
+                  </span>
+                </div>
+              )}
+
               {/* Grade Estilo Excel */}
               <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
                 <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800">
@@ -2171,10 +2366,19 @@ export default function HorusRelatoriosDinamicosPage() {
                       result.rows.map((row, idx) => {
                         const isSelected = idx === selectedRowIndex;
                         const absIdx = (result.page - 1) * result.page_size + idx + 1;
+                        const canOpenInvoice =
+                          result.spec.dataset_id === 'notas_fiscais' &&
+                          result.spec.group_by === 'NONE' &&
+                          Boolean(row._cod_nf);
                         return (
                           <tr
                             key={`row-${absIdx}`}
-                            onClick={() => setSelectedRowIndex(idx)}
+                            onClick={() => {
+                              setSelectedRowIndex(idx);
+                              if (canOpenInvoice) {
+                                openInvoiceDetails(row);
+                              }
+                            }}
                             className={`transition-colors cursor-pointer ${
                               isSelected
                                 ? 'bg-indigo-50/80 dark:bg-indigo-950/50'
@@ -2189,9 +2393,11 @@ export default function HorusRelatoriosDinamicosPage() {
                             {result.columns.map((col) => {
                               const isMono = col.type !== 'text';
                               const rawVal = row[col.key];
+                              const strVal = String(rawVal ?? '');
                               const isDanger =
                                 (col.key === 'saldo_disponivel' && Number(rawVal) <= 0) ||
-                                (col.key === 'status_titulo' && String(rawVal) === 'VENCIDO') ||
+                                (col.key === 'status_titulo' && strVal === 'VENCIDO') ||
+                                (col.key === 'situacao_nf' && strVal === 'CANCELADA') ||
                                 (col.key === 'valor_vencido' && Number(rawVal) > 0);
                               return (
                                 <td
@@ -2209,9 +2415,41 @@ export default function HorusRelatoriosDinamicosPage() {
                                       ? 'text-rose-600 dark:text-rose-400 font-semibold'
                                       : 'text-slate-800 dark:text-slate-200'
                                   }`}
-                                  title={String(rawVal ?? '')}
+                                  title={strVal}
                                 >
-                                  {formatCellValue(rawVal, col.type)}
+                                  {col.key === 'gerou_financeiro' && strVal ? (
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
+                                        strVal === 'SIM'
+                                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      {strVal}
+                                    </span>
+                                  ) : col.key === 'tipo_nota' && (strVal === 'EMITIDA' || strVal === 'RECEBIDA') ? (
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
+                                        strVal === 'EMITIDA'
+                                          ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                          : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                                      }`}
+                                    >
+                                      {strVal}
+                                    </span>
+                                  ) : col.key === 'situacao_nf' && (strVal === 'ATIVA' || strVal === 'CANCELADA') ? (
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
+                                        strVal === 'ATIVA'
+                                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                          : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                      }`}
+                                    >
+                                      {strVal}
+                                    </span>
+                                  ) : (
+                                    formatCellValue(rawVal, col.type)
+                                  )}
                                 </td>
                               );
                             })}
@@ -2271,7 +2509,7 @@ export default function HorusRelatoriosDinamicosPage() {
                 </div>
 
                 <span className="text-xs text-slate-500">
-                  Teclado: ↑ ↓ navegar • Home/End início/fim • F2 atualizar
+                  Teclado: ↑ ↓ navegar • Home/End início/fim{result.spec.dataset_id === 'notas_fiscais' && result.spec.group_by === 'NONE' ? ' • Enter abrir itens' : ''} • F2 atualizar
                 </span>
               </div>
             </>
@@ -2531,6 +2769,286 @@ export default function HorusRelatoriosDinamicosPage() {
                 type="button"
                 onClick={() => setShowRuleModal(false)}
                 className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-indigo-600 text-white text-[13px] font-semibold cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL: DETALHES DA NOTA FISCAL (CABEÇALHO + FINANCEIRO + ITENS) ── */}
+      {showInvoiceModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-5xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[90vh]">
+            {/* Cabeçalho do Modal */}
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Receipt className="w-5 h-5 text-indigo-600 shrink-0" />
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                    {invoiceDetail
+                      ? `Nota Fiscal nº ${invoiceDetail.header.nro_nf}${invoiceDetail.header.serie ? ` • Série ${invoiceDetail.header.serie}` : ''}`
+                      : 'Detalhes da Nota Fiscal'}
+                  </h3>
+                  {invoiceDetail && (
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                        invoiceDetail.header.tipo_nota === 'EMITIDA'
+                          ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                          : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                      }`}
+                    >
+                      {invoiceDetail.header.tipo_nota}
+                    </span>
+                  )}
+                  {invoiceDetail && (
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                        invoiceDetail.header.situacao_nf === 'ATIVA'
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                      }`}
+                    >
+                      {invoiceDetail.header.situacao_nf}
+                    </span>
+                  )}
+                </div>
+                {invoiceDetail && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {invoiceDetail.header.filial_nome} • {invoiceDetail.header.operacao_fiscal} ({invoiceDetail.header.identificador_fiscal})
+                    {invoiceDetail.header.parametro_fiscal ? ` — ${invoiceDetail.header.parametro_fiscal}` : ''}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowInvoiceModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                aria-label="Fechar detalhes da nota"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Corpo Rolável */}
+            <div className="p-5 overflow-y-auto space-y-5 flex-1">
+              {loadingInvoiceDetail && (
+                <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500">
+                  <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
+                  <p className="text-[13px] font-medium">Carregando cabeçalho, títulos financeiros e itens da nota...</p>
+                </div>
+              )}
+
+              {invoiceDetailError && !loadingInvoiceDetail && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-4 text-[13px] text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                  <span>{invoiceDetailError}</span>
+                </div>
+              )}
+
+              {invoiceDetail && !loadingInvoiceDetail && (
+                <>
+                  {/* Resumo Geral (Parceiro, Datas, Volumes, Valores) */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
+                      <p className="text-xs font-bold uppercase text-slate-500">
+                        {invoiceDetail.header.tipo_parceiro}
+                      </p>
+                      <p className="text-[13px] font-bold text-slate-900 dark:text-white">
+                        {invoiceDetail.header.parceiro_nome || '—'}
+                      </p>
+                      <p className="text-xs font-mono text-slate-600 dark:text-slate-400">
+                        Doc.: {invoiceDetail.header.parceiro_documento || '—'} • Cód. {invoiceDetail.header.cod_parceiro}
+                      </p>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
+                      <p className="text-xs font-bold uppercase text-slate-500 flex items-center gap-1.5">
+                        <Package className="w-3.5 h-3.5 text-indigo-600" />
+                        Logística &amp; Datas
+                      </p>
+                      <p className="text-[13px] text-slate-800 dark:text-slate-200">
+                        Emissão: <strong className="font-mono">{invoiceDetail.header.data_emissao || '—'}</strong>
+                        {invoiceDetail.header.data_recepcao && (
+                          <> • {invoiceDetail.header.tipo_nota === 'RECEBIDA' ? 'Recepção' : 'Saída'}: <strong className="font-mono">{invoiceDetail.header.data_recepcao}</strong></>
+                        )}
+                      </p>
+                      <p className="text-[13px] text-slate-800 dark:text-slate-200">
+                        Volumes: <strong className="font-mono">{formatInt(invoiceDetail.header.volume_nf)}</strong>
+                        {invoiceDetail.header.peso_bruto > 0 && (
+                          <> • Peso: <strong className="font-mono">{formatDecimal(invoiceDetail.header.peso_bruto)} kg</strong></>
+                        )}
+                        {invoiceDetail.header.cod_pedido > 0 && (
+                          <> • Pedido: <strong className="font-mono">#{invoiceDetail.header.cod_pedido}</strong></>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
+                      <p className="text-xs font-bold uppercase text-slate-500">Totais da Nota</p>
+                      <p className="text-base font-bold font-mono text-emerald-700 dark:text-emerald-400">
+                        Líquido: {formatMoney(invoiceDetail.header.valor_liquido)}
+                      </p>
+                      <p className="text-xs font-mono text-slate-600 dark:text-slate-400">
+                        Bruto: {formatMoney(invoiceDetail.header.valor_bruto)} • Desc.: {formatMoney(invoiceDetail.header.valor_desconto)} • Frete: {formatMoney(invoiceDetail.header.valor_frete)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Chave NFe */}
+                  {invoiceDetail.header.chave_nfe && (
+                    <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-xs font-bold uppercase text-slate-500 mr-2">Chave NFe:</span>
+                        <span className="text-xs font-mono text-slate-800 dark:text-slate-200 break-all">
+                          {invoiceDetail.header.chave_nfe}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(invoiceDetail.header.chave_nfe);
+                          toast.success('Chave NFe copiada!');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-indigo-400 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer shrink-0"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Copiar Chave
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Seção Financeiro */}
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <FileText className="w-4 h-4 text-indigo-600" />
+                        Financeiro ({invoiceDetail.financial.tipo_financeiro})
+                      </h4>
+                      <span
+                        className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                          invoiceDetail.financial.gerou_financeiro
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                        }`}
+                      >
+                        {invoiceDetail.financial.gerou_financeiro
+                          ? `Gerou ${invoiceDetail.financial.qtd_titulos} título(s) • Total ${formatMoney(invoiceDetail.financial.valor_total)} • Aberto ${formatMoney(invoiceDetail.financial.saldo_aberto)}`
+                          : 'Não gerou lançamento financeiro'}
+                      </span>
+                    </div>
+
+                    {invoiceDetail.financial.titles.length > 0 && (
+                      <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                        <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800">
+                          <thead className="bg-slate-50 dark:bg-slate-950">
+                            <tr>
+                              <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Lançamento</th>
+                              <th className="px-3 py-2 text-left text-xs font-bold text-slate-600 dark:text-slate-400">Doc. / Pedido</th>
+                              <th className="px-3 py-2 text-center text-xs font-bold text-slate-600 dark:text-slate-400">Situação</th>
+                              <th className="px-3 py-2 text-center text-xs font-bold text-slate-600 dark:text-slate-400">Vencimento</th>
+                              <th className="px-3 py-2 text-center text-xs font-bold text-slate-600 dark:text-slate-400">Pagamento</th>
+                              <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Valor Líq.</th>
+                              <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Pago</th>
+                              <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Saldo Aberto</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
+                            {invoiceDetail.financial.titles.map((t) => (
+                              <tr key={t.nro_lancamento}>
+                                <td className="px-3 py-2 text-right font-mono text-slate-800 dark:text-slate-200">{t.nro_lancamento}</td>
+                                <td className="px-3 py-2 font-mono text-slate-700 dark:text-slate-300">{t.parcela_doc || '—'}</td>
+                                <td className="px-3 py-2 text-center">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                      t.status_titulo === 'PAGO'
+                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                        : t.status_titulo === 'VENCIDO'
+                                        ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    {t.status_titulo}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 text-center font-mono text-slate-700 dark:text-slate-300">{t.data_vencimento || '—'}</td>
+                                <td className="px-3 py-2 text-center font-mono text-slate-700 dark:text-slate-300">{t.data_pagamento || '—'}</td>
+                                <td className="px-3 py-2 text-right font-mono text-slate-800 dark:text-slate-200">{formatMoney(t.valor_liquido)}</td>
+                                <td className="px-3 py-2 text-right font-mono text-emerald-700 dark:text-emerald-400">{formatMoney(t.valor_pago)}</td>
+                                <td className="px-3 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white">{formatMoney(t.saldo_aberto)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Seção Itens da Nota */}
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                        Itens da Nota Fiscal ({formatInt(invoiceDetail.items_summary.qtd_skus)} título(s) • {formatInt(invoiceDetail.items_summary.qtd_exemplares)} exemplar(es))
+                      </h4>
+                      <span className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400">
+                        Total Itens Líq.: {formatMoney(invoiceDetail.items_summary.total_liquido)}
+                      </span>
+                    </div>
+
+                    <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                      <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800">
+                        <thead className="bg-slate-50 dark:bg-slate-950">
+                          <tr>
+                            <th className="px-3 py-2 text-left text-xs font-bold text-slate-600 dark:text-slate-400">ISBN / EAN</th>
+                            <th className="px-3 py-2 text-left text-xs font-bold text-slate-600 dark:text-slate-400">Título</th>
+                            <th className="px-3 py-2 text-left text-xs font-bold text-slate-600 dark:text-slate-400">Editora</th>
+                            <th className="px-3 py-2 text-center text-xs font-bold text-slate-600 dark:text-slate-400">CFOP</th>
+                            <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Qtd.</th>
+                            <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Bruto Unit.</th>
+                            <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Desc. %</th>
+                            <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Líq. Unit.</th>
+                            <th className="px-3 py-2 text-right text-xs font-bold text-slate-600 dark:text-slate-400">Total Líq.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
+                          {invoiceDetail.items.length === 0 ? (
+                            <tr>
+                              <td colSpan={9} className="px-4 py-6 text-center text-slate-500">
+                                Nenhum item detalhado encontrado para esta nota fiscal.
+                              </td>
+                            </tr>
+                          ) : (
+                            invoiceDetail.items.map((it, i) => (
+                              <tr key={`${it.cod_item}-${i}`} className={i % 2 === 1 ? 'bg-slate-50/40 dark:bg-slate-900/40' : ''}>
+                                <td className="px-3 py-2 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">{it.isbn || it.cod_item}</td>
+                                <td className="px-3 py-2 text-slate-900 dark:text-white max-w-[280px] truncate" title={it.titulo}>{it.titulo || '—'}</td>
+                                <td className="px-3 py-2 text-slate-600 dark:text-slate-400 max-w-[160px] truncate" title={it.editora}>{it.editora || '—'}</td>
+                                <td className="px-3 py-2 text-center font-mono text-slate-700 dark:text-slate-300">{it.cfop || '—'}</td>
+                                <td className="px-3 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white">{formatInt(it.quantidade)}</td>
+                                <td className="px-3 py-2 text-right font-mono text-slate-700 dark:text-slate-300">{formatMoney(it.valor_bruto_unit)}</td>
+                                <td className="px-3 py-2 text-right font-mono text-slate-600 dark:text-slate-400">{formatPercent(it.desconto_pct)}</td>
+                                <td className="px-3 py-2 text-right font-mono text-slate-800 dark:text-slate-200">{formatMoney(it.valor_liquido_unit)}</td>
+                                <td className="px-3 py-2 text-right font-mono font-bold text-slate-900 dark:text-white">{formatMoney(it.valor_total_liquido)}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Rodapé do Modal */}
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-500">Pressione Esc para fechar</span>
+              <button
+                type="button"
+                onClick={() => setShowInvoiceModal(false)}
+                className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-[13px] font-semibold cursor-pointer"
               >
                 Fechar
               </button>

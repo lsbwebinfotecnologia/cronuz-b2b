@@ -41,6 +41,7 @@ BRT_TZ = timezone(timedelta(hours=-3))
 DatasetId = Literal[
     "estoque_produtos",
     "vendas_faturamento",
+    "notas_fiscais",
     "fornecedores_cadastro",
     "clientes_cnpj",
     "financeiro_receber",
@@ -89,9 +90,10 @@ def _f(
     filterable: bool = True,
     sortable: bool = True,
     default_visible: bool = False,
+    enum_options: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
-    eff_align = align or ("right" if ftype in ("integer", "currency", "percent") else ("center" if ftype == "date" else "left"))
-    return {
+    eff_align = align or ("right" if ftype in ("integer", "currency", "percent", "decimal") else ("center" if ftype == "date" else "left"))
+    out: Dict[str, Any] = {
         "key": key,
         "label": label,
         "group": group,
@@ -102,6 +104,81 @@ def _f(
         "default_visible": default_visible,
         "modes": modes,
     }
+    if enum_options:
+        out["enum_options"] = enum_options
+    return out
+
+
+# Opções oficiais de classificação fiscal baseadas na tabela PARAMETROS_FISCAIS do Horus
+IDENTIFICADOR_FISCAL_OPTIONS: List[Dict[str, str]] = [
+    {"value": "SVENDA", "label": "SVENDA — Venda / Acerto Consignação (Saída)"},
+    {"value": "SCONSIG", "label": "SCONSIG — Remessa de Consignação (Saída)"},
+    {"value": "SDOACAO", "label": "SDOACAO — Doação (Saída)"},
+    {"value": "SDEVOLU", "label": "SDEVOLU — Devolução de Consignação (Saída)"},
+    {"value": "SDEVSIM", "label": "SDEVSIM — Devolução de Compra (Saída)"},
+    {"value": "SEXPOSI", "label": "SEXPOSI — Remessa Exposição / Feira"},
+    {"value": "STRANSF", "label": "STRANSF — Transferência (Saída)"},
+    {"value": "SDIVERSOS", "label": "SDIVERSOS — Outras Saídas"},
+    {"value": "ECOMPRA", "label": "ECOMPRA — Compra / Acerto Consignação (Entrada)"},
+    {"value": "ECONSIG", "label": "ECONSIG — Entrada de Consignação"},
+    {"value": "EDOACAO", "label": "EDOACAO — Doação (Entrada)"},
+    {"value": "EDEVOLU", "label": "EDEVOLU — Devolução de Consignação (Entrada)"},
+    {"value": "EDEVSIM", "label": "EDEVSIM — Devolução de Venda (Entrada)"},
+    {"value": "EDEVOEXP", "label": "EDEVOEXP — Retorno de Exposição / Feira"},
+    {"value": "ETRANSF", "label": "ETRANSF — Transferência (Entrada)"},
+    {"value": "ESERVICO", "label": "ESERVICO — Aquisição de Serviços"},
+    {"value": "EDIVERSOS", "label": "EDIVERSOS — Outras Entradas"},
+]
+
+OPERACAO_FISCAL_SAIDA_OPTIONS: List[Dict[str, str]] = [
+    {"value": "VENDA", "label": "Venda Normal (SVENDA)"},
+    {"value": "ACERTO CONSIGNAÇÃO (VENDA)", "label": "Acerto de Consignação — Venda (SVENDA)"},
+    {"value": "REMESSA CONSIGNAÇÃO", "label": "Remessa de Consignação (SCONSIG)"},
+    {"value": "DOAÇÃO (SAÍDA)", "label": "Doação de Saída (SDOACAO)"},
+    {"value": "DEVOLUÇÃO CONSIGNAÇÃO", "label": "Devolução de Consignação (SDEVOLU)"},
+    {"value": "DEVOLUÇÃO DE COMPRA", "label": "Devolução de Compra (SDEVSIM)"},
+    {"value": "REMESSA EXPOSIÇÃO/FEIRA", "label": "Remessa Exposição / Feira (SEXPOSI)"},
+    {"value": "TRANSFERÊNCIA (SAÍDA)", "label": "Transferência de Saída (STRANSF)"},
+    {"value": "OUTRAS SAÍDAS", "label": "Outras Saídas (SDIVERSOS)"},
+]
+
+OPERACAO_FISCAL_ALL_OPTIONS: List[Dict[str, str]] = OPERACAO_FISCAL_SAIDA_OPTIONS + [
+    {"value": "COMPRA", "label": "Compra Normal (ECOMPRA)"},
+    {"value": "ACERTO CONSIGNAÇÃO (COMPRA)", "label": "Acerto de Consignação — Compra (ECOMPRA)"},
+    {"value": "ENTRADA CONSIGNAÇÃO", "label": "Entrada de Consignação (ECONSIG)"},
+    {"value": "DOAÇÃO (ENTRADA)", "label": "Doação de Entrada (EDOACAO)"},
+    {"value": "DEVOLUÇÃO DE VENDA", "label": "Devolução de Venda (EDEVSIM)"},
+    {"value": "RETORNO EXPOSIÇÃO/FEIRA", "label": "Retorno Exposição / Feira (EDEVOEXP)"},
+    {"value": "TRANSFERÊNCIA (ENTRADA)", "label": "Transferência de Entrada (ETRANSF)"},
+    {"value": "SERVIÇO (ENTRADA)", "label": "Serviço / Entrada (ESERVICO)"},
+    {"value": "OUTRAS ENTRADAS", "label": "Outras Entradas (EDIVERSOS)"},
+]
+
+GEROU_FINANCEIRO_OPTIONS: List[Dict[str, str]] = [
+    {"value": "SIM", "label": "SIM — Gerou Financeiro (Contas a Receber / Pagar)"},
+    {"value": "NÃO", "label": "NÃO — Sem Lançamento Financeiro"},
+]
+
+TIPO_NOTA_OPTIONS: List[Dict[str, str]] = [
+    {"value": "EMITIDA", "label": "EMITIDA — Nota Fiscal de Saída"},
+    {"value": "RECEBIDA", "label": "RECEBIDA — Nota Fiscal de Entrada"},
+]
+
+TIPO_PARCEIRO_OPTIONS: List[Dict[str, str]] = [
+    {"value": "CLIENTE", "label": "CLIENTE"},
+    {"value": "FORNECEDOR", "label": "FORNECEDOR"},
+]
+
+SITUACAO_NF_OPTIONS: List[Dict[str, str]] = [
+    {"value": "ATIVA", "label": "ATIVA — Nota Válida"},
+    {"value": "CANCELADA", "label": "CANCELADA"},
+]
+
+STATUS_TITULO_OPTIONS: List[Dict[str, str]] = [
+    {"value": "ABERTO", "label": "ABERTO — Em Aberto"},
+    {"value": "VENCIDO", "label": "VENCIDO — Em Atraso"},
+    {"value": "PAGO", "label": "PAGO — Baixado"},
+]
 
 
 # ── Definição dos 6 Domínios Homologados ─────────────────────────────────────
@@ -159,19 +236,22 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         },
     },
 
-    # 2. VENDAS FATURADAS
+    # 2. VENDAS FATURADAS (Confiável: PARAMETROS_FISCAIS + Financeiro CR)
     "vendas_faturamento": {
         "id": "vendas_faturamento",
         "label": "Vendas Faturadas",
         "short_label": "Vendas",
-        "description": "Vendas por período, filial, produto, editora ou cliente (notas fiscais válidas, excluindo canceladas).",
+        "description": "Vendas confiáveis por período, filial, produto, editora ou cliente — filtradas pelos identificadores de Parâmetros Fiscais (SVENDA) e geração de financeiro.",
         "requires_date_range": True,
         "supports_date_range": True,
         "supports_branches": True,
         "default_group_by": "ITEM",
         "default_sort_by": "valor_liquido",
         "default_sort_dir": "DESC",
-        "default_filters": [],
+        "default_filters": [
+            {"field": "identificador_fiscal", "operator": "eq", "value": "SVENDA"},
+            {"field": "gerou_financeiro", "operator": "eq", "value": "SIM"},
+        ],
         "kpi_labels": [
             ("Registros", "total_rows", "integer", "Notas Fiscais", "total_skus"),
             ("Exemplares Vendidos", "metric_1", "integer", "Desconto Médio %", "metric_2_pct"),
@@ -182,19 +262,50 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             {"id": "ITEM", "label": "Ranking por Produto (ISBN)", "description": "Consolida unidades e valor vendido por título no período."},
             {"id": "EDITORA", "label": "Vendas por Editora", "description": "Total de exemplares e faturamento líquido por editora."},
             {"id": "CLIENTE", "label": "Vendas por Cliente", "description": "Ranking de clientes por faturamento e volume comprado."},
+            {"id": "OPERACAO", "label": "Resumo por Operação Fiscal", "description": "Separa Venda Normal, Acerto de Consignação, Remessa e Doação."},
             {"id": "FILIAL", "label": "Vendas por Filial", "description": "Comparativo de faturamento e volume entre filiais."},
             {"id": "NONE", "label": "Analítico por NF e Item", "description": "Detalhamento completo nota a nota e item a item."},
         ],
         "default_columns_by_group": {
-            "NONE": ["data_emissao", "nro_nf", "filial_nome", "cliente_nome", "isbn", "titulo", "editora", "qtd_vendida", "preco_unitario", "valor_liquido"],
+            "NONE": ["data_emissao", "nro_nf", "operacao_fiscal", "gerou_financeiro", "filial_nome", "cliente_nome", "isbn", "titulo", "editora", "qtd_vendida", "preco_unitario", "valor_liquido"],
             "ITEM": ["isbn", "titulo", "editora", "qtd_vendida", "qtd_nfs", "preco_unitario", "valor_bruto", "valor_liquido", "desconto_pct"],
             "EDITORA": ["editora", "qtd_skus", "qtd_vendida", "qtd_nfs", "valor_bruto", "valor_liquido", "desconto_pct"],
             "CLIENTE": ["cliente_nome", "cliente_documento", "qtd_nfs", "qtd_vendida", "valor_bruto", "valor_liquido", "desconto_pct"],
+            "OPERACAO": ["identificador_fiscal", "operacao_fiscal", "qtd_nfs", "qtd_skus", "qtd_vendida", "valor_bruto", "valor_liquido", "desconto_pct"],
             "FILIAL": ["filial_nome", "qtd_nfs", "qtd_skus", "qtd_vendida", "valor_bruto", "valor_liquido"],
         },
         "fields": {
             "data_emissao": _f("data_emissao", "Data Emissão", "Nota Fiscal", "date", ["NONE"], filterable=False, default_visible=True),
             "nro_nf": _f("nro_nf", "Nº Nota Fiscal", "Nota Fiscal", "code", ["NONE"], align="right"),
+            "identificador_fiscal": _f(
+                "identificador_fiscal",
+                "Identificador Fiscal",
+                "Parâmetro Fiscal",
+                "code",
+                ["NONE", "OPERACAO"],
+                align="center",
+                enum_options=[o for o in IDENTIFICADOR_FISCAL_OPTIONS if o["value"].startswith("S")],
+            ),
+            "operacao_fiscal": _f(
+                "operacao_fiscal",
+                "Operação Fiscal",
+                "Parâmetro Fiscal",
+                "text",
+                ["NONE", "OPERACAO"],
+                default_visible=True,
+                enum_options=OPERACAO_FISCAL_SAIDA_OPTIONS,
+            ),
+            "parametro_fiscal": _f("parametro_fiscal", "Parâmetro Fiscal (Horus)", "Parâmetro Fiscal", "text", ["NONE"]),
+            "gerou_financeiro": _f(
+                "gerou_financeiro",
+                "Gerou Financeiro (CR)",
+                "Parâmetro Fiscal",
+                "text",
+                ["NONE"],
+                align="center",
+                default_visible=True,
+                enum_options=GEROU_FINANCEIRO_OPTIONS,
+            ),
             "cfop": _f("cfop", "CFOP", "Nota Fiscal", "code", ["NONE"], align="center"),
             "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["NONE", "FILIAL"], filterable=False, default_visible=True),
             "cod_cli": _f("cod_cli", "Cód. Cliente", "Cliente", "code", ["NONE", "CLIENTE"], align="right"),
@@ -203,13 +314,134 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "isbn": _f("isbn", "ISBN / EAN", "Produto", "code", ["NONE", "ITEM"], default_visible=True),
             "titulo": _f("titulo", "Título do Produto", "Produto", "text", ["NONE", "ITEM"], default_visible=True),
             "editora": _f("editora", "Editora / Selo", "Produto", "text", ["NONE", "ITEM", "EDITORA"], default_visible=True),
-            "qtd_nfs": _f("qtd_nfs", "Qtd. NFs", "Métricas", "integer", ["ITEM", "EDITORA", "CLIENTE", "FILIAL"], filterable=False),
-            "qtd_skus": _f("qtd_skus", "Qtd. Títulos", "Métricas", "integer", ["EDITORA", "CLIENTE", "FILIAL"], filterable=False),
-            "qtd_vendida": _f("qtd_vendida", "Qtd. Vendida", "Métricas", "integer", ["NONE", "ITEM", "EDITORA", "CLIENTE", "FILIAL"], default_visible=True),
-            "preco_unitario": _f("preco_unitario", "Preço Médio Líq.", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "FILIAL"]),
-            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "FILIAL"]),
-            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "FILIAL"], default_visible=True),
-            "desconto_pct": _f("desconto_pct", "Desconto Médio %", "Métricas", "percent", ["NONE", "ITEM", "EDITORA", "CLIENTE", "FILIAL"]),
+            "qtd_nfs": _f("qtd_nfs", "Qtd. NFs", "Métricas", "integer", ["ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], filterable=False),
+            "qtd_skus": _f("qtd_skus", "Qtd. Títulos", "Métricas", "integer", ["EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], filterable=False),
+            "qtd_vendida": _f("qtd_vendida", "Qtd. Vendida", "Métricas", "integer", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], default_visible=True),
+            "preco_unitario": _f("preco_unitario", "Preço Médio Líq.", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"]),
+            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"]),
+            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], default_visible=True),
+            "desconto_pct": _f("desconto_pct", "Desconto Médio %", "Métricas", "percent", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"]),
+        },
+    },
+
+    # 3. NOTAS FISCAIS (EMITIDAS & RECEBIDAS — COM DRILL-DOWN DE ITENS & FINANCEIRO)
+    "notas_fiscais": {
+        "id": "notas_fiscais",
+        "label": "Notas Fiscais (Emitidas & Recebidas)",
+        "short_label": "Notas Fiscais",
+        "description": "Consulta completa de notas emitidas e recebidas por período, operação fiscal (SVENDA, ECOMPRA, SCONSIG, SDOACAO, EDOACAO), volume, financeiro gerado e itens da nota.",
+        "requires_date_range": True,
+        "supports_date_range": True,
+        "supports_branches": True,
+        "supports_drilldown": True,
+        "default_group_by": "NONE",
+        "default_sort_by": "data_emissao",
+        "default_sort_dir": "DESC",
+        "default_filters": [
+            {"field": "situacao_nf", "operator": "eq", "value": "ATIVA"},
+        ],
+        "kpi_labels": [
+            ("Notas Fiscais", "total_rows", "integer", "Com Financeiro", "total_skus"),
+            ("Total de Volumes", "metric_1", "integer", "Exemplares", "metric_2"),
+            ("Valor Bruto das Notas", "metric_3", "currency", "No período filtrado", None),
+            ("Valor Líquido das Notas", "metric_4", "currency", "Total líquido", None),
+        ],
+        "group_modes": [
+            {"id": "NONE", "label": "Lista de Notas Fiscais (Clique para Itens)", "description": "1 linha por nota (emitida e/ou recebida). Clique na nota para abrir cabeçalho, financeiro e itens."},
+            {"id": "OPERACAO", "label": "Resumo por Operação Fiscal", "description": "Separa Vendas, Compras, Remessas, Acertos de Consignação, Doações e Devoluções."},
+            {"id": "PARCEIRO", "label": "Resumo por Cliente / Fornecedor", "description": "Total de notas emitidas, recebidas, volumes e valores por cliente ou fornecedor."},
+            {"id": "FILIAL", "label": "Resumo por Filial", "description": "Comparativo consolidado de notas emitidas e recebidas entre filiais."},
+        ],
+        "default_columns_by_group": {
+            "NONE": ["tipo_nota", "data_emissao", "nro_nf", "serie", "filial_nome", "tipo_parceiro", "parceiro_nome", "operacao_fiscal", "gerou_financeiro", "volume_nf", "qtd_exemplares", "valor_liquido"],
+            "OPERACAO": ["tipo_nota", "identificador_fiscal", "operacao_fiscal", "qtd_nfs", "qtd_com_financeiro", "volume_nf", "qtd_exemplares", "valor_bruto", "valor_liquido"],
+            "PARCEIRO": ["tipo_parceiro", "parceiro_nome", "parceiro_documento", "qtd_emitidas", "qtd_recebidas", "qtd_nfs", "volume_nf", "valor_liquido"],
+            "FILIAL": ["filial_nome", "qtd_emitidas", "qtd_recebidas", "qtd_nfs", "qtd_com_financeiro", "volume_nf", "valor_bruto", "valor_liquido"],
+        },
+        "fields": {
+            "tipo_nota": _f(
+                "tipo_nota",
+                "Tipo (Emitida/Recebida)",
+                "Nota Fiscal",
+                "text",
+                ["NONE", "OPERACAO"],
+                align="center",
+                default_visible=True,
+                enum_options=TIPO_NOTA_OPTIONS,
+            ),
+            "data_emissao": _f("data_emissao", "Data Emissão", "Nota Fiscal", "date", ["NONE"], filterable=False, default_visible=True),
+            "data_recepcao": _f("data_recepcao", "Data Recepção / Saída", "Nota Fiscal", "date", ["NONE"], filterable=False),
+            "nro_nf": _f("nro_nf", "Nº Nota Fiscal", "Nota Fiscal", "code", ["NONE"], align="right", default_visible=True),
+            "serie": _f("serie", "Série", "Nota Fiscal", "code", ["NONE"], align="center"),
+            "situacao_nf": _f(
+                "situacao_nf",
+                "Situação NF",
+                "Nota Fiscal",
+                "text",
+                ["NONE"],
+                align="center",
+                enum_options=SITUACAO_NF_OPTIONS,
+            ),
+            "cod_pedido": _f("cod_pedido", "Nº Pedido", "Nota Fiscal", "code", ["NONE"], align="right"),
+            "chave_nfe": _f("chave_nfe", "Chave NFe", "Nota Fiscal", "code", ["NONE"]),
+            "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["NONE", "FILIAL"], filterable=False, default_visible=True),
+            "tipo_parceiro": _f(
+                "tipo_parceiro",
+                "Tipo Parceiro",
+                "Cliente / Fornecedor",
+                "text",
+                ["NONE", "PARCEIRO"],
+                align="center",
+                default_visible=True,
+                enum_options=TIPO_PARCEIRO_OPTIONS,
+            ),
+            "cod_parceiro": _f("cod_parceiro", "Cód. Parceiro", "Cliente / Fornecedor", "code", ["NONE", "PARCEIRO"], align="right"),
+            "parceiro_nome": _f("parceiro_nome", "Cliente / Fornecedor", "Cliente / Fornecedor", "text", ["NONE", "PARCEIRO"], default_visible=True),
+            "parceiro_documento": _f("parceiro_documento", "CNPJ / CPF", "Cliente / Fornecedor", "code", ["NONE", "PARCEIRO"]),
+            "identificador_fiscal": _f(
+                "identificador_fiscal",
+                "Identificador Fiscal",
+                "Parâmetro Fiscal",
+                "code",
+                ["NONE", "OPERACAO"],
+                align="center",
+                enum_options=IDENTIFICADOR_FISCAL_OPTIONS,
+            ),
+            "operacao_fiscal": _f(
+                "operacao_fiscal",
+                "Operação Fiscal",
+                "Parâmetro Fiscal",
+                "text",
+                ["NONE", "OPERACAO"],
+                default_visible=True,
+                enum_options=OPERACAO_FISCAL_ALL_OPTIONS,
+            ),
+            "parametro_fiscal": _f("parametro_fiscal", "Parâmetro Fiscal (Horus)", "Parâmetro Fiscal", "text", ["NONE"]),
+            "cfop": _f("cfop", "CFOP", "Parâmetro Fiscal", "code", ["NONE"], align="center"),
+            "gerou_financeiro": _f(
+                "gerou_financeiro",
+                "Gerou Financeiro",
+                "Financeiro",
+                "text",
+                ["NONE"],
+                align="center",
+                default_visible=True,
+                enum_options=GEROU_FINANCEIRO_OPTIONS,
+            ),
+            "qtd_titulos_fin": _f("qtd_titulos_fin", "Qtd. Títulos Fin.", "Financeiro", "integer", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"]),
+            "valor_financeiro": _f("valor_financeiro", "Valor Financeiro", "Financeiro", "currency", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"]),
+            "volume_nf": _f("volume_nf", "Volumes", "Logística & Itens", "integer", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"], default_visible=True),
+            "peso_bruto": _f("peso_bruto", "Peso Bruto (kg)", "Logística & Itens", "decimal", ["NONE"]),
+            "qtd_itens": _f("qtd_itens", "Qtd. Itens (SKUs)", "Logística & Itens", "integer", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"]),
+            "qtd_exemplares": _f("qtd_exemplares", "Qtd. Exemplares", "Logística & Itens", "integer", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"], default_visible=True),
+            "qtd_nfs": _f("qtd_nfs", "Qtd. Notas", "Métricas", "integer", ["OPERACAO", "PARCEIRO", "FILIAL"], filterable=False),
+            "qtd_emitidas": _f("qtd_emitidas", "Notas Emitidas", "Métricas", "integer", ["PARCEIRO", "FILIAL"], filterable=False),
+            "qtd_recebidas": _f("qtd_recebidas", "Notas Recebidas", "Métricas", "integer", ["PARCEIRO", "FILIAL"], filterable=False),
+            "qtd_com_financeiro": _f("qtd_com_financeiro", "NFs c/ Financeiro", "Financeiro", "integer", ["OPERACAO", "PARCEIRO", "FILIAL"], filterable=False),
+            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Valores", "currency", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"]),
+            "valor_desconto": _f("valor_desconto", "Desconto", "Valores", "currency", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"]),
+            "valor_frete": _f("valor_frete", "Frete", "Valores", "currency", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"]),
+            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Valores", "currency", ["NONE", "OPERACAO", "PARCEIRO", "FILIAL"], default_visible=True),
         },
     },
 
@@ -342,7 +574,7 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "cod_cli": _f("cod_cli", "Cód. Cliente", "Cliente", "code", ["NONE", "CLIENTE"], align="right"),
             "cliente_nome": _f("cliente_nome", "Cliente", "Cliente", "text", ["NONE", "CLIENTE"], default_visible=True),
             "cliente_documento": _f("cliente_documento", "CNPJ / CPF", "Cliente", "code", ["NONE", "CLIENTE"]),
-            "status_titulo": _f("status_titulo", "Situação (ABERTO/VENCIDO/PAGO)", "Status", "text", ["NONE"], align="center"),
+            "status_titulo": _f("status_titulo", "Situação (ABERTO/VENCIDO/PAGO)", "Status", "text", ["NONE"], align="center", enum_options=STATUS_TITULO_OPTIONS),
             "data_vencimento": _f("data_vencimento", "Vencimento", "Datas", "date", ["NONE"], filterable=False),
             "data_pagamento": _f("data_pagamento", "Pagamento", "Datas", "date", ["NONE"], filterable=False),
             "dias_atraso": _f("dias_atraso", "Dias Atraso", "Status", "integer", ["NONE"]),
@@ -394,7 +626,7 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "fornecedor_cnpj": _f("fornecedor_cnpj", "CNPJ / CPF", "Fornecedor", "code", ["NONE", "FORNECEDOR"]),
             "despesa_nome": _f("despesa_nome", "Tipo Despesa", "Classificação", "text", ["NONE"]),
             "observacao": _f("observacao", "Observação", "Título", "text", ["NONE"]),
-            "status_titulo": _f("status_titulo", "Situação (ABERTO/VENCIDO/PAGO)", "Status", "text", ["NONE"], align="center"),
+            "status_titulo": _f("status_titulo", "Situação (ABERTO/VENCIDO/PAGO)", "Status", "text", ["NONE"], align="center", enum_options=STATUS_TITULO_OPTIONS),
             "data_emissao": _f("data_emissao", "Emissão", "Datas", "date", ["NONE"], filterable=False),
             "data_vencimento": _f("data_vencimento", "Vencimento", "Datas", "date", ["NONE"], filterable=False),
             "data_pagamento": _f("data_pagamento", "Pagamento", "Datas", "date", ["NONE"], filterable=False),
@@ -418,12 +650,12 @@ DEFAULT_COLUMNS_BY_GROUP = DATASETS["estoque_produtos"]["default_columns_by_grou
 
 FILTER_OPERATORS: List[Dict[str, Any]] = [
     {"id": "contains", "label": "Contém", "types": ["text", "code"]},
-    {"id": "eq", "label": "Igual a (=)", "types": ["text", "code", "integer", "currency", "percent"]},
-    {"id": "neq", "label": "Diferente de (!=)", "types": ["text", "code", "integer", "currency", "percent"]},
-    {"id": "gt", "label": "Maior que (>)", "types": ["integer", "currency", "percent"]},
-    {"id": "gte", "label": "Maior ou igual (>=)", "types": ["integer", "currency", "percent"]},
-    {"id": "lt", "label": "Menor que (<)", "types": ["integer", "currency", "percent"]},
-    {"id": "lte", "label": "Menor ou igual (<=)", "types": ["integer", "currency", "percent"]},
+    {"id": "eq", "label": "Igual a (=)", "types": ["text", "code", "integer", "decimal", "currency", "percent"]},
+    {"id": "neq", "label": "Diferente de (!=)", "types": ["text", "code", "integer", "decimal", "currency", "percent"]},
+    {"id": "gt", "label": "Maior que (>)", "types": ["integer", "decimal", "currency", "percent"]},
+    {"id": "gte", "label": "Maior ou igual (>=)", "types": ["integer", "decimal", "currency", "percent"]},
+    {"id": "lt", "label": "Menor que (<)", "types": ["integer", "decimal", "currency", "percent"]},
+    {"id": "lte", "label": "Menor ou igual (<=)", "types": ["integer", "decimal", "currency", "percent"]},
 ]
 
 
@@ -451,8 +683,8 @@ def get_system_presets() -> List[Dict[str, Any]]:
         },
         {
             "code": "vendas_30d_editora",
-            "name": "Vendas por Editora (Últimos 30 dias)",
-            "description": "Faturamento líquido, exemplares vendidos e desconto médio por editora nos últimos 30 dias.",
+            "name": "Vendas Confiáveis por Editora (Últimos 30 dias)",
+            "description": "Faturamento líquido por editora considerando apenas notas SVENDA que geraram financeiro (Contas a Receber).",
             "spec": {
                 "dataset_id": "vendas_faturamento",
                 "group_by": "EDITORA",
@@ -460,8 +692,50 @@ def get_system_presets() -> List[Dict[str, Any]]:
                 "date_from": d30_from,
                 "date_to": d30_to,
                 "columns": ["editora", "qtd_skus", "qtd_vendida", "qtd_nfs", "valor_bruto", "valor_liquido", "desconto_pct"],
-                "filters": [],
+                "filters": [
+                    {"field": "identificador_fiscal", "operator": "eq", "value": "SVENDA"},
+                    {"field": "gerou_financeiro", "operator": "eq", "value": "SIM"},
+                ],
                 "sort_by": "valor_liquido",
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+        },
+        {
+            "code": "notas_fiscais_emitidas_recebidas",
+            "name": "Notas Fiscais Emitidas & Recebidas (Últimos 30 dias)",
+            "description": "Lista completa de notas emitidas e recebidas com operação fiscal, se gerou financeiro, volume e clique para abrir itens.",
+            "spec": {
+                "dataset_id": "notas_fiscais",
+                "group_by": "NONE",
+                "branch_ids": [],
+                "date_from": d30_from,
+                "date_to": d30_to,
+                "columns": ["tipo_nota", "data_emissao", "nro_nf", "serie", "filial_nome", "tipo_parceiro", "parceiro_nome", "operacao_fiscal", "gerou_financeiro", "volume_nf", "qtd_exemplares", "valor_liquido"],
+                "filters": [{"field": "situacao_nf", "operator": "eq", "value": "ATIVA"}],
+                "sort_by": "data_emissao",
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+        },
+        {
+            "code": "notas_compras_com_financeiro",
+            "name": "Notas de Compra com Financeiro (ECOMPRA — 30 dias)",
+            "description": "Notas fiscais recebidas de compra (ECOMPRA) que efetivamente geraram Contas a Pagar, com volumes e valor líquido.",
+            "spec": {
+                "dataset_id": "notas_fiscais",
+                "group_by": "NONE",
+                "branch_ids": [],
+                "date_from": d30_from,
+                "date_to": d30_to,
+                "columns": ["data_emissao", "data_recepcao", "nro_nf", "filial_nome", "parceiro_nome", "operacao_fiscal", "gerou_financeiro", "volume_nf", "qtd_exemplares", "valor_liquido"],
+                "filters": [
+                    {"field": "situacao_nf", "operator": "eq", "value": "ATIVA"},
+                    {"field": "tipo_nota", "operator": "eq", "value": "RECEBIDA"},
+                    {"field": "identificador_fiscal", "operator": "eq", "value": "ECOMPRA"},
+                    {"field": "gerou_financeiro", "operator": "eq", "value": "SIM"},
+                ],
+                "sort_by": "data_emissao",
                 "sort_dir": "DESC",
                 "limit": 100,
             },
@@ -697,22 +971,33 @@ def _norm_text(s: str) -> str:
 
 
 def _detect_dataset_from_text(txt: str, fallback: str) -> str:
-    # 1. Financeiro a pagar (fornecedor / pagar)
+    # 1. Notas Fiscais (emitidas, recebidas, volume, parâmetros fiscais, compras, doações, nº da nota, itens da nota)
+    if any(k in txt for k in (
+        "nota fiscal", "notas fiscais", "notas emitidas", "notas recebidas",
+        "nota emitida", "nota recebida", "emitidas e recebidas",
+        "volume da nota", "volumes da nota", "itens da nota", "numero da nota",
+        "gerou contas a receber", "gerou contas a pagar", "gerou financeiro",
+        "sdoacao", "edoacao", "sconsig", "econsig", "ecompra", "sdevolu", "edevolu",
+        "notas de compra", "compras do mes", "compras de ", "relatorio de compras",
+        "parametros fiscais", "parametro fiscal",
+    )) or re.search(r"\b(?:nf|nota)\s*(?:n[oº°]?\.?\s*)?\d{2,10}\b", txt):
+        return "notas_fiscais"
+    # 2. Financeiro a pagar (fornecedor / pagar)
     if any(k in txt for k in ("contas a pagar", "a pagar", "precisamos pagar", "temos que pagar", "devemos pagar", "boletos a pagar", "pagar para", "pagar ao fornecedor", "pagar fornecedor")):
         return "financeiro_pagar"
-    # 2. Financeiro a receber (cliente devendo / inadimplência / receber)
+    # 3. Financeiro a receber (cliente devendo / inadimplência / receber)
     if any(k in txt for k in ("contas a receber", "a receber", "esta devendo", "estao devendo", "devendo", "inadimplen", "divida", "saldo devedor", "titulos em aberto", "boletos em aberto", "financeiro do cliente", "receber do cliente")):
         return "financeiro_receber"
-    # 3. Vendas
-    if any(k in txt for k in ("venda", "vendas", "faturamento", "faturado", "vendidos", "mais vendidos", "ranking de vendas", "notas fiscais de venda")):
+    # 4. Vendas (ou SVENDA)
+    if any(k in txt for k in ("venda", "vendas", "svenda", "faturamento", "faturado", "vendidos", "mais vendidos", "ranking de vendas")):
         return "vendas_faturamento"
-    # 4. Fornecedores
+    # 5. Fornecedores
     if any(k in txt for k in ("fornecedor", "fornecedores")):
         return "fornecedores_cadastro"
-    # 5. Clientes / CNPJs
+    # 6. Clientes / CNPJs
     if any(k in txt for k in ("cnpj", "cnpjs", "clientes cadastrados", "cadastro de clientes", "lista de clientes", "cpf", "cadastros de clientes")):
         return "clientes_cnpj"
-    # 6. Estoque / Produtos
+    # 7. Estoque / Produtos
     if any(k in txt for k in ("estoque", "isbn", "preco de capa", "custo medio", "saldo", "cadastros ativos", "produtos", "livros", "acervo")):
         return "estoque_produtos"
     return fallback
@@ -891,12 +1176,13 @@ def _parse_local_report_intent(
     """
     txt = _norm_text(message)
 
-    # Aviso transparente caso o usuário peça contrato de consignação
-    if "consignacao" in txt and any(k in txt for k in ("contrato", "acerto", "cliente", "fornecedor")):
+    # Aviso transparente apenas quando o usuário pede SALDO DE CONTRATO de consignação
+    # (Remessa SCONSIG/ECONSIG e Acerto de Consignação em Notas Fiscais já são 100% homologados!)
+    if "consignacao" in txt and any(k in txt for k in ("contrato", "saldo de consignacao", "saldo em consignacao", "em poder do cliente")):
         return (
             current_spec,
             answered_steps,
-            "Os relatórios de saldo/acerto por Contrato de Consignação ainda estão em fase de homologação direta no banco do Horus para garantir 100% de precisão. Enquanto isso, você já pode montar relatórios de Estoque, Vendas, Fornecedores, Clientes/CNPJs, Contas a Receber e Contas a Pagar.",
+            "O relatório de saldo aberto por Contrato de Consignação ainda está em homologação dedicada. Porém, você já pode consultar Notas de Remessa de Consignação (SCONSIG/ECONSIG) e Acertos de Consignação (SVENDA/ECOMPRA) tanto em Vendas quanto no módulo Notas Fiscais!",
         )
 
     detected_ds = _detect_dataset_from_text(txt, current_spec.dataset_id)
@@ -1004,6 +1290,11 @@ def _parse_local_report_intent(
             spec.columns = list(ds_meta["default_columns_by_group"]["FILIAL"])
             steps.append("grouping")
             notes.append("agrupado por Filial")
+        elif any(k in txt for k in ("por operacao", "por parametro fiscal", "operacao fiscal")):
+            spec.group_by = "OPERACAO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["OPERACAO"])
+            steps.append("grouping")
+            notes.append("agrupado por Operação Fiscal")
         elif any(k in txt for k in ("nota a nota", "analitico", "detalhado", "por nf")):
             spec.group_by = "NONE"
             spec.columns = list(ds_meta["default_columns_by_group"]["NONE"])
@@ -1014,6 +1305,39 @@ def _parse_local_report_intent(
             spec.columns = list(ds_meta["default_columns_by_group"]["ITEM"])
             steps.append("grouping")
             notes.append("ranking por Produto")
+
+        # Classificação Fiscal explícita (PARAMETROS_FISCAIS + Financeiro)
+        if any(k in txt for k in ("acerto de consignacao", "acerto consignacao")):
+            spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")]
+            spec.filters.append(ReportFilter(field="operacao_fiscal", operator="eq", value="ACERTO CONSIGNAÇÃO (VENDA)"))
+            spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            steps.append("fiscal_scope")
+            notes.append("Acerto de Consignação (Venda c/ Financeiro)")
+        elif any(k in txt for k in ("remessa de consignacao", "remessa consignacao", "sconsig")):
+            spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")]
+            spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SCONSIG"))
+            steps.append("fiscal_scope")
+            notes.append("Remessa de Consignação (SCONSIG)")
+        elif any(k in txt for k in ("sdoacao", "doacao", "doacoes")):
+            spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")]
+            spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SDOACAO"))
+            steps.append("fiscal_scope")
+            notes.append("Doação de Saída (SDOACAO)")
+        elif any(k in txt for k in ("sem financeiro", "nao gerou financeiro")):
+            spec.filters = [f for f in spec.filters if f.field != "gerou_financeiro"]
+            spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="NÃO"))
+            steps.append("fiscal_scope")
+            notes.append("sem financeiro")
+        elif any(k in txt for k in ("com e sem financeiro", "todas as svenda", "todas svenda")):
+            spec.filters = [f for f in spec.filters if f.field != "gerou_financeiro"]
+            steps.append("fiscal_scope")
+            notes.append("todas as SVENDA (com e sem financeiro)")
+        elif any(k in txt for k in ("so venda normal", "somente venda normal", "apenas venda normal")):
+            spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")]
+            spec.filters.append(ReportFilter(field="operacao_fiscal", operator="eq", value="VENDA"))
+            spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            steps.append("fiscal_scope")
+            notes.append("somente Venda Normal c/ Financeiro")
 
         # Filtros explícitos de editora / cliente / ISBN em Vendas
         m_ed_v = re.search(r"(?:da\s+|de\s+)?editora\s+([a-z0-9\s&\-\.]{2,40})", txt)
@@ -1037,6 +1361,160 @@ def _parse_local_report_intent(
             spec.filters = [f for f in spec.filters if f.field != "isbn"]
             spec.filters.append(ReportFilter(field="isbn", operator="eq", value=m_isbn_v.group(1)))
             notes.append(f"ISBN {m_isbn_v.group(1)}")
+
+    elif spec.dataset_id == "notas_fiscais":
+        # Direção (Emitidas / Recebidas / Ambas)
+        if any(k in txt for k in ("emitidas e recebidas", "recebidas e emitidas", "ambas")):
+            spec.filters = [f for f in spec.filters if f.field != "tipo_nota"]
+            steps.append("invoice_direction")
+            notes.append("Emitidas e Recebidas")
+        elif any(k in txt for k in ("emitida", "emitidas", "saida", "saidas")):
+            spec.filters = [f for f in spec.filters if f.field != "tipo_nota"]
+            spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value="EMITIDA"))
+            steps.append("invoice_direction")
+            notes.append("Notas Emitidas")
+        elif any(k in txt for k in ("recebida", "recebidas", "entrada", "entradas", "compra", "compras")):
+            spec.filters = [f for f in spec.filters if f.field != "tipo_nota"]
+            spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value="RECEBIDA"))
+            steps.append("invoice_direction")
+            notes.append("Notas Recebidas")
+
+        # Identificador / Operação Fiscal (PARAMETROS_FISCAIS)
+        explicit_id_map = [
+            ("svenda", "SVENDA", "EMITIDA"),
+            ("sconsig", "SCONSIG", "EMITIDA"),
+            ("sdoacao", "SDOACAO", "EMITIDA"),
+            ("sdevolu", "SDEVOLU", "EMITIDA"),
+            ("sdevsim", "SDEVSIM", "EMITIDA"),
+            ("sexposi", "SEXPOSI", "EMITIDA"),
+            ("stransf", "STRANSF", "EMITIDA"),
+            ("ecompra", "ECOMPRA", "RECEBIDA"),
+            ("econsig", "ECONSIG", "RECEBIDA"),
+            ("edoacao", "EDOACAO", "RECEBIDA"),
+            ("edevolu", "EDEVOLU", "RECEBIDA"),
+            ("edevsim", "EDEVSIM", "RECEBIDA"),
+        ]
+        matched_op = False
+        for kw, code, dir_val in explicit_id_map:
+            if re.search(rf"\b{kw}\b", txt):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "tipo_nota")]
+                spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value=dir_val))
+                spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value=code))
+                if code in ("SVENDA", "ECOMPRA") and "sem financeiro" not in txt:
+                    spec.filters = [f for f in spec.filters if f.field != "gerou_financeiro"]
+                    spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+                steps.extend(["invoice_direction", "invoice_operation"])
+                notes.append(f"identificador {code}")
+                matched_op = True
+                break
+
+        if not matched_op:
+            if any(k in txt for k in ("acerto de consignacao", "acerto consignacao")):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal")]
+                spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="ACERTO CONSIGNAÇÃO"))
+                if "sem financeiro" not in txt:
+                    spec.filters = [f for f in spec.filters if f.field != "gerou_financeiro"]
+                    spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+                steps.append("invoice_operation")
+                notes.append("Acerto de Consignação")
+            elif any(k in txt for k in ("remessa de consignacao", "remessa consignacao", "consignacao")):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal")]
+                spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="CONSIGNAÇÃO"))
+                steps.append("invoice_operation")
+                notes.append("Consignação")
+            elif any(k in txt for k in ("doacao", "doacoes")):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal")]
+                spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="DOAÇÃO"))
+                steps.append("invoice_operation")
+                notes.append("Doações")
+            elif any(k in txt for k in ("devolucao", "devolucoes")):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal")]
+                spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="DEVOLUÇÃO"))
+                steps.append("invoice_operation")
+                notes.append("Devoluções")
+            elif any(k in txt for k in ("compra", "compras")):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")]
+                spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="ECOMPRA"))
+                if "sem financeiro" not in txt:
+                    spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+                steps.append("invoice_operation")
+                notes.append("Compras c/ Financeiro (ECOMPRA)")
+            elif any(k in txt for k in ("venda", "vendas")):
+                spec.filters = [f for f in spec.filters if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")]
+                spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SVENDA"))
+                if "sem financeiro" not in txt:
+                    spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+                steps.append("invoice_operation")
+                notes.append("Vendas c/ Financeiro (SVENDA)")
+
+        # Financeiro explícito
+        if any(k in txt for k in ("nao gerou financeiro", "sem financeiro", "nao gerou contas")):
+            spec.filters = [f for f in spec.filters if f.field != "gerou_financeiro"]
+            spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="NÃO"))
+            notes.append("sem financeiro")
+        elif any(k in txt for k in ("gerou financeiro", "gerou contas a receber", "gerou contas a pagar", "com financeiro")):
+            spec.filters = [f for f in spec.filters if f.field != "gerou_financeiro"]
+            spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            notes.append("gerou financeiro")
+
+        # Canceladas
+        if any(k in txt for k in ("cancelada", "canceladas")):
+            spec.filters = [f for f in spec.filters if f.field != "situacao_nf"]
+            spec.filters.append(ReportFilter(field="situacao_nf", operator="eq", value="CANCELADA"))
+            notes.append("somente canceladas")
+
+        # Número da nota explícito
+        m_nf = re.search(r"\b(?:nf|nota(?:\s+fiscal)?|numero(?:\s+da\s+nota)?)\s*(?:n[oº°]?\.?\s*)?(\d{2,10})\b", txt)
+        if m_nf:
+            nf_num = m_nf.group(1)
+            spec.filters = [f for f in spec.filters if f.field != "nro_nf"]
+            spec.filters.append(ReportFilter(field="nro_nf", operator="eq", value=nf_num))
+            steps.extend(["invoice_search", "grouping"])
+            notes.append(f"NF nº {nf_num}")
+
+        # Cliente / Fornecedor
+        m_cli_nf = re.search(r"(?:do\s+|de\s+|para\s+)?cliente\s+([a-z0-9\s&\-\.]{2,40})", txt)
+        if m_cli_nf:
+            raw_p = re.split(r"\b(?:com|por|agrupado|da filial|na filial|filial|no mes|mes|em|de 20|entre|emitida|emitidas|recebida|recebidas)\b", m_cli_nf.group(1).strip())[0].strip()
+            if raw_p and raw_p not in ("s", "todos", "especifico", "x"):
+                spec.filters = [f for f in spec.filters if f.field not in ("tipo_parceiro", "parceiro_nome")]
+                spec.filters.append(ReportFilter(field="tipo_parceiro", operator="eq", value="CLIENTE"))
+                spec.filters.append(ReportFilter(field="parceiro_nome", operator="contains", value=raw_p.upper()))
+                steps.append("invoice_search")
+                notes.append(f"cliente '{raw_p.upper()}'")
+        else:
+            m_forn_nf = re.search(r"(?:do\s+|de\s+)?fornecedor\s+([a-z0-9\s&\-\.]{2,40})", txt)
+            if m_forn_nf:
+                raw_p = re.split(r"\b(?:com|por|agrupado|da filial|na filial|filial|no mes|mes|em|de 20|entre|emitida|emitidas|recebida|recebidas)\b", m_forn_nf.group(1).strip())[0].strip()
+                if raw_p and raw_p not in ("es", "todos", "especifico", "x"):
+                    spec.filters = [f for f in spec.filters if f.field not in ("tipo_parceiro", "parceiro_nome")]
+                    spec.filters.append(ReportFilter(field="tipo_parceiro", operator="eq", value="FORNECEDOR"))
+                    spec.filters.append(ReportFilter(field="parceiro_nome", operator="contains", value=raw_p.upper()))
+                    steps.append("invoice_search")
+                    notes.append(f"fornecedor '{raw_p.upper()}'")
+
+        # Agrupamento em Notas Fiscais
+        if any(k in txt for k in ("por operacao", "por parametro", "resumo operacao")):
+            spec.group_by = "OPERACAO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["OPERACAO"])
+            steps.append("grouping")
+            notes.append("agrupado por Operação Fiscal")
+        elif any(k in txt for k in ("por cliente", "por fornecedor", "por parceiro", "clientes com notas", "fornecedores com notas")):
+            spec.group_by = "PARCEIRO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["PARCEIRO"])
+            if "clientes com notas" in txt or "por cliente" in txt:
+                spec.filters = [f for f in spec.filters if f.field != "tipo_parceiro"]
+                spec.filters.append(ReportFilter(field="tipo_parceiro", operator="eq", value="CLIENTE"))
+            elif "fornecedores com notas" in txt or "por fornecedor" in txt:
+                spec.filters = [f for f in spec.filters if f.field != "tipo_parceiro"]
+                spec.filters.append(ReportFilter(field="tipo_parceiro", operator="eq", value="FORNECEDOR"))
+            steps.append("grouping")
+            notes.append("agrupado por Parceiro")
+        elif any(k in txt for k in ("por filial", "entre filiais")):
+            spec.group_by = "FILIAL"
+            spec.columns = list(ds_meta["default_columns_by_group"]["FILIAL"])
+            steps.append("grouping")
+            notes.append("agrupado por Filial")
 
     elif spec.dataset_id == "clientes_cnpj":
         if any(k in txt for k in ("filial", "filiais", "da empresa", "minhas filiais")) and "cliente" not in txt:
@@ -1208,6 +1686,23 @@ def build_next_guided_question(
                 },
                 False,
             )
+        if "fiscal_scope" not in answered_steps:
+            return (
+                {
+                    "step": "fiscal_scope",
+                    "question": "Qual tipo de operação fiscal (Parâmetro Fiscal) você deseja considerar?",
+                    "helper": "Por padrão, Vendas considera apenas notas com identificador SVENDA que geraram financeiro (Contas a Receber), evitando misturar remessas ou doações.",
+                    "options": [
+                        {"id": "fiscal_scope:VENDA_FIN", "label": "Vendas com Financeiro (SVENDA — Venda + Acerto Consig.)", "badge": "Recomendado", "step": "fiscal_scope", "value": "VENDA_FIN"},
+                        {"id": "fiscal_scope:VENDA_NORMAL_FIN", "label": "Somente Venda Normal c/ Financeiro (exclui Acerto Consig.)", "step": "fiscal_scope", "value": "VENDA_NORMAL_FIN"},
+                        {"id": "fiscal_scope:ACERTO_CONSIG_FIN", "label": "Somente Acerto de Consignação — Venda c/ Financeiro", "step": "fiscal_scope", "value": "ACERTO_CONSIG_FIN"},
+                        {"id": "fiscal_scope:SVENDA_ALL", "label": "Todas as SVENDA (com e sem financeiro)", "step": "fiscal_scope", "value": "SVENDA_ALL"},
+                        {"id": "fiscal_scope:SCONSIG", "label": "Remessa de Consignação (SCONSIG)", "step": "fiscal_scope", "value": "SCONSIG"},
+                        {"id": "fiscal_scope:SDOACAO", "label": "Doações de Saída (SDOACAO)", "step": "fiscal_scope", "value": "SDOACAO"},
+                    ],
+                },
+                False,
+            )
         if "grouping" not in answered_steps:
             return (
                 {
@@ -1217,8 +1712,91 @@ def build_next_guided_question(
                         {"id": "grouping:ITEM", "label": "Por Produto (Ranking ISBN)", "step": "grouping", "value": "ITEM"},
                         {"id": "grouping:EDITORA", "label": "Por Editora", "step": "grouping", "value": "EDITORA"},
                         {"id": "grouping:CLIENTE", "label": "Por Cliente", "step": "grouping", "value": "CLIENTE"},
+                        {"id": "grouping:OPERACAO", "label": "Por Operação Fiscal (Venda x Acerto x Remessa)", "step": "grouping", "value": "OPERACAO"},
                         {"id": "grouping:FILIAL", "label": "Por Filial", "step": "grouping", "value": "FILIAL"},
                         {"id": "grouping:NONE", "label": "Analítico (Nota a Nota / Item)", "step": "grouping", "value": "NONE"},
+                    ],
+                },
+                False,
+            )
+
+    elif spec.dataset_id == "notas_fiscais":
+        if "invoice_direction" not in answered_steps:
+            return (
+                {
+                    "step": "invoice_direction",
+                    "question": "Quais notas fiscais você deseja consultar?",
+                    "helper": "Você pode ver notas emitidas (saídas), notas recebidas (entradas) ou ambas na mesma planilha.",
+                    "options": [
+                        {"id": "invoice_direction:ALL", "label": "Ambas (Emitidas e Recebidas)", "badge": "Visão completa", "step": "invoice_direction", "value": "ALL"},
+                        {"id": "invoice_direction:EMITIDA", "label": "Somente Notas Emitidas (Saídas)", "step": "invoice_direction", "value": "EMITIDA"},
+                        {"id": "invoice_direction:RECEBIDA", "label": "Somente Notas Recebidas (Entradas)", "step": "invoice_direction", "value": "RECEBIDA"},
+                    ],
+                },
+                False,
+            )
+        if "date_range" not in answered_steps:
+            return (
+                {
+                    "step": "date_range",
+                    "question": "Qual período de emissão das notas fiscais você deseja consultar?",
+                    "helper": "Escolha um atalho, selecione as datas exatas abaixo ou digite o mês desejado (ex.: 'novembro de 2026').",
+                    "allow_date_range_input": True,
+                    "options": [
+                        {"id": "date_range:7", "label": "Últimos 7 dias", "step": "date_range", "value": "7"},
+                        {"id": "date_range:30", "label": "Últimos 30 dias", "badge": "Recomendado", "step": "date_range", "value": "30"},
+                        {"id": "date_range:MONTH", "label": "Mês Atual", "step": "date_range", "value": "MONTH"},
+                        {"id": "date_range:LAST_MONTH", "label": "Mês Passado", "step": "date_range", "value": "LAST_MONTH"},
+                        {"id": "date_range:90", "label": "Últimos 90 dias", "step": "date_range", "value": "90"},
+                    ],
+                },
+                False,
+            )
+        if "invoice_operation" not in answered_steps:
+            return (
+                {
+                    "step": "invoice_operation",
+                    "question": "Deseja filtrar por operação fiscal (Parâmetro Fiscal) e financeiro?",
+                    "helper": "Vendas e Compras com Financeiro filtram exatamente as notas que geraram Contas a Receber / Contas a Pagar.",
+                    "options": [
+                        {"id": "invoice_operation:ALL", "label": "Todas as Operações Fiscais", "step": "invoice_operation", "value": "ALL"},
+                        {"id": "invoice_operation:VENDA_FIN", "label": "Vendas c/ Financeiro (SVENDA + Gerou CR)", "badge": "Confiável", "step": "invoice_operation", "value": "VENDA_FIN"},
+                        {"id": "invoice_operation:COMPRA_FIN", "label": "Compras c/ Financeiro (ECOMPRA + Gerou CP)", "badge": "Confiável", "step": "invoice_operation", "value": "COMPRA_FIN"},
+                        {"id": "invoice_operation:REMESSA_CONSIG", "label": "Remessa / Entrada de Consignação (SCONSIG / ECONSIG)", "step": "invoice_operation", "value": "REMESSA_CONSIG"},
+                        {"id": "invoice_operation:ACERTO_CONSIG", "label": "Acerto de Consignação (Venda / Compra)", "step": "invoice_operation", "value": "ACERTO_CONSIG"},
+                        {"id": "invoice_operation:DOACAO", "label": "Doações (SDOACAO / EDOACAO)", "step": "invoice_operation", "value": "DOACAO"},
+                        {"id": "invoice_operation:DEVOLUCAO", "label": "Devoluções (Venda, Compra e Consignação)", "step": "invoice_operation", "value": "DEVOLUCAO"},
+                    ],
+                },
+                False,
+            )
+        if "invoice_search" not in answered_steps and not any(f.field in ("nro_nf", "parceiro_nome") for f in spec.filters):
+            return (
+                {
+                    "step": "invoice_search",
+                    "question": "Deseja filtrar por um Nº de Nota Fiscal, Cliente ou Fornecedor específico?",
+                    "helper": "Digite apenas números para buscar pelo Nº da Nota, ou o nome/razão social do Cliente ou Fornecedor.",
+                    "allow_text_input": True,
+                    "text_placeholder": "Ex.: 45890 ou nome do cliente / fornecedor...",
+                    "options": [
+                        {"id": "invoice_search:ALL", "label": "Todas as notas do período", "step": "invoice_search", "value": "ALL"},
+                        {"id": "invoice_search:ONLY_CLIENTES", "label": "Somente Notas de Clientes (Emitidas e Recebidas)", "step": "invoice_search", "value": "ONLY_CLIENTES"},
+                        {"id": "invoice_search:ONLY_FORNECEDORES", "label": "Somente Notas de Fornecedores (Emitidas e Recebidas)", "step": "invoice_search", "value": "ONLY_FORNECEDORES"},
+                    ],
+                },
+                False,
+            )
+        if "grouping" not in answered_steps:
+            return (
+                {
+                    "step": "grouping",
+                    "question": "Como você prefere visualizar as notas fiscais na planilha?",
+                    "helper": "Na Lista de Notas você pode clicar em qualquer linha para abrir os volumes, títulos financeiros e itens da nota.",
+                    "options": [
+                        {"id": "grouping:NONE", "label": "Lista de Notas Fiscais (Clique para ver Itens & Financeiro)", "badge": "Recomendado", "step": "grouping", "value": "NONE"},
+                        {"id": "grouping:OPERACAO", "label": "Resumo por Operação Fiscal (SVENDA / ECOMPRA / SCONSIG...)", "step": "grouping", "value": "OPERACAO"},
+                        {"id": "grouping:PARCEIRO", "label": "Resumo por Cliente / Fornecedor (Emitidas x Recebidas)", "step": "grouping", "value": "PARCEIRO"},
+                        {"id": "grouping:FILIAL", "label": "Resumo por Filial", "step": "grouping", "value": "FILIAL"},
                     ],
                 },
                 False,
@@ -1413,6 +1991,104 @@ def apply_quick_answer(
             new_spec.filters.append(ReportFilter(field="editora", operator="contains", value=ed_val))
             ack = f"Filtro de editora aplicado: '{ed_val}'."
 
+    elif step == "fiscal_scope":
+        new_spec.filters = [
+            f for f in new_spec.filters
+            if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")
+        ]
+        if value == "VENDA_FIN":
+            new_spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SVENDA"))
+            new_spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            ack = "Filtro fiscal aplicado: Vendas com Financeiro (SVENDA — Venda Normal + Acerto de Consignação)."
+        elif value == "VENDA_NORMAL_FIN":
+            new_spec.filters.append(ReportFilter(field="operacao_fiscal", operator="eq", value="VENDA"))
+            new_spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            ack = "Filtro fiscal aplicado: Somente Venda Normal com Financeiro (sem Acerto de Consignação)."
+        elif value == "ACERTO_CONSIG_FIN":
+            new_spec.filters.append(ReportFilter(field="operacao_fiscal", operator="eq", value="ACERTO CONSIGNAÇÃO (VENDA)"))
+            new_spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            ack = "Filtro fiscal aplicado: Somente Acerto de Consignação (Venda com Financeiro)."
+        elif value == "SVENDA_ALL":
+            new_spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SVENDA"))
+            ack = "Filtro fiscal aplicado: Todas as notas SVENDA (incluindo com e sem financeiro)."
+        elif value == "SCONSIG":
+            new_spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SCONSIG"))
+            ack = "Filtro fiscal aplicado: Remessa de Consignação (SCONSIG)."
+        elif value == "SDOACAO":
+            new_spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SDOACAO"))
+            ack = "Filtro fiscal aplicado: Doações de Saída (SDOACAO)."
+        else:
+            ack = "Escopo fiscal atualizado."
+
+    elif step == "invoice_direction":
+        new_spec.filters = [f for f in new_spec.filters if f.field != "tipo_nota"]
+        if value == "EMITIDA":
+            new_spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value="EMITIDA"))
+            ack = "Definido: somente Notas Fiscais Emitidas (Saídas)."
+        elif value == "RECEBIDA":
+            new_spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value="RECEBIDA"))
+            ack = "Definido: somente Notas Fiscais Recebidas (Entradas)."
+        else:
+            ack = "Definido: Notas Emitidas e Recebidas na mesma consulta."
+
+    elif step == "invoice_operation":
+        new_spec.filters = [
+            f for f in new_spec.filters
+            if f.field not in ("identificador_fiscal", "operacao_fiscal", "gerou_financeiro")
+        ]
+        if value == "VENDA_FIN":
+            new_spec.filters = [f for f in new_spec.filters if f.field != "tipo_nota"]
+            new_spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value="EMITIDA"))
+            new_spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="SVENDA"))
+            new_spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            ack = "Filtro aplicado: Notas de Venda (SVENDA) que geraram Contas a Receber."
+        elif value == "COMPRA_FIN":
+            new_spec.filters = [f for f in new_spec.filters if f.field != "tipo_nota"]
+            new_spec.filters.append(ReportFilter(field="tipo_nota", operator="eq", value="RECEBIDA"))
+            new_spec.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="ECOMPRA"))
+            new_spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            ack = "Filtro aplicado: Notas de Compra (ECOMPRA) que geraram Contas a Pagar."
+        elif value == "REMESSA_CONSIG":
+            new_spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="CONSIGNAÇÃO"))
+            ack = "Filtro aplicado: Notas de Consignação (Remessa / Entrada)."
+        elif value == "ACERTO_CONSIG":
+            new_spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="ACERTO CONSIGNAÇÃO"))
+            new_spec.filters.append(ReportFilter(field="gerou_financeiro", operator="eq", value="SIM"))
+            ack = "Filtro aplicado: Notas de Acerto de Consignação (Venda / Compra com financeiro)."
+        elif value == "DOACAO":
+            new_spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="DOAÇÃO"))
+            ack = "Filtro aplicado: Notas de Doação (SDOACAO / EDOACAO)."
+        elif value == "DEVOLUCAO":
+            new_spec.filters.append(ReportFilter(field="operacao_fiscal", operator="contains", value="DEVOLUÇÃO"))
+            ack = "Filtro aplicado: Notas de Devolução."
+        else:
+            ack = "Certo! Considerando todas as operações fiscais do período."
+
+    elif step == "invoice_search":
+        raw_v = str(value or "").strip()
+        if raw_v == "ALL" or not raw_v:
+            new_spec.filters = [f for f in new_spec.filters if f.field not in ("nro_nf", "parceiro_nome", "tipo_parceiro")]
+            ack = "Considerando todas as notas do período."
+        elif raw_v == "ONLY_CLIENTES":
+            new_spec.filters = [f for f in new_spec.filters if f.field != "tipo_parceiro"]
+            new_spec.filters.append(ReportFilter(field="tipo_parceiro", operator="eq", value="CLIENTE"))
+            ack = "Filtrado: somente notas vinculadas a Clientes (Emitidas e Recebidas)."
+        elif raw_v == "ONLY_FORNECEDORES":
+            new_spec.filters = [f for f in new_spec.filters if f.field != "tipo_parceiro"]
+            new_spec.filters.append(ReportFilter(field="tipo_parceiro", operator="eq", value="FORNECEDOR"))
+            ack = "Filtrado: somente notas vinculadas a Fornecedores (Emitidas e Recebidas)."
+        elif raw_v.isdigit():
+            new_spec.filters = [f for f in new_spec.filters if f.field != "nro_nf"]
+            new_spec.filters.append(ReportFilter(field="nro_nf", operator="eq", value=raw_v))
+            if "grouping" not in steps:
+                steps.append("grouping")
+            new_spec.group_by = "NONE"
+            ack = f"Filtrado pelo Nº de Nota Fiscal: {raw_v}."
+        else:
+            new_spec.filters = [f for f in new_spec.filters if f.field != "parceiro_nome"]
+            new_spec.filters.append(ReportFilter(field="parceiro_nome", operator="contains", value=raw_v.upper()))
+            ack = f"Filtrado por Cliente / Fornecedor contendo '{raw_v.upper()}'."
+
     elif step == "entity_filter":
         field_key = "cliente_nome" if new_spec.dataset_id == "financeiro_receber" else "fornecedor_nome"
         if value == "ALL" or not str(value or "").strip():
@@ -1458,15 +2134,16 @@ async def call_gemini_report_planner(
     system_instruction = (
         "Você é o assistente planejador de relatórios do Cronuz B2B para o ERP Horus. "
         "NUNCA escreva SQL. Retorne EXCLUSIVAMENTE um JSON válido.\n"
-        "Domínios disponíveis: estoque_produtos, vendas_faturamento, fornecedores_cadastro, clientes_cnpj, financeiro_receber, financeiro_pagar.\n"
+        "Domínios disponíveis: estoque_produtos, vendas_faturamento, notas_fiscais, fornecedores_cadastro, clientes_cnpj, financeiro_receber, financeiro_pagar.\n"
         "Regras:\n"
-        "1. Escolha o dataset_id mais adequado ao pedido do usuário.\n"
+        "1. Escolha o dataset_id mais adequado ao pedido do usuário. Use 'notas_fiscais' para notas emitidas/recebidas, compras, doações (SDOACAO/EDOACAO), volumes, número de nota, ou quando o usuário quiser ver se a nota gerou financeiro e clicar para ver itens.\n"
         "2. Use apenas colunas existentes no dataset_id escolhido e compatíveis com group_by.\n"
         "3. branch_ids deve conter IDs inteiros da lista available_branches, ou [] para todas.\n"
-        "4. Para financeiro_receber/financeiro_pagar, o campo status_titulo aceita 'ABERTO', 'VENCIDO' ou 'PAGO'.\n"
-        "5. Para clientes_cnpj, tipo_pessoa aceita 'PJ' ou 'PF', situacao aceita 'ATIVO' ou 'INATIVO'.\n"
-        "6. Se o usuário NÃO especificou filial (havendo >1 filial), NÃO inclua 'branches' em detected_steps.\n"
-        "7. Seja objetivo e amigável em assistant_reply (pt-BR, 1 a 2 frases, sem jargões técnicos).\n"
+        "4. Em vendas_faturamento e notas_fiscais, quando o usuário falar de VENDAS use identificador_fiscal='SVENDA' e gerou_financeiro='SIM'; quando falar de COMPRAS use tipo_nota='RECEBIDA', identificador_fiscal='ECOMPRA' e gerou_financeiro='SIM'. Para remessa de consignação use SCONSIG/ECONSIG; para doação SDOACAO/EDOACAO; para acerto de consignação use operacao_fiscal contendo 'ACERTO CONSIGNAÇÃO'.\n"
+        "5. Para financeiro_receber/financeiro_pagar, o campo status_titulo aceita 'ABERTO', 'VENCIDO' ou 'PAGO'.\n"
+        "6. Para clientes_cnpj, tipo_pessoa aceita 'PJ' ou 'PF', situacao aceita 'ATIVO' ou 'INATIVO'.\n"
+        "7. Se o usuário NÃO especificou filial (havendo >1 filial), NÃO inclua 'branches' em detected_steps.\n"
+        "8. Seja objetivo e amigável em assistant_reply (pt-BR, 1 a 2 frases, sem jargões técnicos).\n"
         "Formato JSON obrigatório:\n"
         "{\n"
         '  "dataset_id": string,\n'

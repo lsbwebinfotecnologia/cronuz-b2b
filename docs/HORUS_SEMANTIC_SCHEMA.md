@@ -1,4 +1,4 @@
-# Dicionário Semântico Oficial — Horus ERP (SQL Server) para Relatórios Dinâmicos (V2)
+# Dicionário Semântico Oficial — Horus ERP (SQL Server) para Relatórios Dinâmicos (V3)
 
 Fonte única da verdade para o módulo **Relatórios Dinâmicos Horus Direct** (`/horus-direct/relatorios-dinamicos`).
 
@@ -9,12 +9,13 @@ Fonte única da verdade para o módulo **Relatórios Dinâmicos Horus Direct** (
 
 ---
 
-## 1. Os 6 Domínios Homologados (V2)
+## 1. Os 7 Domínios Homologados (V3)
 
 | Domínio (`dataset_id`) | Objetivo | Tabelas Reais Horus (`WITH (NOLOCK)`) | Agrupamentos |
 |---|---|---|---|
 | `estoque_produtos` | Estoque multi-filial/local, preço de capa, custo médio, margem e valorização | `TABELA_SALDO_ITENS_GERAL`, `TABELA_SALDO_ITENS` (por `COD_LOCAL`), `ITENS_ESTOQUE_GERAL`, `EDITORA`, `TABELA_GENERO`, `ITENS_ESTPRECO_ATUAL` | `NONE`, `ITEM`, `EDITORA`, `FILIAL` |
-| `vendas_faturamento` | Vendas faturadas por período, produto, editora, cliente ou filial | `NF_MESTRE`, `NF_ITENS`, `ITENS_ESTOQUE_GERAL`, `EDITORA`, `CLIENTES` (exclui `SIT_NF IN ('C','CAN')`; usa `sales_cfops` SARGABLE) | `ITEM`, `EDITORA`, `CLIENTE`, `FILIAL`, `NONE` |
+| `vendas_faturamento` | Vendas confiáveis por período, filial, produto, editora, cliente ou operação fiscal (padrão: `SVENDA` + `gerou_financeiro = SIM`) | `NF_MESTRE`, `NF_ITENS`, `PARAMETROS_FISCAIS`, `LANCTOS_CRECEBER`, `ITENS_ESTOQUE_GERAL`, `EDITORA`, `CLIENTES` | `ITEM`, `EDITORA`, `CLIENTE`, `OPERACAO`, `FILIAL`, `NONE` |
+| `notas_fiscais` | Notas Fiscais Emitidas & Recebidas (período, operação fiscal, financeiro, volume, nº nota, cliente/fornecedor e clique para itens) | `NF_MESTRE`, `NF_ITENS`, `LANCTOS_CRECEBER`, `NF_ENTRADA`, `ITENS_NOTAS_FISCAIS`, `LANCTOS_CPAGAR_GERAL`, `PARAMETROS_FISCAIS`, `CLIENTES`, `FORNECEDORES_GERAL` | `NONE` (clicável), `OPERACAO`, `PARCEIRO`, `FILIAL` |
 | `fornecedores_cadastro` | Fornecedores cadastrados por filial, CNPJ, grupo, prazos e editoras vinculadas | `FORNECEDORES_GERAL`, `GRUPO_FORNECEDORES`, `EDITORAS_FORNEC` | `NONE`, `GRUPO`, `FILIAL` |
 | `clientes_cnpj` | Clientes PJ (CNPJ) / PF (CPF), cidade, UF, e-mail e CNPJs das filiais | `CLIENTES`, `ENDERECOS_CLIENTE`, `TABELA_UF`, `LOCALIDADES`, `FILIAL_GERAL` | `NONE`, `UF`, `FILIAIS_EMPRESA` |
 | `financeiro_receber` | Contas a Receber — títulos em aberto (`AB`), vencidos e pagos por cliente/filial | `LANCTOS_CRECEBER`, `CLIENTES`, `NF_MESTRE` (`OUTER APPLY`) | `CLIENTE`, `NONE`, `FILIAL` |
@@ -22,14 +23,39 @@ Fonte única da verdade para o módulo **Relatórios Dinâmicos Horus Direct** (
 
 ---
 
-## 2. Exportação de Grandes Volumes (Streaming de Baixa Memória)
+## 2. Classificação Fiscal Confiável (`PARAMETROS_FISCAIS` + Financeiro)
+
+- A tabela **`PARAMETROS_FISCAIS`** (`COD_EMPRESA`, `COD_FILIAL`, `COD_PARAM_FISCAL`) fornece o campo oficial **`IDENTIFICADOR`** (sempre normalizado via `RTRIM(LTRIM(...))`) e **`DESC_PARAM_FISCAL`**:
+  - **Saídas (`NF_MESTRE`)**:
+    - `SVENDA` → **Venda** ou **Acerto de Consignação (Venda)** (diferenciado via `DESC_PARAM_FISCAL LIKE '%CONSIG%' / '%ACERTO%'` ou CFOP `5113/5114/5115/6113/6114/6115`).
+    - `SCONSIG` → **Remessa de Consignação** (`5917/6917`).
+    - `SDOACAO` → **Doação (Saída)** (`5910/6910`).
+    - `SDEVOLU` → **Devolução de Consignação** (`5918/6918/5919/6919`).
+    - `SDEVSIM` → **Devolução de Compra** (`5202/6202/7202`).
+    - `SEXPOSI` / `STRANSF` / `SDIVERSOS` → Exposição, Transferência e Outras Saídas.
+  - **Entradas (`NF_ENTRADA`)**:
+    - `ECOMPRA` → **Compra** ou **Acerto de Consignação (Compra)** (diferenciado via `DESC_PARAM_FISCAL` ou CFOP `1113/1114/2113/2114`).
+    - `ECONSIG` → **Entrada de Consignação** (`1917/2917`).
+    - `EDOACAO` → **Doação (Entrada)** (`1910/2910`).
+    - `EDEVOLU` → **Devolução de Consignação** (`1918/2918/1919/2919`).
+    - `EDEVSIM` → **Devolução de Venda** (`1202/2202/3202`).
+    - `EDEVOEXP` / `ETRANSF` / `ESERVICO` / `EDIVERSOS` → Retorno Exposição, Transferência, Serviços e Outras Entradas.
+- **Verificação de Geração de Financeiro (`gerou_financeiro`)**:
+  - **Emitidas (`NF_MESTRE`)**: validado diretamente contra `LANCTOS_CRECEBER` (excluindo títulos cancelados).
+  - **Recebidas (`NF_ENTRADA`)**: validado diretamente contra `LANCTOS_CPAGAR_GERAL` via `COD_NF_ENTRADA` (excluindo títulos cancelados).
+- **Drill-Down da Nota Fiscal (`GET /horus-direct/reports/invoice-details`)**:
+  - Ao clicar em uma nota na planilha (`notas_fiscais` / `NONE`), retorna cabeçalho completo, volumes/peso, chave NFe, títulos financeiros gerados e lista completa de itens (`NF_ITENS` / `ITENS_NOTAS_FISCAIS` + `ITENS_ESTOQUE_GERAL` + `EDITORA`).
+
+---
+
+## 3. Exportação de Grandes Volumes (Streaming de Baixa Memória)
 
 - **Excel (`.xlsx` — `POST /horus-direct/reports/export-xlsx`)**: Leitura em chunks (`fetchmany(2000)`) via conexão SQL Server dedicada + `openpyxl write_only=True` gravado em arquivo temporário auto-removido após o download, suportando até **300.000 linhas** sem sobrecarregar a RAM do servidor.
 - **CSV Rápido Excel Brasil (`.csv` — `POST /horus-direct/reports/export-csv`)**: Streaming puro com UTF-8 BOM e separador `;`, **sem limite de linhas** (exporta 160.000+ registros em segundos com ~2 MB de RAM).
 
 ---
 
-## 3. Roadmap Futuro — Contratos de Consignação
+## 4. Roadmap Futuro — Contratos de Consignação
 
 > **Status: BLOQUEADO ATÉ ESTUDO DIRETO NO SQL SERVER DO HORUS.**
-> Relatórios de **Saldo por Contrato de Consignação (Cliente X ou Fornecedor X)**, **Sugestão de Acerto** e **Reposição de Consignação** só serão liberados após inspeção direta das tabelas reais de contrato no Horus e conferência linha a linha contra os relatórios nativos do ERP.
+> Relatórios de **Saldo Aberto por Contrato de Consignação (Cliente X ou Fornecedor X)** só serão liberados após inspeção dedicada das tabelas de contrato no Horus. Já as **Notas de Remessa (`SCONSIG`/`ECONSIG`)** e **Notas de Acerto de Consignação (`SVENDA`/`ECOMPRA`)** estão 100% homologadas nos domínios `vendas_faturamento` e `notas_fiscais`.

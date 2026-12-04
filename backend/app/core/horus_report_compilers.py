@@ -159,8 +159,10 @@ def _finalize_paginated_query(
     page_size: int,
     for_export: bool,
     export_limit: Optional[int],
+    extra_select_cols: Optional[List[str]] = None,
 ) -> Tuple[str, str]:
-    select_cols_sql = ", ".join(f"F.{col}" for col in clean_spec.columns)
+    all_cols = list(clean_spec.columns) + [c for c in (extra_select_cols or []) if c not in clean_spec.columns]
+    select_cols_sql = ", ".join(f"F.{col}" for col in all_cols)
     order_col = clean_spec.sort_by
     order_dir = "ASC" if clean_spec.sort_dir == "ASC" else "DESC"
     # SQL Server rejeita colunas duplicadas no ORDER BY ("Columns in the order by list must be unique.")
@@ -201,7 +203,7 @@ def _finalize_paginated_query(
         FROM FinalSet F
         WHERE {post_where_sql}
     )
-    SELECT {", ".join(clean_spec.columns)}
+    SELECT {", ".join(all_cols)}
     FROM Paged
     WHERE _rn > {offset} AND _rn <= {offset + page_size}
     ORDER BY _rn ASC
@@ -219,6 +221,82 @@ def _finalize_paginated_query(
     """
         pagination_mode = "OFFSET/FETCH (SQL Server Moderno)"
     return data_sql, pagination_mode
+
+
+# ── Helpers Fiscais Padronizados (PARAMETROS_FISCAIS + Fallback CFOP) ────────
+def _sql_clean_cfop(col_expr: str) -> str:
+    return f"REPLACE(REPLACE(REPLACE(RTRIM(LTRIM(ISNULL({col_expr}, ''))), '.', ''), ',', ''), ' ', '')"
+
+
+def _sql_identificador_saida_expr(cfop_col: str, pf_alias: str = "PF") -> str:
+    cf = _sql_clean_cfop(cfop_col)
+    return (
+        f"CAST(CASE "
+        f"WHEN RTRIM(LTRIM(ISNULL({pf_alias}.IDENTIFICADOR, ''))) <> '' "
+        f"THEN UPPER(RTRIM(LTRIM({pf_alias}.IDENTIFICADOR))) "
+        f"WHEN {cf} IN ('5101','5102','5103','5104','5107','5108','5113','5114','5115','5117','5118','5119','5120','5401','5403','5405','6101','6102','6103','6104','6107','6108','6113','6114','6115','6117','6118','6119','6120','6401','6403','6405','7101','7102') THEN N'SVENDA' "
+        f"WHEN {cf} IN ('5917','6917') THEN N'SCONSIG' "
+        f"WHEN {cf} IN ('5910','6910') THEN N'SDOACAO' "
+        f"WHEN {cf} IN ('5918','6918','5919','6919') THEN N'SDEVOLU' "
+        f"WHEN {cf} IN ('5201','5202','6201','6202','7202') THEN N'SDEVSIM' "
+        f"WHEN {cf} IN ('5914','6914') THEN N'SEXPOSI' "
+        f"WHEN {cf} IN ('5151','5152','6151','6152') THEN N'STRANSF' "
+        f"ELSE N'SDIVERSOS' END AS NVARCHAR(30))"
+    )
+
+
+def _sql_operacao_saida_expr(cfop_col: str, pf_alias: str = "PF") -> str:
+    id_expr = _sql_identificador_saida_expr(cfop_col, pf_alias)
+    cf = _sql_clean_cfop(cfop_col)
+    desc = f"UPPER(ISNULL({pf_alias}.DESC_PARAM_FISCAL, ''))"
+    return (
+        f"CAST(CASE "
+        f"WHEN {id_expr} = N'SVENDA' AND ({desc} LIKE '%CONSIG%' OR {desc} LIKE '%ACERTO%' OR {cf} IN ('5113','5114','5115','6113','6114','6115')) THEN N'ACERTO CONSIGNAÇÃO (VENDA)' "
+        f"WHEN {id_expr} = N'SVENDA' THEN N'VENDA' "
+        f"WHEN {id_expr} = N'SCONSIG' THEN N'REMESSA CONSIGNAÇÃO' "
+        f"WHEN {id_expr} = N'SDOACAO' THEN N'DOAÇÃO (SAÍDA)' "
+        f"WHEN {id_expr} = N'SDEVOLU' THEN N'DEVOLUÇÃO CONSIGNAÇÃO' "
+        f"WHEN {id_expr} = N'SDEVSIM' THEN N'DEVOLUÇÃO DE COMPRA' "
+        f"WHEN {id_expr} = N'SEXPOSI' THEN N'REMESSA EXPOSIÇÃO/FEIRA' "
+        f"WHEN {id_expr} = N'STRANSF' THEN N'TRANSFERÊNCIA (SAÍDA)' "
+        f"ELSE N'OUTRAS SAÍDAS' END AS NVARCHAR(60))"
+    )
+
+
+def _sql_identificador_entrada_expr(cfop_col: str, pf_alias: str = "PF") -> str:
+    cf = _sql_clean_cfop(cfop_col)
+    return (
+        f"CAST(CASE "
+        f"WHEN RTRIM(LTRIM(ISNULL({pf_alias}.IDENTIFICADOR, ''))) <> '' "
+        f"THEN UPPER(RTRIM(LTRIM({pf_alias}.IDENTIFICADOR))) "
+        f"WHEN {cf} IN ('1101','1102','1113','1114','1117','1253','1556','2101','2102','2113','2114','2117','2556','3101','3102') THEN N'ECOMPRA' "
+        f"WHEN {cf} IN ('1917','2917') THEN N'ECONSIG' "
+        f"WHEN {cf} IN ('1910','2910') THEN N'EDOACAO' "
+        f"WHEN {cf} IN ('1918','2918','1919','2919') THEN N'EDEVOLU' "
+        f"WHEN {cf} IN ('1201','1202','2201','2202','3202') THEN N'EDEVSIM' "
+        f"WHEN {cf} IN ('1904','2904','1914','2914') THEN N'EDEVOEXP' "
+        f"WHEN {cf} IN ('1151','1152','2151','2152') THEN N'ETRANSF' "
+        f"ELSE N'EDIVERSOS' END AS NVARCHAR(30))"
+    )
+
+
+def _sql_operacao_entrada_expr(cfop_col: str, pf_alias: str = "PF") -> str:
+    id_expr = _sql_identificador_entrada_expr(cfop_col, pf_alias)
+    cf = _sql_clean_cfop(cfop_col)
+    desc = f"UPPER(ISNULL({pf_alias}.DESC_PARAM_FISCAL, ''))"
+    return (
+        f"CAST(CASE "
+        f"WHEN {id_expr} = N'ECOMPRA' AND ({desc} LIKE '%CONSIG%' OR {desc} LIKE '%ACERTO%' OR {cf} IN ('1113','1114','2113','2114')) THEN N'ACERTO CONSIGNAÇÃO (COMPRA)' "
+        f"WHEN {id_expr} = N'ECOMPRA' THEN N'COMPRA' "
+        f"WHEN {id_expr} = N'ECONSIG' THEN N'ENTRADA CONSIGNAÇÃO' "
+        f"WHEN {id_expr} = N'EDOACAO' THEN N'DOAÇÃO (ENTRADA)' "
+        f"WHEN {id_expr} = N'EDEVOLU' THEN N'DEVOLUÇÃO CONSIGNAÇÃO' "
+        f"WHEN {id_expr} = N'EDEVSIM' THEN N'DEVOLUÇÃO DE VENDA' "
+        f"WHEN {id_expr} = N'EDEVOEXP' THEN N'RETORNO EXPOSIÇÃO/FEIRA' "
+        f"WHEN {id_expr} = N'ETRANSF' THEN N'TRANSFERÊNCIA (ENTRADA)' "
+        f"WHEN {id_expr} = N'ESERVICO' THEN N'SERVIÇO (ENTRADA)' "
+        f"ELSE N'OUTRAS ENTRADAS' END AS NVARCHAR(60))"
+    )
 
 
 # ── 1. COMPILADOR: estoque_produtos ──────────────────────────────────────────
@@ -426,8 +504,25 @@ def _compile_vendas(
     dt_from = f"{clean_spec.date_from} 00:00:00"
     dt_to = f"{clean_spec.date_to} 23:59:59"
 
+    id_expr = _sql_identificador_saida_expr("ISNULL(NFI.COD_NATUREZA, NF.COD_NATUREZA)", "PF")
+    op_expr = _sql_operacao_saida_expr("ISNULL(NFI.COD_NATUREZA, NF.COD_NATUREZA)", "PF")
+    param_expr = "CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160))"
+    gerou_fin_expr = (
+        "CASE WHEN EXISTS ("
+        "SELECT 1 FROM LANCTOS_CRECEBER LR WITH (NOLOCK) "
+        "WHERE LR.COD_EMPRESA = NF.COD_EMPRESA "
+        "AND LR.COD_FILIAL = NF.COD_FILIAL "
+        "AND (LR.COD_NF = NF.COD_NF OR (NF.COD_PED_VENDA IS NOT NULL AND NF.COD_PED_VENDA > 0 AND LR.COD_PED_VENDA = NF.COD_PED_VENDA)) "
+        "AND ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')"
+        ") THEN N'SIM' ELSE N'NÃO' END"
+    )
+
     pre_map = {
         "nro_nf": "RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40)))))",
+        "identificador_fiscal": id_expr,
+        "operacao_fiscal": op_expr,
+        "parametro_fiscal": param_expr,
+        "gerou_financeiro": gerou_fin_expr,
         "cfop": "RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, '')))",
         "cod_cli": "ISNULL(NF.COD_CLI, 0)",
         "cliente_nome": "CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, ''))) AS NVARCHAR(255))",
@@ -439,12 +534,19 @@ def _compile_vendas(
     post_fields = {"qtd_vendida", "preco_unitario", "valor_bruto", "valor_liquido", "desconto_pct"}
     post_map = {k: f"F.{k}" for k in post_fields}
 
+    has_explicit_fiscal_filter = any(
+        f.field in ("identificador_fiscal", "operacao_fiscal", "parametro_fiscal")
+        for f in clean_spec.filters
+    )
+
     pre_parts = [
         "NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)",
         "NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)",
         "ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')",
-        f"NFI.COD_NATUREZA IN ({cfop_in})",
     ]
+    if not has_explicit_fiscal_filter:
+        pre_parts.append(f"NFI.COD_NATUREZA IN ({cfop_in})")
+
     pre_params: List[Any] = [dt_from, dt_to]
     post_parts, post_params = ["1 = 1"], []
 
@@ -468,6 +570,10 @@ def _compile_vendas(
             NF.COD_NF AS cod_nf,
             CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
             CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            {id_expr} AS identificador_fiscal,
+            {op_expr} AS operacao_fiscal,
+            {param_expr} AS parametro_fiscal,
+            {gerou_fin_expr} AS gerou_financeiro,
             CAST(RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
             ISNULL(NF.COD_CLI, 0) AS cod_cli,
             CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS cliente_nome,
@@ -484,6 +590,8 @@ def _compile_vendas(
             ON NF.COD_NF = NFI.COD_NF AND NF.COD_FILIAL = NFI.COD_FILIAL AND NF.COD_EMPRESA = NFI.COD_EMPRESA
         INNER JOIN SelectedBranches B
             ON B.cod_empresa = NF.COD_EMPRESA AND B.cod_filial = NF.COD_FILIAL
+        LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+            ON PF.COD_EMPRESA = NF.COD_EMPRESA AND PF.COD_FILIAL = NF.COD_FILIAL AND PF.COD_PARAM_FISCAL = NF.COD_PARAM_FISCAL
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
         LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NF.COD_CLI
@@ -494,7 +602,8 @@ def _compile_vendas(
         cte_final = """
     FinalSet AS (
         SELECT
-            data_emissao, nro_nf, cfop, filial_nome, cod_cli, cliente_nome, cliente_documento,
+            data_emissao, nro_nf, identificador_fiscal, operacao_fiscal, parametro_fiscal, gerou_financeiro,
+            cfop, filial_nome, cod_cli, cliente_nome, cliente_documento,
             isbn, titulo, editora, 1 AS qtd_nfs, 1 AS qtd_skus,
             qtd_vendida,
             CASE WHEN qtd_vendida > 0 THEN ROUND(valor_liquido / qtd_vendida, 2) ELSE 0.0 END AS preco_unitario,
@@ -508,7 +617,8 @@ def _compile_vendas(
         cte_final = """
     FinalSet AS (
         SELECT
-            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
+            N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             MAX(isbn) AS isbn, MAX(titulo) AS titulo, MAX(editora) AS editora,
             COUNT(DISTINCT cod_nf) AS qtd_nfs, 1 AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
@@ -523,7 +633,8 @@ def _compile_vendas(
         cte_final = """
     FinalSet AS (
         SELECT
-            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
+            N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo,
             CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END AS editora,
             COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
@@ -539,7 +650,8 @@ def _compile_vendas(
         cte_final = """
     FinalSet AS (
         SELECT
-            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, N'Todas' AS filial_nome,
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
+            N'' AS cfop, N'Todas' AS filial_nome,
             cod_cli, MAX(cliente_nome) AS cliente_nome, MAX(cliente_documento) AS cliente_documento,
             N'' AS isbn, N'' AS titulo, N'' AS editora,
             COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
@@ -551,11 +663,28 @@ def _compile_vendas(
         FROM BaseRows GROUP BY cod_cli
     )"""
         tie = "F.cliente_nome ASC"
+    elif clean_spec.group_by == "OPERACAO":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            NULL AS data_emissao, N'' AS nro_nf, identificador_fiscal, operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
+            N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            SUM(qtd_vendida) AS qtd_vendida,
+            CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows GROUP BY identificador_fiscal, operacao_fiscal
+    )"""
+        tie = "F.operacao_fiscal ASC"
     else:  # FILIAL
         cte_final = """
     FinalSet AS (
         SELECT
-            NULL AS data_emissao, N'' AS nro_nf, N'' AS cfop, filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
+            N'' AS cfop, filial_nome, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo, N'' AS editora,
             COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
@@ -589,7 +718,415 @@ def _compile_vendas(
         "summary_sql": summary_sql,
         "data_sql": data_sql,
         "params": tuple(pre_params + post_params),
-        "tables_used": ["NF_MESTRE (NOLOCK)", "NF_ITENS (NOLOCK)", "ITENS_ESTOQUE_GERAL (NOLOCK)", "EDITORA (NOLOCK)", "CLIENTES (NOLOCK)"],
+        "tables_used": [
+            "NF_MESTRE (NOLOCK)",
+            "NF_ITENS (NOLOCK)",
+            "PARAMETROS_FISCAIS (NOLOCK)",
+            "LANCTOS_CRECEBER (NOLOCK)",
+            "ITENS_ESTOQUE_GERAL (NOLOCK)",
+            "EDITORA (NOLOCK)",
+            "CLIENTES (NOLOCK)",
+        ],
+        "pagination_mode": pag_mode,
+        "uses_local_stock": False,
+    }
+
+
+# ── 2B. COMPILADOR: notas_fiscais (Emitidas & Recebidas + Financeiro + Volumes) ─
+def _compile_notas_fiscais(
+    clean_spec: ReportSpec,
+    target_branches: List[Dict[str, Any]],
+    legacy_pagination: bool,
+    page: int,
+    page_size: int,
+    for_export: bool,
+    export_limit: Optional[int],
+) -> Dict[str, Any]:
+    ds_fields = get_dataset_meta("notas_fiscais")["fields"]
+    cte_branches, _, _ = _build_branches_cte(target_branches, include_locals=False)
+
+    dt_from = f"{clean_spec.date_from} 00:00:00"
+    dt_to = f"{clean_spec.date_to} 23:59:59"
+
+    # Poda inteligente de braços: evita ler NF_ENTRADA se o filtro exige EMITIDA, e vice-versa!
+    include_emitidas = True
+    include_recebidas = True
+    for f in clean_spec.filters:
+        if f.field == "tipo_nota" and f.operator == "eq":
+            v = str(f.value or "").strip().upper()
+            if v == "EMITIDA":
+                include_recebidas = False
+            elif v == "RECEBIDA":
+                include_emitidas = False
+        elif f.field == "tipo_nota" and f.operator == "neq":
+            v = str(f.value or "").strip().upper()
+            if v == "EMITIDA":
+                include_emitidas = False
+            elif v == "RECEBIDA":
+                include_recebidas = False
+        elif f.field == "identificador_fiscal" and f.operator == "eq":
+            v = str(f.value or "").strip().upper()
+            if v.startswith("S"):
+                include_recebidas = False
+            elif v.startswith("E"):
+                include_emitidas = False
+
+    if not include_emitidas and not include_recebidas:
+        include_emitidas = True
+
+    id_saida = _sql_identificador_saida_expr("NF.COD_NATUREZA", "PF")
+    op_saida = _sql_operacao_saida_expr("NF.COD_NATUREZA", "PF")
+    id_entrada = _sql_identificador_entrada_expr("NE.COD_NATUREZA", "PF")
+    op_entrada = _sql_operacao_entrada_expr("NE.COD_NATUREZA", "PF")
+
+    emitidas_sql = f"""
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            NF.COD_EMPRESA AS _cod_empresa,
+            NF.COD_FILIAL AS _cod_filial,
+            NF.COD_NF AS _cod_nf,
+            N'EMITIDA' AS _tipo_nota,
+            N'EMITIDA' AS tipo_nota,
+            CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(ISNULL(NF.DAT_SAIDA_NF, NF.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            CAST(RTRIM(LTRIM(ISNULL(NF.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
+            CASE WHEN ISNULL(NF.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
+            CAST(ISNULL(CAST(NF.COD_PED_VENDA AS VARCHAR(40)), '') AS NVARCHAR(40)) AS cod_pedido,
+            CAST(RTRIM(LTRIM(ISNULL(NF.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
+            CASE WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
+            ISNULL(NF.COD_CLI, 0) AS cod_parceiro,
+            CAST(RTRIM(LTRIM(CASE
+                WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN ISNULL(F_OUT.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
+                ELSE ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)')
+            END)) AS NVARCHAR(255)) AS parceiro_nome,
+            CAST(RTRIM(LTRIM(CASE
+                WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN ISNULL(NULLIF(F_OUT.CNPF_CNPJ, ''), ISNULL(F_OUT.CPF, ''))
+                ELSE ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, ''))
+            END)) AS NVARCHAR(40)) AS parceiro_documento,
+            {id_saida} AS identificador_fiscal,
+            {op_saida} AS operacao_fiscal,
+            CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS parametro_fiscal,
+            CAST(RTRIM(LTRIM(ISNULL(NF.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            CASE WHEN ISNULL(FIN.qtd_titulos_fin, 0) > 0 THEN N'SIM' ELSE N'NÃO' END AS gerou_financeiro,
+            ISNULL(FIN.qtd_titulos_fin, 0) AS qtd_titulos_fin,
+            CAST(ISNULL(FIN.valor_financeiro, 0) AS FLOAT) AS valor_financeiro,
+            ISNULL(CAST(NF.VOLUME_NF AS INT), 0) AS volume_nf,
+            CAST(ISNULL(NF.PES_VOLUME, ISNULL(NF.PESO_LIQUIDO, 0)) AS FLOAT) AS peso_bruto,
+            ISNULL(IT.qtd_itens, 0) AS qtd_itens,
+            CAST(ISNULL(IT.qtd_exemplares, 0) AS FLOAT) AS qtd_exemplares,
+            CAST(ISNULL(NF.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
+            CAST(ISNULL(NF.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
+            CAST(ISNULL(NF.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
+            CAST(ISNULL(NF.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido
+        FROM NF_MESTRE NF WITH (NOLOCK)
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NF.COD_EMPRESA AND B.cod_filial = NF.COD_FILIAL
+        LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+            ON PF.COD_EMPRESA = NF.COD_EMPRESA AND PF.COD_FILIAL = NF.COD_FILIAL AND PF.COD_PARAM_FISCAL = NF.COD_PARAM_FISCAL
+        LEFT JOIN CLIENTES C WITH (NOLOCK)
+            ON UPPER(ISNULL(NF.STA_CLI, 'C')) <> 'F' AND C.COD_CLI = NF.COD_CLI
+        OUTER APPLY (
+            SELECT TOP 1 FG.NOM_FORNECEDOR, FG.CNPF_CNPJ, FG.CPF
+            FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+            WHERE UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F'
+              AND FG.COD_EMPRESA = NF.COD_EMPRESA
+              AND FG.COD_FILIAL = NF.COD_FILIAL
+              AND FG.COD_FORNECEDOR = NF.COD_CLI
+        ) F_OUT
+        OUTER APPLY (
+            SELECT
+                COUNT(*) AS qtd_titulos_fin,
+                SUM(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0))) AS valor_financeiro
+            FROM LANCTOS_CRECEBER LR WITH (NOLOCK)
+            WHERE LR.COD_EMPRESA = NF.COD_EMPRESA
+              AND LR.COD_FILIAL = NF.COD_FILIAL
+              AND (LR.COD_NF = NF.COD_NF OR (NF.COD_PED_VENDA IS NOT NULL AND NF.COD_PED_VENDA > 0 AND LR.COD_PED_VENDA = NF.COD_PED_VENDA))
+              AND ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')
+        ) FIN
+        OUTER APPLY (
+            SELECT
+                COUNT(*) AS qtd_itens,
+                SUM(ISNULL(NFI.QTD_ITENS, 0)) AS qtd_exemplares
+            FROM NF_ITENS NFI WITH (NOLOCK)
+            WHERE NFI.COD_EMPRESA = NF.COD_EMPRESA
+              AND NFI.COD_FILIAL = NF.COD_FILIAL
+              AND NFI.COD_NF = NF.COD_NF
+        ) IT
+        WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
+          AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+    """
+
+    recebidas_sql = f"""
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            NE.COD_EMPRESA AS _cod_empresa,
+            NE.COD_FILIAL AS _cod_filial,
+            NE.COD_NF_ENTRADA AS _cod_nf,
+            N'RECEBIDA' AS _tipo_nota,
+            N'RECEBIDA' AS tipo_nota,
+            CAST(NE.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            CAST(RTRIM(LTRIM(ISNULL(NE.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
+            CASE WHEN ISNULL(NE.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
+            CAST(ISNULL(CAST(NE.COD_PEDIDO AS VARCHAR(40)), '') AS NVARCHAR(40)) AS cod_pedido,
+            CAST(RTRIM(LTRIM(ISNULL(NE.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
+            CASE WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
+            CASE WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(NE.COD_FORNECEDOR, 0) ELSE ISNULL(NE.COD_CLI, 0) END AS cod_parceiro,
+            CAST(RTRIM(LTRIM(CASE
+                WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(F_IN.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
+                ELSE ISNULL(C_IN.NOM_CLI, N'(CLIENTE NÃO IDENTIFICADO)')
+            END)) AS NVARCHAR(255)) AS parceiro_nome,
+            CAST(RTRIM(LTRIM(CASE
+                WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(NULLIF(F_IN.CNPF_CNPJ, ''), ISNULL(F_IN.CPF, ''))
+                ELSE ISNULL(NULLIF(C_IN.CNPJ, ''), ISNULL(C_IN.CPF, ''))
+            END)) AS NVARCHAR(40)) AS parceiro_documento,
+            {id_entrada} AS identificador_fiscal,
+            {op_entrada} AS operacao_fiscal,
+            CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS parametro_fiscal,
+            CAST(RTRIM(LTRIM(ISNULL(NE.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            CASE WHEN ISNULL(FIN.qtd_titulos_fin, 0) > 0 THEN N'SIM' ELSE N'NÃO' END AS gerou_financeiro,
+            ISNULL(FIN.qtd_titulos_fin, 0) AS qtd_titulos_fin,
+            CAST(ISNULL(FIN.valor_financeiro, 0) AS FLOAT) AS valor_financeiro,
+            ISNULL(CAST(NE.VOLUME_NF AS INT), 0) AS volume_nf,
+            CAST(0.0 AS FLOAT) AS peso_bruto,
+            ISNULL(IT.qtd_itens, 0) AS qtd_itens,
+            CAST(ISNULL(IT.qtd_exemplares, 0) AS FLOAT) AS qtd_exemplares,
+            CAST(ISNULL(NE.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
+            CAST(ISNULL(NE.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
+            CAST(ISNULL(NE.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
+            CAST(ISNULL(NE.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido
+        FROM NF_ENTRADA NE WITH (NOLOCK)
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NE.COD_EMPRESA AND B.cod_filial = NE.COD_FILIAL
+        LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+            ON PF.COD_EMPRESA = NE.COD_EMPRESA AND PF.COD_FILIAL = NE.COD_FILIAL AND PF.COD_PARAM_FISCAL = NE.COD_PARAM_FISCAL
+        OUTER APPLY (
+            SELECT TOP 1 FG.NOM_FORNECEDOR, FG.CNPF_CNPJ, FG.CPF
+            FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+            WHERE ISNULL(NE.COD_FORNECEDOR, 0) > 0
+              AND FG.COD_EMPRESA = NE.COD_EMPRESA
+              AND FG.COD_FILIAL = NE.COD_FILIAL
+              AND FG.COD_FORNECEDOR = NE.COD_FORNECEDOR
+              AND (NE.COD_GRP_FORNECEDOR IS NULL OR FG.COD_GRP_FORNECEDOR = NE.COD_GRP_FORNECEDOR)
+        ) F_IN
+        LEFT JOIN CLIENTES C_IN WITH (NOLOCK)
+            ON ISNULL(NE.COD_FORNECEDOR, 0) <= 0 AND ISNULL(NE.COD_CLI, 0) > 0 AND C_IN.COD_CLI = NE.COD_CLI
+        OUTER APPLY (
+            SELECT
+                COUNT(*) AS qtd_titulos_fin,
+                SUM(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0))) AS valor_financeiro
+            FROM LANCTOS_CPAGAR_GERAL LP WITH (NOLOCK)
+            WHERE LP.COD_EMPRESA = NE.COD_EMPRESA
+              AND LP.COD_FILIAL = NE.COD_FILIAL
+              AND LP.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
+              AND ISNULL(LP.STA_LANCTO_CPAGAR, '') NOT IN ('C', 'CA', 'CAN')
+        ) FIN
+        OUTER APPLY (
+            SELECT
+                COUNT(*) AS qtd_itens,
+                SUM(ISNULL(INF.QTD_ITENS, 0)) AS qtd_exemplares
+            FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+            WHERE INF.COD_EMPRESA = NE.COD_EMPRESA
+              AND INF.COD_FILIAL = NE.COD_FILIAL
+              AND INF.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
+        ) IT
+        WHERE NE.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
+          AND NE.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+    """
+
+    union_parts: List[str] = []
+    pre_params: List[Any] = []
+    tables_used: List[str] = ["PARAMETROS_FISCAIS (NOLOCK)"]
+    if include_emitidas:
+        union_parts.append(emitidas_sql)
+        pre_params.extend([dt_from, dt_to])
+        tables_used.extend(["NF_MESTRE (NOLOCK)", "NF_ITENS (NOLOCK)", "LANCTOS_CRECEBER (NOLOCK)", "CLIENTES (NOLOCK)"])
+    if include_recebidas:
+        union_parts.append(recebidas_sql)
+        pre_params.extend([dt_from, dt_to])
+        tables_used.extend(["NF_ENTRADA (NOLOCK)", "ITENS_NOTAS_FISCAIS (NOLOCK)", "LANCTOS_CPAGAR_GERAL (NOLOCK)", "FORNECEDORES_GERAL (NOLOCK)"])
+
+    # Filtros sobre atributos da nota (aplicados ANTES do GROUP BY) vs. métricas agregadas (DEPOIS do GROUP BY)
+    base_filter_fields = {
+        "tipo_nota", "nro_nf", "serie", "situacao_nf", "cod_pedido", "chave_nfe",
+        "tipo_parceiro", "cod_parceiro", "parceiro_nome", "parceiro_documento",
+        "identificador_fiscal", "operacao_fiscal", "parametro_fiscal", "cfop", "gerou_financeiro",
+    }
+    base_col_map = {k: f"U.{k}" for k in base_filter_fields}
+    post_filter_fields = {
+        "qtd_titulos_fin", "valor_financeiro", "volume_nf", "peso_bruto",
+        "qtd_itens", "qtd_exemplares", "valor_bruto", "valor_desconto", "valor_frete", "valor_liquido",
+    }
+    post_col_map = {k: f"F.{k}" for k in post_filter_fields}
+
+    base_where_parts, base_where_params = ["1 = 1"], []
+    post_parts, post_params = ["1 = 1"], []
+
+    for f in clean_spec.filters:
+        if f.field in base_col_map:
+            c, p = _compile_filter_clause(f, base_col_map, ds_fields)
+            if c:
+                base_where_parts.append(c)
+                base_where_params.extend(p)
+        elif f.field in post_col_map:
+            c, p = _compile_filter_clause(f, post_col_map, ds_fields)
+            if c:
+                post_parts.append(c)
+                post_params.extend(p)
+
+    cte_base = f"""
+    RawNotes AS (
+        {"UNION ALL".join(union_parts)}
+    ),
+    BaseRows AS (
+        SELECT U.*
+        FROM RawNotes U
+        WHERE {' AND '.join(base_where_parts)}
+    )"""
+
+    extra_cols: Optional[List[str]] = None
+    if clean_spec.group_by == "NONE":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            _cod_empresa, _cod_filial, _cod_nf, _tipo_nota,
+            tipo_nota, data_emissao, data_recepcao, nro_nf, serie, situacao_nf, cod_pedido, chave_nfe,
+            filial_nome, tipo_parceiro, cod_parceiro, parceiro_nome, parceiro_documento,
+            identificador_fiscal, operacao_fiscal, parametro_fiscal, cfop,
+            gerou_financeiro, qtd_titulos_fin,
+            ROUND(valor_financeiro, 2) AS valor_financeiro,
+            volume_nf,
+            ROUND(peso_bruto, 2) AS peso_bruto,
+            qtd_itens, qtd_exemplares,
+            1 AS qtd_nfs,
+            CASE WHEN tipo_nota = N'EMITIDA' THEN 1 ELSE 0 END AS qtd_emitidas,
+            CASE WHEN tipo_nota = N'RECEBIDA' THEN 1 ELSE 0 END AS qtd_recebidas,
+            CASE WHEN gerou_financeiro = N'SIM' THEN 1 ELSE 0 END AS qtd_com_financeiro,
+            ROUND(valor_bruto, 2) AS valor_bruto,
+            ROUND(valor_desconto, 2) AS valor_desconto,
+            ROUND(valor_frete, 2) AS valor_frete,
+            ROUND(valor_liquido, 2) AS valor_liquido
+        FROM BaseRows
+    )"""
+        tie = "F._cod_nf DESC"
+        if not for_export:
+            extra_cols = ["_cod_nf", "_cod_empresa", "_cod_filial", "_tipo_nota"]
+    elif clean_spec.group_by == "OPERACAO":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            0 AS _cod_empresa, 0 AS _cod_filial, 0 AS _cod_nf, N'' AS _tipo_nota,
+            tipo_nota, NULL AS data_emissao, NULL AS data_recepcao, N'' AS nro_nf, N'' AS serie, N'' AS situacao_nf, N'' AS cod_pedido, N'' AS chave_nfe,
+            N'Todas' AS filial_nome, N'' AS tipo_parceiro, 0 AS cod_parceiro, N'' AS parceiro_nome, N'' AS parceiro_documento,
+            identificador_fiscal, operacao_fiscal, N'' AS parametro_fiscal, N'' AS cfop,
+            N'' AS gerou_financeiro,
+            SUM(qtd_titulos_fin) AS qtd_titulos_fin,
+            ROUND(SUM(valor_financeiro), 2) AS valor_financeiro,
+            SUM(volume_nf) AS volume_nf,
+            ROUND(SUM(peso_bruto), 2) AS peso_bruto,
+            SUM(qtd_itens) AS qtd_itens,
+            SUM(qtd_exemplares) AS qtd_exemplares,
+            COUNT(*) AS qtd_nfs,
+            SUM(CASE WHEN tipo_nota = N'EMITIDA' THEN 1 ELSE 0 END) AS qtd_emitidas,
+            SUM(CASE WHEN tipo_nota = N'RECEBIDA' THEN 1 ELSE 0 END) AS qtd_recebidas,
+            SUM(CASE WHEN gerou_financeiro = N'SIM' THEN 1 ELSE 0 END) AS qtd_com_financeiro,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_desconto), 2) AS valor_desconto,
+            ROUND(SUM(valor_frete), 2) AS valor_frete,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido
+        FROM BaseRows
+        GROUP BY tipo_nota, identificador_fiscal, operacao_fiscal
+    )"""
+        tie = "F.operacao_fiscal ASC"
+    elif clean_spec.group_by == "PARCEIRO":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            0 AS _cod_empresa, 0 AS _cod_filial, 0 AS _cod_nf, N'' AS _tipo_nota,
+            N'Ambas' AS tipo_nota, NULL AS data_emissao, NULL AS data_recepcao, N'' AS nro_nf, N'' AS serie, N'' AS situacao_nf, N'' AS cod_pedido, N'' AS chave_nfe,
+            N'Todas' AS filial_nome, tipo_parceiro, cod_parceiro, MAX(parceiro_nome) AS parceiro_nome, MAX(parceiro_documento) AS parceiro_documento,
+            N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS cfop,
+            N'' AS gerou_financeiro,
+            SUM(qtd_titulos_fin) AS qtd_titulos_fin,
+            ROUND(SUM(valor_financeiro), 2) AS valor_financeiro,
+            SUM(volume_nf) AS volume_nf,
+            ROUND(SUM(peso_bruto), 2) AS peso_bruto,
+            SUM(qtd_itens) AS qtd_itens,
+            SUM(qtd_exemplares) AS qtd_exemplares,
+            COUNT(*) AS qtd_nfs,
+            SUM(CASE WHEN tipo_nota = N'EMITIDA' THEN 1 ELSE 0 END) AS qtd_emitidas,
+            SUM(CASE WHEN tipo_nota = N'RECEBIDA' THEN 1 ELSE 0 END) AS qtd_recebidas,
+            SUM(CASE WHEN gerou_financeiro = N'SIM' THEN 1 ELSE 0 END) AS qtd_com_financeiro,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_desconto), 2) AS valor_desconto,
+            ROUND(SUM(valor_frete), 2) AS valor_frete,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido
+        FROM BaseRows
+        GROUP BY tipo_parceiro, cod_parceiro
+    )"""
+        tie = "F.parceiro_nome ASC"
+    else:  # FILIAL
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            0 AS _cod_empresa, 0 AS _cod_filial, 0 AS _cod_nf, N'' AS _tipo_nota,
+            N'Ambas' AS tipo_nota, NULL AS data_emissao, NULL AS data_recepcao, N'' AS nro_nf, N'' AS serie, N'' AS situacao_nf, N'' AS cod_pedido, N'' AS chave_nfe,
+            filial_nome, N'' AS tipo_parceiro, 0 AS cod_parceiro, N'' AS parceiro_nome, N'' AS parceiro_documento,
+            N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS cfop,
+            N'' AS gerou_financeiro,
+            SUM(qtd_titulos_fin) AS qtd_titulos_fin,
+            ROUND(SUM(valor_financeiro), 2) AS valor_financeiro,
+            SUM(volume_nf) AS volume_nf,
+            ROUND(SUM(peso_bruto), 2) AS peso_bruto,
+            SUM(qtd_itens) AS qtd_itens,
+            SUM(qtd_exemplares) AS qtd_exemplares,
+            COUNT(*) AS qtd_nfs,
+            SUM(CASE WHEN tipo_nota = N'EMITIDA' THEN 1 ELSE 0 END) AS qtd_emitidas,
+            SUM(CASE WHEN tipo_nota = N'RECEBIDA' THEN 1 ELSE 0 END) AS qtd_recebidas,
+            SUM(CASE WHEN gerou_financeiro = N'SIM' THEN 1 ELSE 0 END) AS qtd_com_financeiro,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_desconto), 2) AS valor_desconto,
+            ROUND(SUM(valor_frete), 2) AS valor_frete,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido
+        FROM BaseRows
+        GROUP BY branch_id, filial_nome
+    )"""
+        tie = "F.filial_nome ASC"
+
+    cte_header = f";WITH {cte_branches},{cte_base},{cte_final}"
+    post_where_sql = " AND ".join(post_parts)
+    summary_sql = f"""{cte_header}
+    SELECT
+        COUNT(*) AS total_rows,
+        SUM(ISNULL(F.qtd_com_financeiro, 0)) AS total_skus,
+        SUM(ISNULL(F.volume_nf, 0)) AS metric_1,
+        SUM(ISNULL(F.qtd_exemplares, 0)) AS metric_2,
+        ROUND(SUM(ISNULL(F.valor_bruto, 0)), 2) AS metric_3,
+        ROUND(SUM(ISNULL(F.valor_liquido, 0)), 2) AS metric_4
+    FROM FinalSet F WHERE {post_where_sql}
+    """
+    data_sql, pag_mode = _finalize_paginated_query(
+        cte_header,
+        clean_spec,
+        post_where_sql,
+        tie,
+        legacy_pagination,
+        page,
+        page_size,
+        for_export,
+        export_limit,
+        extra_select_cols=extra_cols,
+    )
+    return {
+        "spec": clean_spec,
+        "summary_sql": summary_sql,
+        "data_sql": data_sql,
+        "params": tuple(pre_params + base_where_params + post_params),
+        "tables_used": list(dict.fromkeys(tables_used)),
         "pagination_mode": pag_mode,
         "uses_local_stock": False,
     }
@@ -1247,6 +1784,8 @@ def compile_report_sql(
         return _compile_estoque(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
     if ds_id == "vendas_faturamento":
         return _compile_vendas(clean_spec, target_branches, sales_cfops_raw, legacy_pagination, page, page_size, for_export, export_limit)
+    if ds_id == "notas_fiscais":
+        return _compile_notas_fiscais(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
     if ds_id == "fornecedores_cadastro":
         return _compile_fornecedores(clean_spec, target_branches, legacy_pagination, page, page_size, for_export, export_limit)
     if ds_id == "clientes_cnpj":
@@ -1266,7 +1805,7 @@ def serialize_report_row(raw: Dict[str, Any], dataset_id: str, columns: List[str
         ctype = ds_fields[col]["type"]
         if ctype == "integer":
             out[col] = int(round(float(val or 0)))
-        elif ctype in ("currency", "percent"):
+        elif ctype in ("currency", "percent", "decimal"):
             out[col] = round(float(val or 0.0), 2)
         elif ctype == "date":
             if isinstance(val, (datetime, date)):
@@ -1283,4 +1822,8 @@ def serialize_report_row(raw: Dict[str, Any], dataset_id: str, columns: List[str
             out[col] = ""
         else:
             out[col] = str(val).strip()
+    # Metadados internos para drill-down (ex.: clique em Nota Fiscal -> abrir itens & financeiro)
+    for meta_key in ("_cod_nf", "_cod_empresa", "_cod_filial", "_tipo_nota"):
+        if meta_key in raw and raw.get(meta_key) is not None:
+            out[meta_key] = int(raw[meta_key]) if meta_key != "_tipo_nota" else str(raw[meta_key]).strip()
     return out
