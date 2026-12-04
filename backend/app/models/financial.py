@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, Date, Boolean, JSON, Index
+from sqlalchemy import Column, Integer, String, Text, Float, ForeignKey, DateTime, Date, Boolean, JSON, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.db.session import Base
@@ -32,7 +32,7 @@ class FinancialTransaction(Base):
     order_id = Column(Integer, ForeignKey("ord_order.id", ondelete="SET NULL"), nullable=True, index=True)
     category_id = Column(Integer, ForeignKey("fin_category.id", ondelete="RESTRICT"), nullable=False)
     
-    description = Column(String(500), nullable=False)
+    description = Column(Text, nullable=False)
     type = Column(String(50), nullable=False) # RECEIVABLE, PAYABLE
     transaction_status = Column(String(50), nullable=False, default="CONFIRMADO") # PROSPECCAO, CONFIRMADO, CANCELADO
     is_fixed = Column(Boolean, nullable=False, default=False)
@@ -117,7 +117,7 @@ class FinancialCashFlowLog(Base):
     account_id = Column(Integer, ForeignKey("fin_account.id", ondelete="CASCADE"), nullable=False, index=True)
     installment_id = Column(Integer, ForeignKey("fin_installment.id", ondelete="SET NULL"), nullable=True)
     
-    description = Column(String(500), nullable=False)
+    description = Column(Text, nullable=False)
     movement_type = Column(String(10), nullable=False) # '+' or '-'
     amount = Column(Float, nullable=False)
     progressive_balance = Column(Float, nullable=False)

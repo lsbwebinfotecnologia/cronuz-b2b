@@ -608,12 +608,33 @@ export default function FinancialPage() {
         setGroupAccountId(items[0]?.account_id ? String(items[0].account_id) : '');
         setGroupCategoryId(items[0]?.category_id ? String(items[0].category_id) : '');
 
-        const lines = items.map(i => {
-            const dt = i.due_date ? new Date(i.due_date).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '-';
-            const val = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(i.amount);
-            return `• Parcela #${i.id} (Venc: ${dt}, Valor: ${val}) - ${i.description || 'Sem descrição'}`;
+        const cleanGroupedTag = (text: string) =>
+            text.replace(/^(?:\[AGRUPADO NA PARCELA #\d+\]\s*)+/i, '').trim();
+
+        const lines: string[] = [];
+        items.forEach(i => {
+            const rawDesc = cleanGroupedTag(i.description || '');
+            const prevLines = rawDesc.split('\n').map(l => l.trim()).filter(Boolean);
+            const isPreviousGroup =
+                prevLines.length > 1 &&
+                /^Agrupamento consolidado de \d+ lan[çc]amentos:?$/i.test(prevLines[0]) &&
+                prevLines.slice(1).every(l => l.startsWith('• '));
+
+            if (isPreviousGroup) {
+                prevLines.slice(1).forEach(bullet => {
+                    const cleanedBullet = bullet.replace(
+                        /^(• Parcela #\d+ \([^)]+\) - )(?:\[AGRUPADO NA PARCELA #\d+\]\s*)+/i,
+                        '$1'
+                    );
+                    lines.push(cleanedBullet);
+                });
+            } else {
+                const dt = i.due_date ? new Date(i.due_date).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : '-';
+                const val = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(i.amount);
+                lines.push(`• Parcela #${i.id} (Venc: ${dt}, Valor: ${val}) - ${rawDesc || 'Sem descrição'}`);
+            }
         });
-        const combined = `Agrupamento consolidado de ${items.length} lançamentos:\n` + lines.join('\n');
+        const combined = `Agrupamento consolidado de ${lines.length} lançamentos:\n` + lines.join('\n');
         setGroupNotes(combined);
         setIsGroupModalOpen(true);
     };
