@@ -56,6 +56,10 @@ def test_all_six_datasets_compile_modern_legacy_and_exports():
             _assert_read_only_sql(modern["data_sql"])
             _assert_read_only_sql(modern["summary_sql"])
             assert "OFFSET 50 ROWS" in modern["data_sql"]
+            # Simula formatação pytds (%s) para garantir zero '%' solto na SQL compilada
+            if modern["params"]:
+                _ = modern["data_sql"] % tuple(["'x'"] * len(modern["params"]))
+                _ = modern["summary_sql"] % tuple(["'x'"] * len(modern["params"]))
 
             legacy = compile_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=True, page=2, page_size=50)
             _assert_read_only_sql(legacy["data_sql"])

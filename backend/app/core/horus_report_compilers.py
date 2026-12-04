@@ -251,7 +251,7 @@ def _sql_operacao_saida_expr(cfop_col: str, pf_alias: str = "PF") -> str:
     desc = f"UPPER(ISNULL({pf_alias}.DESC_PARAM_FISCAL, ''))"
     return (
         f"CAST(CASE "
-        f"WHEN {id_expr} = N'SVENDA' AND ({desc} LIKE '%CONSIG%' OR {desc} LIKE '%ACERTO%' OR {cf} IN ('5113','5114','5115','6113','6114','6115')) THEN N'ACERTO CONSIGNAÇÃO (VENDA)' "
+        f"WHEN {id_expr} = N'SVENDA' AND (CHARINDEX('CONSIG', {desc}) > 0 OR CHARINDEX('ACERTO', {desc}) > 0 OR {cf} IN ('5113','5114','5115','6113','6114','6115')) THEN N'ACERTO CONSIGNAÇÃO (VENDA)' "
         f"WHEN {id_expr} = N'SVENDA' THEN N'VENDA' "
         f"WHEN {id_expr} = N'SCONSIG' THEN N'REMESSA CONSIGNAÇÃO' "
         f"WHEN {id_expr} = N'SDOACAO' THEN N'DOAÇÃO (SAÍDA)' "
@@ -286,7 +286,7 @@ def _sql_operacao_entrada_expr(cfop_col: str, pf_alias: str = "PF") -> str:
     desc = f"UPPER(ISNULL({pf_alias}.DESC_PARAM_FISCAL, ''))"
     return (
         f"CAST(CASE "
-        f"WHEN {id_expr} = N'ECOMPRA' AND ({desc} LIKE '%CONSIG%' OR {desc} LIKE '%ACERTO%' OR {cf} IN ('1113','1114','2113','2114')) THEN N'ACERTO CONSIGNAÇÃO (COMPRA)' "
+        f"WHEN {id_expr} = N'ECOMPRA' AND (CHARINDEX('CONSIG', {desc}) > 0 OR CHARINDEX('ACERTO', {desc}) > 0 OR {cf} IN ('1113','1114','2113','2114')) THEN N'ACERTO CONSIGNAÇÃO (COMPRA)' "
         f"WHEN {id_expr} = N'ECOMPRA' THEN N'COMPRA' "
         f"WHEN {id_expr} = N'ECONSIG' THEN N'ENTRADA CONSIGNAÇÃO' "
         f"WHEN {id_expr} = N'EDOACAO' THEN N'DOAÇÃO (ENTRADA)' "
