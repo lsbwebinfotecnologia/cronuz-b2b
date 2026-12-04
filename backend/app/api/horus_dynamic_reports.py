@@ -234,13 +234,16 @@ def _build_kpi_cards(dataset_id: str, summary_row: Dict[str, Any]) -> List[Dict[
         "saldo_previsto": round(float(summary_row.get("saldo_previsto") or 0.0), 2),
         "saldo_realizado": round(float(summary_row.get("saldo_realizado") or 0.0), 2),
         "saldo_geral": round(float(summary_row.get("saldo_geral") or 0.0), 2),
+        "qtd_devolvida": int(round(float(summary_row.get("qtd_devolvida") or 0))),
+        "valor_devolvido": round(float(summary_row.get("valor_devolvido") or 0.0), 2),
+        "venda_liquida_real": round(float(summary_row.get("venda_liquida_real") or 0.0), 2),
     }
     cards: List[Dict[str, Any]] = []
     for title, val_key, val_type, sub_label, sub_key in ds["kpi_labels"]:
         sub_val = raw.get(sub_key) if sub_key else None
         if sub_key == "metric_2_pct":
             sub_type = "percent"
-        elif sub_key in ("metric_2_money", "metric_4", "saldo_geral"):
+        elif sub_key in ("metric_2_money", "metric_4", "saldo_geral", "valor_devolvido"):
             sub_type = "currency"
         else:
             sub_type = "integer"

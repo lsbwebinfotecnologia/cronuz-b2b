@@ -418,6 +418,60 @@ def test_financeiro_classifications_and_fluxo_caixa():
     assert kpis[3]["value"] == 4999.5 and kpis[3]["sub_value"] == 15000.0 and kpis[3]["sub_type"] == "currency"
 
 
+def test_vendas_devolucoes_nf_mestre_e_nf_entrada():
+    from app.api.horus_dynamic_reports import _build_kpi_cards
+
+    # 1. Vendas padrão (SVENDA + financeiro SIM) DEVE incluir devoluções de NF_MESTRE (Emitidas) e NF_ENTRADA (Recebidas)
+    v_spec = make_default_spec_for_dataset("vendas_faturamento")
+    assert "qtd_devolvida" in v_spec.columns
+    assert "valor_devolvido" in v_spec.columns
+    assert "venda_liquida_real" in v_spec.columns
+
+    comp_v = compile_report_sql(v_spec, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "NF_MESTRE" in comp_v["data_sql"]
+    assert "NF_ENTRADA" in comp_v["data_sql"]
+    assert "ITENS_NOTAS_FISCAIS" in comp_v["data_sql"]
+    assert "DEVOLUÇÃO DE VENDA (EMITIDA)" in comp_v["data_sql"]
+    assert "DEVOLUÇÃO DE VENDA (RECEBIDA)" in comp_v["data_sql"]
+    assert "valor_devolvido" in comp_v["summary_sql"]
+    assert "venda_liquida_real" in comp_v["summary_sql"]
+    assert comp_v["data_sql"].count("%s") == len(comp_v["params"])
+    assert comp_v["summary_sql"].count("%s") == len(comp_v["params"])
+    _ = comp_v["data_sql"] % tuple(["'x'"] * len(comp_v["params"]))
+
+    # 2. Remessa de Consignação (SCONSIG) NÃO deve misturar devoluções de venda (NF_ENTRADA)
+    v_consig, _, _ = apply_quick_answer(v_spec, ["branches", "date_range"], "fiscal_scope", "SCONSIG")
+    comp_consig = compile_report_sql(v_consig, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "NF_ENTRADA" not in comp_consig["data_sql"]
+    assert "DEVOLUÇÃO DE VENDA (RECEBIDA)" not in comp_consig["data_sql"]
+
+    # 3. Notas Fiscais com filtro EDEVSIM mantém ambos os braços (NF_MESTRE + NF_ENTRADA)
+    nf_dev = make_default_spec_for_dataset("notas_fiscais")
+    nf_dev.filters.append(ReportFilter(field="identificador_fiscal", operator="eq", value="EDEVSIM"))
+    comp_nf_dev = compile_report_sql(nf_dev.sanitize(), SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "NF_MESTRE" in comp_nf_dev["data_sql"]
+    assert "NF_ENTRADA" in comp_nf_dev["data_sql"]
+
+    # 4. KPI cards de Vendas expõem Qtd. Devolvida, Devoluções (currency) e Venda Líquida Real (currency)
+    vkpis = _build_kpi_cards(
+        "vendas_faturamento",
+        {
+            "total_rows": 40,
+            "total_skus": 120,
+            "metric_1": 1500,
+            "metric_2": 32.5,
+            "metric_3": 90000.0,
+            "metric_4": 60750.0,
+            "qtd_devolvida": 45,
+            "valor_devolvido": 2750.0,
+            "venda_liquida_real": 58000.0,
+        },
+    )
+    assert vkpis[1]["sub_value"] == 45 and vkpis[1]["sub_type"] == "integer"
+    assert vkpis[2]["value"] == 60750.0 and vkpis[2]["sub_value"] == 2750.0 and vkpis[2]["sub_type"] == "currency"
+    assert vkpis[3]["value"] == 58000.0 and vkpis[3]["type"] == "currency" and vkpis[3]["sub_type"] == "percent"
+
+
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()
     test_order_by_never_repeats_columns()
@@ -425,5 +479,6 @@ if __name__ == "__main__":
     test_natural_language_date_ranges_and_custom_period()
     test_parametros_fiscais_vendas_and_notas_fiscais()
     test_financeiro_classifications_and_fluxo_caixa()
+    test_vendas_devolucoes_nf_mestre_e_nf_entrada()
     test_seller_guided_question_hides_technical_branch_codes()
     print("ALL HORUS DYNAMIC REPORTS V4 TESTS PASSED OK!")

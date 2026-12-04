@@ -526,23 +526,22 @@ def _compile_vendas(
         "ELSE N'(SEM LOCAL)' END))) AS NVARCHAR(160))"
     )
 
-    pre_map = {
-        "nro_nf": "RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40)))))",
+    sales_fiscal_map = {
         "identificador_fiscal": id_expr,
         "operacao_fiscal": op_expr,
         "parametro_fiscal": param_expr,
         "gerou_financeiro": gerou_fin_expr,
         "cfop": "RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, '')))",
-        "cod_local": cod_local_expr,
-        "local_estoque": local_nome_expr,
-        "cod_cli": "ISNULL(NF.COD_CLI, 0)",
-        "cliente_nome": "CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, ''))) AS NVARCHAR(255))",
-        "cliente_documento": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40))",
-        "isbn": "CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100))",
-        "titulo": "CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400))",
-        "editora": "CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, '')))) AS NVARCHAR(250))",
     }
-    post_fields = {"qtd_vendida", "preco_unitario", "valor_bruto", "valor_liquido", "desconto_pct"}
+    shared_dim_fields = {
+        "nro_nf", "cod_local", "local_estoque", "cod_cli", "cliente_nome",
+        "cliente_documento", "isbn", "titulo", "editora",
+    }
+    shared_dim_map = {k: f"U.{k}" for k in shared_dim_fields}
+    post_fields = {
+        "qtd_vendida", "qtd_devolvida", "preco_unitario", "valor_bruto",
+        "valor_liquido", "valor_devolvido", "venda_liquida_real", "desconto_pct",
+    }
     post_map = {k: f"F.{k}" for k in post_fields}
 
     has_explicit_fiscal_filter = any(
@@ -550,35 +549,59 @@ def _compile_vendas(
         for f in clean_spec.filters
     )
 
+    # Inclui devoluções de vendas (NF_MESTRE EDEVSIM + NF_ENTRADA EDEVSIM) sempre que o escopo for de Vendas
+    # (exclui apenas quando o usuário pede explicitamente Remessa de Consignação, Doação ou operação não-venda)
+    include_sales_returns = True
+    for f in clean_spec.filters:
+        v_up = str(f.value or "").strip().upper()
+        if f.field == "identificador_fiscal" and f.operator == "eq" and v_up and v_up not in ("SVENDA", "EDEVSIM"):
+            include_sales_returns = False
+        elif f.field == "operacao_fiscal" and f.operator == "eq" and v_up and "VENDA" not in v_up and "DEVOLU" not in v_up:
+            include_sales_returns = False
+        elif f.field == "gerou_financeiro" and f.operator == "eq" and v_up in ("NÃO", "NAO"):
+            include_sales_returns = False
+
+    dev_cfop_in = "'1201','1202','2201','2202','3201','3202','1411','2411'"
+
     pre_parts = [
         "NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)",
         "NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)",
         "ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')",
     ]
+    if include_sales_returns:
+        pre_parts.append(
+            f"(RTRIM(LTRIM(ISNULL(PF.IDENTIFICADOR, ''))) <> 'EDEVSIM' "
+            f"AND REPLACE(RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, ''))), '.', '') NOT IN ({dev_cfop_in}))"
+        )
     if not has_explicit_fiscal_filter:
         pre_parts.append(f"NFI.COD_NATUREZA IN ({cfop_in})")
 
-    pre_params: List[Any] = [dt_from, dt_to]
+    sales_params: List[Any] = [dt_from, dt_to]
+    shared_parts, shared_params = ["1 = 1"], []
     post_parts, post_params = ["1 = 1"], []
 
     for f in clean_spec.filters:
-        if f.field in pre_map:
-            c, p = _compile_filter_clause(f, pre_map, ds_fields)
+        if f.field in sales_fiscal_map:
+            c, p = _compile_filter_clause(f, sales_fiscal_map, ds_fields)
             if c:
                 pre_parts.append(c)
-                pre_params.extend(p)
+                sales_params.extend(p)
+        elif f.field in shared_dim_map:
+            c, p = _compile_filter_clause(f, shared_dim_map, ds_fields)
+            if c:
+                shared_parts.append(c)
+                shared_params.extend(p)
         elif f.field in post_map:
             c, p = _compile_filter_clause(f, post_map, ds_fields)
             if c:
                 post_parts.append(c)
                 post_params.extend(p)
 
-    cte_base = f"""
-    BaseRows AS (
+    sales_branch_sql = f"""
         SELECT
             B.branch_id,
             B.filial_nome,
-            NF.COD_NF AS cod_nf,
+            NF.COD_NF AS cod_nf_venda,
             CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
             CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
             {id_expr} AS identificador_fiscal,
@@ -596,8 +619,10 @@ def _compile_vendas(
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
             CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_vendida,
+            CAST(0.0 AS FLOAT) AS qtd_devolvida,
             CAST(ISNULL(NFI.VLR_BRUTO_ITEM, ISNULL(NFI.VLR_LIQUIDO_ITEM, 0)) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_bruto,
-            CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_liquido
+            CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_liquido,
+            CAST(0.0 AS FLOAT) AS valor_devolvido
         FROM NF_ITENS NFI WITH (NOLOCK)
         INNER JOIN NF_MESTRE NF WITH (NOLOCK)
             ON NF.COD_NF = NFI.COD_NF AND NF.COD_FILIAL = NFI.COD_FILIAL AND NF.COD_EMPRESA = NFI.COD_EMPRESA
@@ -613,6 +638,141 @@ def _compile_vendas(
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
         LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NF.COD_CLI
         WHERE {' AND '.join(pre_parts)}
+    """
+
+    union_branches = [sales_branch_sql]
+    returns_params: List[Any] = []
+    tables_used = [
+        "NF_MESTRE (NOLOCK)",
+        "NF_ITENS (NOLOCK)",
+        "PEDIDOS_VENDA (NOLOCK)",
+        "LOCAL_ESTOQUE (NOLOCK)",
+        "PARAMETROS_FISCAIS (NOLOCK)",
+        "LANCTOS_CRECEBER (NOLOCK)",
+        "ITENS_ESTOQUE_GERAL (NOLOCK)",
+        "EDITORA (NOLOCK)",
+        "CLIENTES (NOLOCK)",
+    ]
+
+    if include_sales_returns:
+        ret_emit_local_nome = (
+            "CAST(RTRIM(LTRIM(ISNULL(NULLIF(LE.NOM_LOCAL, ''), "
+            "CASE WHEN COALESCE(PV.COD_LOCAL, PF.COD_LOCAL) IS NOT NULL "
+            "THEN N'LOCAL #' + CAST(COALESCE(PV.COD_LOCAL, PF.COD_LOCAL) AS NVARCHAR(20)) "
+            "ELSE N'(SEM LOCAL)' END))) AS NVARCHAR(160))"
+        )
+        ret_rec_local_nome = (
+            "CAST(RTRIM(LTRIM(ISNULL(NULLIF(LE.NOM_LOCAL, ''), "
+            "CASE WHEN COALESCE(NE.COD_LOCAL, PF.COD_LOCAL) IS NOT NULL "
+            "THEN N'LOCAL #' + CAST(COALESCE(NE.COD_LOCAL, PF.COD_LOCAL) AS NVARCHAR(20)) "
+            "ELSE N'(SEM LOCAL)' END))) AS NVARCHAR(160))"
+        )
+        returns_mestre_sql = f"""
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            CAST(NULL AS INT) AS cod_nf_venda,
+            CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            N'EDEVSIM' AS identificador_fiscal,
+            N'DEVOLUÇÃO DE VENDA (EMITIDA)' AS operacao_fiscal,
+            {param_expr} AS parametro_fiscal,
+            N'DEVOLUÇÃO' AS gerou_financeiro,
+            CAST(RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            ISNULL(COALESCE(PV.COD_LOCAL, PF.COD_LOCAL), 0) AS cod_local,
+            {ret_emit_local_nome} AS local_estoque,
+            ISNULL(NF.COD_CLI, 0) AS cod_cli,
+            CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS cliente_nome,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40)) AS cliente_documento,
+            NFI.COD_ITEM AS cod_item,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
+            CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
+            CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
+            CAST(0.0 AS FLOAT) AS qtd_vendida,
+            CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_devolvida,
+            CAST(0.0 AS FLOAT) AS valor_bruto,
+            CAST(0.0 AS FLOAT) AS valor_liquido,
+            CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_devolvido
+        FROM NF_ITENS NFI WITH (NOLOCK)
+        INNER JOIN NF_MESTRE NF WITH (NOLOCK)
+            ON NF.COD_NF = NFI.COD_NF AND NF.COD_FILIAL = NFI.COD_FILIAL AND NF.COD_EMPRESA = NFI.COD_EMPRESA
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NF.COD_EMPRESA AND B.cod_filial = NF.COD_FILIAL
+        LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+            ON PF.COD_EMPRESA = NF.COD_EMPRESA AND PF.COD_FILIAL = NF.COD_FILIAL AND PF.COD_PARAM_FISCAL = NF.COD_PARAM_FISCAL
+        LEFT JOIN PEDIDOS_VENDA PV WITH (NOLOCK)
+            ON PV.COD_EMPRESA = NF.COD_EMPRESA AND PV.COD_FILIAL = NF.COD_FILIAL AND PV.COD_CLI = NF.COD_CLI AND PV.COD_PED_VENDA = NF.COD_PED_VENDA
+        LEFT JOIN LOCAL_ESTOQUE LE WITH (NOLOCK)
+            ON LE.COD_EMPRESA = NF.COD_EMPRESA AND LE.COD_FILIAL = NF.COD_FILIAL AND LE.COD_LOCAL = COALESCE(PV.COD_LOCAL, PF.COD_LOCAL)
+        LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
+        LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NF.COD_CLI
+        WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
+          AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+          AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')
+          AND (
+              RTRIM(LTRIM(ISNULL(PF.IDENTIFICADOR, ''))) = 'EDEVSIM'
+              OR REPLACE(RTRIM(LTRIM(ISNULL(NFI.COD_NATUREZA, ''))), '.', '') IN ({dev_cfop_in})
+          )
+    """
+        returns_entrada_sql = f"""
+        SELECT
+            B.branch_id,
+            B.filial_nome,
+            CAST(NULL AS INT) AS cod_nf_venda,
+            CAST(NE.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            N'EDEVSIM' AS identificador_fiscal,
+            N'DEVOLUÇÃO DE VENDA (RECEBIDA)' AS operacao_fiscal,
+            {param_expr} AS parametro_fiscal,
+            N'DEVOLUÇÃO' AS gerou_financeiro,
+            CAST(RTRIM(LTRIM(ISNULL(INF.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            ISNULL(COALESCE(NE.COD_LOCAL, PF.COD_LOCAL), 0) AS cod_local,
+            {ret_rec_local_nome} AS local_estoque,
+            ISNULL(NE.COD_CLI, 0) AS cod_cli,
+            CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS cliente_nome,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40)) AS cliente_documento,
+            INF.COD_ITEM AS cod_item,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
+            CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
+            CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
+            CAST(0.0 AS FLOAT) AS qtd_vendida,
+            CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT) AS qtd_devolvida,
+            CAST(0.0 AS FLOAT) AS valor_bruto,
+            CAST(0.0 AS FLOAT) AS valor_liquido,
+            CAST(ISNULL(INF.VLR_LIQUIDO_ITEM, 0) * ISNULL(INF.QTD_ITENS, 0) AS FLOAT) AS valor_devolvido
+        FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+        INNER JOIN NF_ENTRADA NE WITH (NOLOCK)
+            ON NE.COD_NF_ENTRADA = INF.COD_NF_ENTRADA AND NE.COD_FILIAL = INF.COD_FILIAL AND NE.COD_EMPRESA = INF.COD_EMPRESA
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NE.COD_EMPRESA AND B.cod_filial = NE.COD_FILIAL
+        LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+            ON PF.COD_EMPRESA = NE.COD_EMPRESA AND PF.COD_FILIAL = NE.COD_FILIAL AND PF.COD_PARAM_FISCAL = NE.COD_PARAM_FISCAL
+        LEFT JOIN LOCAL_ESTOQUE LE WITH (NOLOCK)
+            ON LE.COD_EMPRESA = NE.COD_EMPRESA AND LE.COD_FILIAL = NE.COD_FILIAL AND LE.COD_LOCAL = COALESCE(NE.COD_LOCAL, PF.COD_LOCAL)
+        LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = INF.COD_ITEM
+        LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NE.COD_CLI
+        WHERE NE.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
+          AND NE.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+          AND ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')
+          AND (
+              RTRIM(LTRIM(ISNULL(PF.IDENTIFICADOR, ''))) = 'EDEVSIM'
+              OR REPLACE(RTRIM(LTRIM(ISNULL(INF.COD_NATUREZA, ''))), '.', '') IN ({dev_cfop_in})
+          )
+    """
+        union_branches.extend([returns_mestre_sql, returns_entrada_sql])
+        returns_params.extend([dt_from, dt_to, dt_from, dt_to])
+        tables_used.extend(["NF_ENTRADA (NOLOCK)", "ITENS_NOTAS_FISCAIS (NOLOCK)"])
+
+    cte_base = f"""
+    RawSalesAndReturns AS (
+        {"UNION ALL".join(union_branches)}
+    ),
+    BaseRows AS (
+        SELECT U.*
+        FROM RawSalesAndReturns U
+        WHERE {' AND '.join(shared_parts)}
     )"""
 
     if clean_spec.group_by == "NONE":
@@ -621,11 +781,16 @@ def _compile_vendas(
         SELECT
             data_emissao, nro_nf, identificador_fiscal, operacao_fiscal, parametro_fiscal, gerou_financeiro,
             cfop, filial_nome, cod_local, local_estoque, cod_cli, cliente_nome, cliente_documento,
-            isbn, titulo, editora, 1 AS qtd_nfs, 1 AS qtd_skus,
+            isbn, titulo, editora,
+            CASE WHEN cod_nf_venda IS NOT NULL THEN 1 ELSE 0 END AS qtd_nfs,
+            1 AS qtd_skus,
             qtd_vendida,
+            qtd_devolvida,
             CASE WHEN qtd_vendida > 0 THEN ROUND(valor_liquido / qtd_vendida, 2) ELSE 0.0 END AS preco_unitario,
             ROUND(valor_bruto, 2) AS valor_bruto,
             ROUND(valor_liquido, 2) AS valor_liquido,
+            ROUND(valor_devolvido, 2) AS valor_devolvido,
+            ROUND(valor_liquido - valor_devolvido, 2) AS venda_liquida_real,
             CASE WHEN valor_bruto > 0 THEN ROUND(((valor_bruto - valor_liquido) / valor_bruto) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows
     )"""
@@ -637,11 +802,14 @@ def _compile_vendas(
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             MAX(isbn) AS isbn, MAX(titulo) AS titulo, MAX(editora) AS editora,
-            COUNT(DISTINCT cod_nf) AS qtd_nfs, 1 AS qtd_skus,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, 1 AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
             CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
             ROUND(SUM(valor_bruto), 2) AS valor_bruto,
             ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
             CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows GROUP BY cod_item
     )"""
@@ -654,11 +822,14 @@ def _compile_vendas(
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo,
             CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END AS editora,
-            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
             CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
             ROUND(SUM(valor_bruto), 2) AS valor_bruto,
             ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
             CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END
     )"""
@@ -671,11 +842,14 @@ def _compile_vendas(
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque,
             cod_cli, MAX(cliente_nome) AS cliente_nome, MAX(cliente_documento) AS cliente_documento,
             N'' AS isbn, N'' AS titulo, N'' AS editora,
-            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
             CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
             ROUND(SUM(valor_bruto), 2) AS valor_bruto,
             ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
             CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows GROUP BY cod_cli
     )"""
@@ -687,11 +861,14 @@ def _compile_vendas(
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, filial_nome, cod_local, local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo, N'' AS editora,
-            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
             CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
             ROUND(SUM(valor_bruto), 2) AS valor_bruto,
             ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
             CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows GROUP BY branch_id, filial_nome, cod_local, local_estoque
     )"""
@@ -703,11 +880,14 @@ def _compile_vendas(
             NULL AS data_emissao, N'' AS nro_nf, identificador_fiscal, operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo, N'' AS editora,
-            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
             CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
             ROUND(SUM(valor_bruto), 2) AS valor_bruto,
             ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
             CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows GROUP BY identificador_fiscal, operacao_fiscal
     )"""
@@ -719,11 +899,14 @@ def _compile_vendas(
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo, N'' AS editora,
-            COUNT(DISTINCT cod_nf) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
             CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
             ROUND(SUM(valor_bruto), 2) AS valor_bruto,
             ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
             CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
         FROM BaseRows GROUP BY branch_id, filial_nome
     )"""
@@ -740,7 +923,10 @@ def _compile_vendas(
             THEN ROUND(((SUM(ISNULL(F.valor_bruto, 0)) - SUM(ISNULL(F.valor_liquido, 0))) / SUM(ISNULL(F.valor_bruto, 0))) * 100.0, 2)
             ELSE 0.0 END AS metric_2,
         ROUND(SUM(ISNULL(F.valor_bruto, 0)), 2) AS metric_3,
-        ROUND(SUM(ISNULL(F.valor_liquido, 0)), 2) AS metric_4
+        ROUND(SUM(ISNULL(F.valor_liquido, 0)), 2) AS metric_4,
+        SUM(ISNULL(F.qtd_devolvida, 0)) AS qtd_devolvida,
+        ROUND(SUM(ISNULL(F.valor_devolvido, 0)), 2) AS valor_devolvido,
+        ROUND(SUM(ISNULL(F.venda_liquida_real, 0)), 2) AS venda_liquida_real
     FROM FinalSet F WHERE {post_where_sql}
     """
     data_sql, pag_mode = _finalize_paginated_query(
@@ -750,18 +936,8 @@ def _compile_vendas(
         "spec": clean_spec,
         "summary_sql": summary_sql,
         "data_sql": data_sql,
-        "params": tuple(pre_params + post_params),
-        "tables_used": [
-            "NF_MESTRE (NOLOCK)",
-            "NF_ITENS (NOLOCK)",
-            "PEDIDOS_VENDA (NOLOCK)",
-            "LOCAL_ESTOQUE (NOLOCK)",
-            "PARAMETROS_FISCAIS (NOLOCK)",
-            "LANCTOS_CRECEBER (NOLOCK)",
-            "ITENS_ESTOQUE_GERAL (NOLOCK)",
-            "EDITORA (NOLOCK)",
-            "CLIENTES (NOLOCK)",
-        ],
+        "params": tuple(sales_params + returns_params + shared_params + post_params),
+        "tables_used": tables_used,
         "pagination_mode": pag_mode,
         "uses_local_stock": False,
     }
@@ -803,7 +979,8 @@ def _compile_notas_fiscais(
             v = str(f.value or "").strip().upper()
             if v.startswith("S"):
                 include_recebidas = False
-            elif v.startswith("E"):
+            elif v.startswith("E") and v not in ("EDEVSIM", "EDEVOLU"):
+                # EDEVSIM (Devolução de Venda) e EDEVOLU (Devolução de Consignação) podem existir tanto em NF_MESTRE quanto em NF_ENTRADA
                 include_emitidas = False
 
     if not include_emitidas and not include_recebidas:

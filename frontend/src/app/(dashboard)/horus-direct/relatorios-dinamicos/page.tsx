@@ -2877,13 +2877,15 @@ export default function HorusRelatoriosDinamicosPage() {
                               const isBalanceCol =
                                 col.key === 'saldo_previsto' ||
                                 col.key === 'saldo_realizado' ||
-                                col.key === 'saldo_liquido';
+                                col.key === 'saldo_liquido' ||
+                                col.key === 'venda_liquida_real';
                               const isPositiveBalance = isBalanceCol && Number(rawVal) > 0;
                               const isDanger =
                                 (col.key === 'saldo_disponivel' && Number(rawVal) <= 0) ||
                                 (col.key === 'status_titulo' && strVal === 'VENCIDO') ||
                                 (col.key === 'situacao_nf' && strVal === 'CANCELADA') ||
                                 (col.key === 'valor_vencido' && Number(rawVal) > 0) ||
+                                ((col.key === 'valor_devolvido' || col.key === 'qtd_devolvida') && Number(rawVal) > 0) ||
                                 (isBalanceCol && Number(rawVal) < 0);
                               return (
                                 <td
@@ -2910,6 +2912,8 @@ export default function HorusRelatoriosDinamicosPage() {
                                       className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
                                         strVal === 'SIM'
                                           ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                          : strVal === 'DEVOLUÇÃO'
+                                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                                           : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
                                       }`}
                                     >
