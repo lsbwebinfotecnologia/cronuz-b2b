@@ -163,7 +163,12 @@ def _finalize_paginated_query(
     select_cols_sql = ", ".join(f"F.{col}" for col in clean_spec.columns)
     order_col = clean_spec.sort_by
     order_dir = "ASC" if clean_spec.sort_dir == "ASC" else "DESC"
-    order_clause = f"ORDER BY F.{order_col} {order_dir}, {tie_breaker}"
+    # SQL Server rejeita colunas duplicadas no ORDER BY ("Columns in the order by list must be unique.")
+    tie_col = tie_breaker.split()[0].replace("F.", "").strip()
+    if tie_col.lower() == order_col.lower():
+        order_clause = f"ORDER BY F.{order_col} {order_dir}"
+    else:
+        order_clause = f"ORDER BY F.{order_col} {order_dir}, {tie_breaker}"
 
     if for_export:
         if export_limit and export_limit > 0:

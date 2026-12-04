@@ -119,8 +119,35 @@ def test_seller_guided_question_hides_technical_branch_codes():
         assert "Fil " not in str(opt.get("badge") or "")
 
 
+def test_order_by_never_repeats_columns():
+    import re
+    for ds_id, ds_meta in DATASETS.items():
+        for mode_obj in ds_meta["group_modes"]:
+            mode = mode_obj["id"]
+            for col_key, col_meta in ds_meta["fields"].items():
+                if mode not in col_meta["modes"] or not col_meta["sortable"]:
+                    continue
+                spec = make_default_spec_for_dataset(ds_id)
+                spec.group_by = mode
+                spec.columns = list(ds_meta["default_columns_by_group"][mode])
+                spec.sort_by = col_key
+                spec = spec.sanitize()
+                compiled = compile_report_sql(spec, SAMPLE_BRANCHES, legacy_pagination=False)
+                # Verifica a última cláusula ORDER BY (a da query principal)
+                matches = re.findall(r"ORDER BY\s+([^\n\r)]+)", compiled["data_sql"], flags=re.IGNORECASE)
+                assert matches, f"Sem ORDER BY em {ds_id}/{mode}/{col_key}"
+                cols_in_order = [
+                    part.strip().split()[0].replace("F.", "").lower()
+                    for part in matches[-1].split(",")
+                ]
+                assert len(cols_in_order) == len(set(cols_in_order)), (
+                    f"ORDER BY duplicado em {ds_id}/{mode}/{col_key}: {matches[-1]}"
+                )
+
+
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()
+    test_order_by_never_repeats_columns()
     test_local_intent_detection_all_domains()
     test_seller_guided_question_hides_technical_branch_codes()
     print("ALL HORUS DYNAMIC REPORTS V2 TESTS PASSED OK!")
