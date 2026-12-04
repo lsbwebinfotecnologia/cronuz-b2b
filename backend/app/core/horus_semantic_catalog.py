@@ -18,6 +18,7 @@ REGRA ARQUITETURAL:
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import os
@@ -733,6 +734,150 @@ def _match_branches_from_text(txt: str, branches: List[Dict[str, Any]]) -> Tuple
     return None, False
 
 
+_PT_MONTHS: Dict[str, int] = {
+    "janeiro": 1, "jan": 1,
+    "fevereiro": 2, "fev": 2,
+    "marco": 3, "mar": 3,
+    "abril": 4, "abr": 4,
+    "maio": 5, "mai": 5,
+    "junho": 6, "jun": 6,
+    "julho": 7, "jul": 7,
+    "agosto": 8, "ago": 8,
+    "setembro": 9, "set": 9,
+    "outubro": 10, "out": 10,
+    "novembro": 11, "nov": 11,
+    "dezembro": 12, "dez": 12,
+}
+
+_PT_MONTH_NAMES: Dict[int, str] = {
+    1: "Janeiro", 2: "Fevereiro", 3: "Março", 4: "Abril",
+    5: "Maio", 6: "Junho", 7: "Julho", 8: "Agosto",
+    9: "Setembro", 10: "Outubro", 11: "Novembro", 12: "Dezembro",
+}
+
+
+def _fmt_iso_to_br(iso_str: str) -> str:
+    if len(iso_str) == 10 and iso_str[4] == "-" and iso_str[7] == "-":
+        return f"{iso_str[8:10]}/{iso_str[5:7]}/{iso_str[0:4]}"
+    return iso_str
+
+
+def _month_bounds(year: int, month: int) -> Tuple[str, str]:
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+
+
+def _extract_date_range_from_text(txt: str) -> Optional[Tuple[str, str, str]]:
+    """
+    Extrai período de datas em linguagem natural pt-BR.
+    Retorna (date_from_iso, date_to_iso, descricao_humana) ou None.
+    Exemplos suportados:
+    - "01/11/2026 a 30/11/2026" / "de 01/11 ate 15/11" / "2026-11-01 a 2026-11-30"
+    - "mes de novembro de 2026" / "novembro/2026" / "novembro 2025" / "novembro"
+    - "11/2026"
+    - "mes passado" / "mes anterior" / "mes atual" / "ultimos 30 dias" / "hoje" / "ontem"
+    - "ano de 2026" / "ano passado" / "este ano"
+    """
+    today = _today_brt()
+
+    # 1. Intervalo explícito ISO (YYYY-MM-DD ... YYYY-MM-DD)
+    iso_dates = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", txt)
+    if len(iso_dates) >= 2:
+        d1, d2 = sorted([iso_dates[0], iso_dates[1]])
+        return d1, d2, f"{_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)}"
+
+    # 2. Intervalo explícito BR (DD/MM/YYYY ou DD/MM/YY ou DD/MM)
+    br_matches = re.findall(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", txt)
+    if len(br_matches) >= 2:
+        parsed_dates: List[date] = []
+        for dd_s, mm_s, yy_s in br_matches[:2]:
+            dd_i, mm_i = int(dd_s), int(mm_s)
+            if not (1 <= mm_i <= 12 and 1 <= dd_i <= 31):
+                continue
+            if yy_s:
+                yy_i = int(yy_s)
+                if yy_i < 100:
+                    yy_i += 2000
+            else:
+                yy_i = today.year
+            try:
+                parsed_dates.append(date(yy_i, mm_i, dd_i))
+            except ValueError:
+                pass
+        if len(parsed_dates) == 2:
+            d1_obj, d2_obj = sorted(parsed_dates)
+            d1, d2 = d1_obj.strftime("%Y-%m-%d"), d2_obj.strftime("%Y-%m-%d")
+            return d1, d2, f"{_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)}"
+
+    # 3. Mês nomeado em português (ex.: "mes de novembro de 2026", "novembro/2026", "novembro 2025", "novembro")
+    full_months = "janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro"
+    short_months = "jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez"
+    m_full = re.search(rf"\b({full_months})\b(?:\s*(?:de|/|do\s+ano\s+de)?\s*(20\d{{2}}))?", txt)
+    m_short = re.search(rf"\b({short_months})\s*(?:/|\s+de\s+|\s+)(20\d{{2}})\b", txt)
+    m_match = m_full or m_short
+    if m_match:
+        m_name = m_match.group(1)
+        m_num = _PT_MONTHS.get(m_name)
+        if m_num:
+            yr_str = m_match.group(2)
+            if yr_str:
+                yr = int(yr_str)
+            else:
+                # Se o mês já passou ou é o atual neste ano, usa ano atual; senão, ano anterior
+                yr = today.year if m_num <= today.month else today.year - 1
+            d1, d2 = _month_bounds(yr, m_num)
+            return d1, d2, f"{_PT_MONTH_NAMES[m_num]}/{yr} ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})"
+
+    # 4. Formato MM/YYYY (ex.: "11/2026")
+    m_mmyyyy = re.search(r"\b(0?[1-9]|1[0-2])/(20\d{2})\b", txt)
+    if m_mmyyyy:
+        m_num, yr = int(m_mmyyyy.group(1)), int(m_mmyyyy.group(2))
+        d1, d2 = _month_bounds(yr, m_num)
+        return d1, d2, f"{_PT_MONTH_NAMES[m_num]}/{yr} ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})"
+
+    # 5. Períodos relativos ("ultimos N dias", "mes passado", "mes atual", "hoje", "ontem", "ano passado", "ano de YYYY")
+    m_days = re.search(r"(?:ultimos|ultimas|dos|nos)?\s*(\d{1,3})\s*dias", txt)
+    if m_days:
+        days_n = max(1, min(365, int(m_days.group(1))))
+        d1, d2 = default_date_range_for_days(days_n)
+        return d1, d2, f"últimos {days_n} dias ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})"
+
+    if any(k in txt for k in ("mes passado", "mes anterior", "ultimo mes")):
+        prev_last = today.replace(day=1) - timedelta(days=1)
+        d1, d2 = _month_bounds(prev_last.year, prev_last.month)
+        return d1, d2, f"Mês Passado — {_PT_MONTH_NAMES[prev_last.month]}/{prev_last.year} ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})"
+
+    if any(k in txt for k in ("mes atual", "este mes", "esse mes")):
+        d1 = today.replace(day=1).strftime("%Y-%m-%d")
+        d2 = today.strftime("%Y-%m-%d")
+        return d1, d2, f"Mês Atual ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})"
+
+    if "ontem" in txt:
+        y = (today - timedelta(days=1)).strftime("%Y-%m-%d")
+        return y, y, f"Ontem ({_fmt_iso_to_br(y)})"
+
+    if "hoje" in txt:
+        t = today.strftime("%Y-%m-%d")
+        return t, t, f"Hoje ({_fmt_iso_to_br(t)})"
+
+    if any(k in txt for k in ("ano passado", "ano anterior")):
+        yr = today.year - 1
+        return f"{yr}-01-01", f"{yr}-12-31", f"Ano de {yr} (01/01/{yr} até 31/12/{yr})"
+
+    if any(k in txt for k in ("este ano", "esse ano", "ano atual")):
+        yr = today.year
+        d2 = today.strftime("%Y-%m-%d")
+        return f"{yr}-01-01", d2, f"Ano Atual (01/01/{yr} até {_fmt_iso_to_br(d2)})"
+
+    m_year = re.search(r"\b(?:ano\s+de|ano|em)\s+(20\d{2})\b", txt)
+    if m_year:
+        yr = int(m_year.group(1))
+        d2 = today.strftime("%Y-%m-%d") if yr == today.year else f"{yr}-12-31"
+        return f"{yr}-01-01", d2, f"Ano de {yr} (01/01/{yr} até {_fmt_iso_to_br(d2)})"
+
+    return None
+
+
 def _parse_local_report_intent(
     message: str,
     current_spec: ReportSpec,
@@ -773,28 +918,16 @@ def _parse_local_report_intent(
             steps.append("branches")
         notes.append("todas as filiais" if not b_ids else f"{len(b_ids)} filial(is)")
 
-    # Período em dias ("ultimos 7/15/30/60/90 dias" ou "mes atual" ou "hoje")
-    m_days = re.search(r"(?:ultimos|ultimas|dos|nos)?\s*(\d{1,3})\s*dias", txt)
+    # Período natural (meses nomeados, datas explícitas, mês passado, últimos N dias, ano...)
     if ds_meta["supports_date_range"]:
-        if m_days:
-            days_n = max(1, min(365, int(m_days.group(1))))
-            spec.date_from, spec.date_to = default_date_range_for_days(days_n)
+        parsed_dt = _extract_date_range_from_text(txt)
+        if parsed_dt is not None:
+            d1, d2, dt_desc = parsed_dt
+            spec.date_from = d1
+            spec.date_to = d2
             if "date_range" not in steps:
                 steps.append("date_range")
-            notes.append(f"últimos {days_n} dias")
-        elif "mes atual" in txt or "este mes" in txt or "esse mes" in txt:
-            today = _today_brt()
-            spec.date_from = today.replace(day=1).strftime("%Y-%m-%d")
-            spec.date_to = today.strftime("%Y-%m-%d")
-            if "date_range" not in steps:
-                steps.append("date_range")
-            notes.append("mês atual")
-        elif "hoje" in txt:
-            today_s = _today_brt().strftime("%Y-%m-%d")
-            spec.date_from, spec.date_to = today_s, today_s
-            if "date_range" not in steps:
-                steps.append("date_range")
-            notes.append("hoje")
+            notes.append(f"período {dt_desc}")
 
     # Regras específicas por domínio
     if spec.dataset_id == "estoque_produtos":
@@ -860,18 +993,50 @@ def _parse_local_report_intent(
             spec.group_by = "EDITORA"
             spec.columns = list(ds_meta["default_columns_by_group"]["EDITORA"])
             steps.append("grouping")
+            notes.append("agrupado por Editora")
         elif any(k in txt for k in ("por cliente", "clientes")):
             spec.group_by = "CLIENTE"
             spec.columns = list(ds_meta["default_columns_by_group"]["CLIENTE"])
             steps.append("grouping")
+            notes.append("agrupado por Cliente")
         elif any(k in txt for k in ("por filial", "entre filiais")):
             spec.group_by = "FILIAL"
             spec.columns = list(ds_meta["default_columns_by_group"]["FILIAL"])
             steps.append("grouping")
+            notes.append("agrupado por Filial")
         elif any(k in txt for k in ("nota a nota", "analitico", "detalhado", "por nf")):
             spec.group_by = "NONE"
             spec.columns = list(ds_meta["default_columns_by_group"]["NONE"])
             steps.append("grouping")
+            notes.append("analítico por NF e Item")
+        elif any(k in txt for k in ("por produto", "por isbn", "ranking")):
+            spec.group_by = "ITEM"
+            spec.columns = list(ds_meta["default_columns_by_group"]["ITEM"])
+            steps.append("grouping")
+            notes.append("ranking por Produto")
+
+        # Filtros explícitos de editora / cliente / ISBN em Vendas
+        m_ed_v = re.search(r"(?:da\s+|de\s+)?editora\s+([a-z0-9\s&\-\.]{2,40})", txt)
+        if m_ed_v:
+            raw_ed = re.split(r"\b(?:por|agrupado|ordenado|com|da filial|na filial|filial|onde|que|no mes|mes|de 20|entre|do cliente|cliente)\b", m_ed_v.group(1).strip())[0].strip()
+            if raw_ed and raw_ed not in ("s", "todas", "especifica"):
+                spec.filters = [f for f in spec.filters if f.field != "editora"]
+                spec.filters.append(ReportFilter(field="editora", operator="contains", value=raw_ed.upper()))
+                notes.append(f"editora '{raw_ed.upper()}'")
+
+        m_cli_v = re.search(r"(?:do\s+|de\s+)?cliente\s+([a-z0-9\s&\-\.]{2,40})", txt)
+        if m_cli_v:
+            raw_c = re.split(r"\b(?:por|agrupado|ordenado|com|da filial|na filial|filial|onde|que|no mes|mes|de 20|entre|da editora|editora)\b", m_cli_v.group(1).strip())[0].strip()
+            if raw_c and raw_c not in ("s", "todos", "especifico", "x"):
+                spec.filters = [f for f in spec.filters if f.field != "cliente_nome"]
+                spec.filters.append(ReportFilter(field="cliente_nome", operator="contains", value=raw_c.upper()))
+                notes.append(f"cliente '{raw_c.upper()}'")
+
+        m_isbn_v = re.search(r"\b(97[89]\d{10})\b", txt)
+        if m_isbn_v:
+            spec.filters = [f for f in spec.filters if f.field != "isbn"]
+            spec.filters.append(ReportFilter(field="isbn", operator="eq", value=m_isbn_v.group(1)))
+            notes.append(f"ISBN {m_isbn_v.group(1)}")
 
     elif spec.dataset_id == "clientes_cnpj":
         if any(k in txt for k in ("filial", "filiais", "da empresa", "minhas filiais")) and "cliente" not in txt:
@@ -1031,11 +1196,13 @@ def build_next_guided_question(
                 {
                     "step": "date_range",
                     "question": "Qual período de vendas você deseja analisar?",
-                    "helper": "Você também pode informar qualquer data exata na aba Colunas & Filtros (Alt+2).",
+                    "helper": "Escolha um atalho, selecione as datas exatas abaixo ou digite o mês desejado (ex.: 'novembro de 2026').",
+                    "allow_date_range_input": True,
                     "options": [
                         {"id": "date_range:7", "label": "Últimos 7 dias", "step": "date_range", "value": "7"},
                         {"id": "date_range:30", "label": "Últimos 30 dias", "badge": "Recomendado", "step": "date_range", "value": "30"},
                         {"id": "date_range:MONTH", "label": "Mês Atual", "step": "date_range", "value": "MONTH"},
+                        {"id": "date_range:LAST_MONTH", "label": "Mês Passado", "step": "date_range", "value": "LAST_MONTH"},
                         {"id": "date_range:90", "label": "Últimos 90 dias", "step": "date_range", "value": "90"},
                     ],
                 },
@@ -1176,15 +1343,30 @@ def apply_quick_answer(
             ack = "Perfeito! Vou trazer todos os itens (com e sem saldo)."
 
     elif step == "date_range":
-        if value == "MONTH":
+        if isinstance(value, dict) and value.get("date_from") and value.get("date_to"):
+            d1 = str(value["date_from"]).strip()[:10]
+            d2 = str(value["date_to"]).strip()[:10]
+            if d1 > d2:
+                d1, d2 = d2, d1
+            new_spec.date_from = d1
+            new_spec.date_to = d2
+            ack = f"Período definido: {_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)}."
+        elif value == "MONTH":
             today = _today_brt()
             new_spec.date_from = today.replace(day=1).strftime("%Y-%m-%d")
             new_spec.date_to = today.strftime("%Y-%m-%d")
-            ack = "Período definido: Mês Atual."
+            ack = f"Período definido: Mês Atual ({_fmt_iso_to_br(new_spec.date_from)} até {_fmt_iso_to_br(new_spec.date_to)})."
+        elif value == "LAST_MONTH":
+            today = _today_brt()
+            prev_last = today.replace(day=1) - timedelta(days=1)
+            d1, d2 = _month_bounds(prev_last.year, prev_last.month)
+            new_spec.date_from = d1
+            new_spec.date_to = d2
+            ack = f"Período definido: Mês Passado — {_PT_MONTH_NAMES[prev_last.month]}/{prev_last.year} ({_fmt_iso_to_br(d1)} até {_fmt_iso_to_br(d2)})."
         else:
             days = int(value) if str(value).isdigit() else 30
             new_spec.date_from, new_spec.date_to = default_date_range_for_days(days)
-            ack = f"Período definido: últimos {days} dias."
+            ack = f"Período definido: últimos {days} dias ({_fmt_iso_to_br(new_spec.date_from)} até {_fmt_iso_to_br(new_spec.date_to)})."
 
     elif step == "client_scope":
         if value == "FILIAIS":

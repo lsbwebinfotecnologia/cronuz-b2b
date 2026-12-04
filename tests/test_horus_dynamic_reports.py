@@ -145,9 +145,43 @@ def test_order_by_never_repeats_columns():
                 )
 
 
+def test_natural_language_date_ranges_and_custom_period():
+    base_v = make_default_spec_for_dataset("vendas_faturamento")
+
+    # Caso exato reportado pelo usuário
+    s1, st1, msg1 = _parse_local_report_intent("precisa ser do mes de novembro de 2026", base_v, SAMPLE_BRANCHES, [])
+    assert s1.dataset_id == "vendas_faturamento"
+    assert s1.date_from == "2026-11-01" and s1.date_to == "2026-11-30", f"Esperado nov/2026, obtido {s1.date_from}..{s1.date_to}"
+    assert "date_range" in st1
+    assert "Novembro/2026" in msg1
+
+    # Intervalo explícito BR + filtro de editora
+    s2, st2, _ = _parse_local_report_intent("vendas de 01/10/2026 a 15/10/2026 da editora Record por cliente", base_v, SAMPLE_BRANCHES, [])
+    assert s2.date_from == "2026-10-01" and s2.date_to == "2026-10-15"
+    assert s2.group_by == "CLIENTE"
+    assert any(f.field == "editora" and f.value == "RECORD" for f in s2.filters)
+
+    # Mês bissexto (MM/YYYY)
+    s3, _, _ = _parse_local_report_intent("vendas de 02/2024", base_v, SAMPLE_BRANCHES, [])
+    assert s3.date_from == "2024-02-01" and s3.date_to == "2024-02-29"
+
+    # Mês passado via quick answer e período customizado via date picker
+    s4, _, ack4 = apply_quick_answer(base_v, [], "date_range", "LAST_MONTH")
+    assert s4.date_from and s4.date_to and "Mês Passado" in ack4
+
+    s5, _, ack5 = apply_quick_answer(base_v, [], "date_range", {"date_from": "2026-11-01", "date_to": "2026-11-30"})
+    assert s5.date_from == "2026-11-01" and s5.date_to == "2026-11-30"
+    assert "01/11/2026 até 30/11/2026" in ack5
+
+    # Pergunta guiada de vendas deve oferecer seletor de período customizado
+    q, _ = build_next_guided_question(base_v, [SAMPLE_BRANCHES[0]], [], is_master=False)
+    assert q is not None and q["step"] == "date_range" and q.get("allow_date_range_input") is True
+
+
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()
     test_order_by_never_repeats_columns()
     test_local_intent_detection_all_domains()
+    test_natural_language_date_ranges_and_custom_period()
     test_seller_guided_question_hides_technical_branch_codes()
     print("ALL HORUS DYNAMIC REPORTS V2 TESTS PASSED OK!")

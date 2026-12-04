@@ -158,6 +158,7 @@ interface GuidedQuestion {
   question: string;
   helper?: string;
   allow_text_input?: boolean;
+  allow_date_range_input?: boolean;
   text_placeholder?: string;
   options: GuidedOption[];
 }
@@ -265,6 +266,15 @@ function isoDateDaysAgo(days: number): { from: string; to: string } {
   return { from, to };
 }
 
+function formatIsoDateBR(iso?: string | null): string {
+  if (!iso) return '—';
+  const s = String(iso).slice(0, 10);
+  if (s.length === 10 && s[4] === '-' && s[7] === '-') {
+    return `${s.slice(8, 10)}/${s.slice(5, 7)}/${s.slice(0, 4)}`;
+  }
+  return s;
+}
+
 export default function HorusRelatoriosDinamicosPage() {
   // ── Bootstrap & Catálogo ───────────────────────────────────────────────────
   const [loadingBootstrap, setLoadingBootstrap] = useState(true);
@@ -298,6 +308,8 @@ export default function HorusRelatoriosDinamicosPage() {
   ]);
   const [promptInput, setPromptInput] = useState('');
   const [inlineStepInput, setInlineStepInput] = useState('');
+  const [inlineDateFrom, setInlineDateFrom] = useState('');
+  const [inlineDateTo, setInlineDateTo] = useState('');
   const [answeredSteps, setAnsweredSteps] = useState<string[]>([]);
   const [nextQuestion, setNextQuestion] = useState<GuidedQuestion | null>(null);
   const [readyToRun, setReadyToRun] = useState(false);
@@ -411,6 +423,11 @@ export default function HorusRelatoriosDinamicosPage() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages, nextQuestion]);
+
+  useEffect(() => {
+    if (spec.date_from) setInlineDateFrom(spec.date_from);
+    if (spec.date_to) setInlineDateTo(spec.date_to);
+  }, [spec.date_from, spec.date_to]);
 
   // ── Troca de Domínio ───────────────────────────────────────────────────────
   const handleSelectDataset = async (dsId: DatasetId) => {
@@ -1248,6 +1265,56 @@ export default function HorusRelatoriosDinamicosPage() {
                     ))}
                   </div>
 
+                  {nextQuestion.allow_date_range_input && (
+                    <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-900/60 space-y-2">
+                      <p className="text-xs font-bold uppercase text-indigo-900 dark:text-indigo-300 flex items-center gap-1.5">
+                        <Calendar className="w-3.5 h-3.5" />
+                        Ou selecione por período específico
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                        <div className="sm:col-span-4">
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                            Data Inicial
+                          </label>
+                          <input
+                            type="date"
+                            value={inlineDateFrom}
+                            onChange={(e) => setInlineDateFrom(e.target.value)}
+                            className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                            Data Final
+                          </label>
+                          <input
+                            type="date"
+                            value={inlineDateTo}
+                            onChange={(e) => setInlineDateTo(e.target.value)}
+                            className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <button
+                            type="button"
+                            disabled={!inlineDateFrom || !inlineDateTo || assistantLoading}
+                            onClick={() =>
+                              handleQuickAnswer({
+                                id: 'date_range_custom',
+                                label: `Período: ${formatIsoDateBR(inlineDateFrom)} até ${formatIsoDateBR(inlineDateTo)}`,
+                                step: 'date_range',
+                                value: { date_from: inlineDateFrom, date_to: inlineDateTo },
+                              })
+                            }
+                            className="w-full px-4 py-2 rounded-xl bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-[13px] font-semibold disabled:opacity-40 cursor-pointer"
+                          >
+                            Aplicar Período
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {nextQuestion.allow_text_input && (
                     <div className="flex flex-col sm:flex-row gap-2 pt-1">
                       <input
@@ -1380,15 +1447,35 @@ export default function HorusRelatoriosDinamicosPage() {
                   </div>
                 )}
 
-                {currentDataset?.supports_date_range && (spec.date_from || spec.date_to) && (
-                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
-                    <p className="text-xs font-semibold text-slate-500 uppercase">Período</p>
-                    <p className="font-semibold font-mono text-slate-900 dark:text-white mt-0.5 flex items-center gap-1.5">
-                      <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
-                      <span>
-                        {spec.date_from || 'Início'} até {spec.date_to || 'Hoje'}
-                      </span>
-                    </p>
+                {currentDataset?.supports_date_range && (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-500 uppercase flex items-center gap-1.5">
+                        <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                        Período
+                      </p>
+                      {(spec.date_from || spec.date_to) && (
+                        <span className="text-xs font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                          {formatIsoDateBR(spec.date_from)} → {formatIsoDateBR(spec.date_to)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="date"
+                        aria-label="Data Inicial"
+                        value={spec.date_from || ''}
+                        onChange={(e) => setSpec((p) => ({ ...p, date_from: e.target.value || null }))}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                      <input
+                        type="date"
+                        aria-label="Data Final"
+                        value={spec.date_to || ''}
+                        onChange={(e) => setSpec((p) => ({ ...p, date_to: e.target.value || null }))}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
                   </div>
                 )}
 
