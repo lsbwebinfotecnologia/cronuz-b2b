@@ -1,15 +1,15 @@
-# Dicionário Semântico Oficial — Horus ERP (SQL Server) para Relatórios Dinâmicos (V3)
+# Dicionário Semântico Oficial — Horus ERP (SQL Server) para Relatórios Dinâmicos (V4)
 
 Fonte única da verdade para o módulo **Relatórios Dinâmicos Horus Direct** (`/horus-direct/relatorios-dinamicos`).
 
 > **Regra de Ouro (Segurança, Confiabilidade & UX):**
-> - A IA **nunca** escreve SQL livre. Todo T-SQL é compilado deterministicamente em [`horus_report_compilers.py`](file:///Users/licivandosilva/.gemini/antigravity/scratch/cronuz-b2b/backend/app/core/horus_report_compilers.py) com `SELECT` puro, `WITH (NOLOCK)` e parâmetros bindados (`%s`).
+> - A IA **nunca** escreve SQL livre. Todo T-SQL é compilado deterministicamente em [`horus_report_compilers.py`](file:///Users/licivandosilva/.gemini/antigravity/scratch/cronuz-b2b/backend/app/core/horus_report_compilers.py) com `SELECT` puro, `WITH (NOLOCK)` e parâmetros bindados (`%s`) — **nunca cria Views nem objetos no SQL Server do Horus**.
 > - Respeita rigorosamente `horus_legacy_pagination` (`ROW_NUMBER()` vs `OFFSET/FETCH`) e `/logistics/branches`.
 > - Para o **Seller**, a tela oculta códigos técnicos de filial (`Emp/Fil/Local`) e diagnósticos de chave/cota (`GEMINI_API_KEY`), exibindo apenas informações operacionais limpas.
 
 ---
 
-## 1. Os 7 Domínios Homologados (V3)
+## 1. Os 8 Domínios Homologados (V4)
 
 | Domínio (`dataset_id`) | Objetivo | Tabelas Reais Horus (`WITH (NOLOCK)`) | Agrupamentos |
 |---|---|---|---|
@@ -18,8 +18,27 @@ Fonte única da verdade para o módulo **Relatórios Dinâmicos Horus Direct** (
 | `notas_fiscais` | Notas Fiscais Emitidas & Recebidas (período, operação fiscal, financeiro, volume, nº nota, cliente/fornecedor e clique para itens) | `NF_MESTRE`, `NF_ITENS`, `LANCTOS_CRECEBER`, `NF_ENTRADA`, `ITENS_NOTAS_FISCAIS`, `LANCTOS_CPAGAR_GERAL`, `PARAMETROS_FISCAIS`, `CLIENTES`, `FORNECEDORES_GERAL` | `NONE` (clicável), `OPERACAO`, `PARCEIRO`, `FILIAL` |
 | `fornecedores_cadastro` | Fornecedores cadastrados por filial, CNPJ, grupo, prazos e editoras vinculadas | `FORNECEDORES_GERAL`, `GRUPO_FORNECEDORES`, `EDITORAS_FORNEC` | `NONE`, `GRUPO`, `FILIAL` |
 | `clientes_cnpj` | Clientes PJ (CNPJ) / PF (CPF), cidade, UF, e-mail e CNPJs das filiais | `CLIENTES`, `ENDERECOS_CLIENTE`, `TABELA_UF`, `LOCALIDADES`, `FILIAL_GERAL` | `NONE`, `UF`, `FILIAIS_EMPRESA` |
-| `financeiro_receber` | Contas a Receber — títulos em aberto (`AB`), vencidos e pagos por cliente/filial | `LANCTOS_CRECEBER`, `CLIENTES`, `NF_MESTRE` (`OUTER APPLY`) | `CLIENTE`, `NONE`, `FILIAL` |
-| `financeiro_pagar` | Contas a Pagar — títulos em aberto (`AB`), vencidos e pagos por fornecedor/filial | `LANCTOS_CPAGAR_GERAL`, `FORNECEDORES_GERAL`, `DESPESAS_GERAL` | `FORNECEDOR`, `NONE`, `FILIAL` |
+| `financeiro_receber` | Contas a Receber — títulos em aberto (`AB`), vencidos e pagos, com **Forma de Recebimento** e **Origem** (`VENDA (NF)` × `LANÇAMENTO MANUAL`) | `LANCTOS_CRECEBER`, `LANCTOS_CRECEBERA` (`OUTER APPLY TOP 1`), `FORMA_PAGTO`, `CLIENTES`, `NF_MESTRE` | `CLIENTE`, `FORMA_PAGTO`, `ORIGEM`, `NONE`, `FILIAL` |
+| `financeiro_pagar` | Contas a Pagar — títulos em aberto (`AB`), vencidos e pagos, com os **4 vínculos de classificação de despesas** (Departamento, Centro de Custo, Grupo de Despesa, Tipo de Despesa), Forma de Pagamento e Origem (`COMPRA (NF)` × `PROJEÇÃO` × `LANÇAMENTO MANUAL`) | `LANCTOS_CPAGAR_GERAL`, `FORNECEDORES_GERAL`, `DEPARTAMENTOS_GERAL`, `CENTRO_CUSTOS_GERAL`, `DESPESAGRP_GERAL`, `DESPESAS_GERAL`, `FORMA_PAGTO` | `FORNECEDOR`, `DEPARTAMENTO`, `CENTRO_CUSTO`, `GRUPO_DESPESA`, `DESPESA`, `ORIGEM`, `NONE`, `FILIAL` |
+| `fluxo_caixa` | Fluxo de Caixa consolidado (com **Gráfico Interativo**): **A Receber × A Pagar (Previsto)** e **Recebido × Pago (Realizado)** com identificação clara de origem (`VENDA (NF)`, `COMPRA (NF)`, `PROJEÇÃO`, `LANÇAMENTO MANUAL`) | `LANCTOS_CRECEBER` + `LANCTOS_CPAGAR_GERAL` (poda inteligente de braços e joins nas visões agregadas) | `DIARIO`, `MENSAL`, `ORIGEM`, `FILIAL`, `NONE` |
+
+---
+
+## 1.1. Classificações Financeiras & Origens no Horus
+
+- **Contas a Pagar (`LANCTOS_CPAGAR_GERAL`) — 4 Vínculos de Despesa**:
+  1. **Departamento**: `COD_DEPARTAMENTO` → `DEPARTAMENTOS_GERAL` (`COD_EMPRESA`, `COD_FILIAL`, `COD_DEPARTAMENTO` → `NOM_DEPARTAMENTO`)
+  2. **Centro de Custo**: `COD_CENTRO_CUSTO` → `CENTRO_CUSTOS_GERAL` (`COD_EMPRESA`, `COD_FILIAL`, `COD_DEPARTAMENTO`, `COD_CENTRO_CUSTO` → `NOM_CENTRO_CUSTO`)
+  3. **Grupo de Despesa**: `COD_GRUP_DESP` → `DESPESAGRP_GERAL` (`COD_GRUP_DESP` → `NOM_GRUP_DESP`)
+  4. **Tipo de Despesa**: `COD_DESPESA` → `DESPESAS_GERAL` (`COD_DESPESA` → `NOM_DESPESA`)
+  - **Origem do Lançamento**: `NRO_LANCTO_PROJ > 0` → **`PROJEÇÃO`** | `COD_NF_ENTRADA > 0` ou `COD_NF > 0` → **`COMPRA (NF)`** | demais → **`LANÇAMENTO MANUAL`**.
+- **Contas a Receber (`LANCTOS_CRECEBER`) — Vínculo Único + Origem**:
+  - **Forma de Recebimento**: `LANCTOS_CRECEBERA.COD_FORMA` → `FORMA_PAGTO.NOM_FORMA` (via `OUTER APPLY TOP 1` sobre a PK de `LANCTOS_CRECEBERA`).
+  - **Origem do Lançamento**: `COD_NF > 0` ou `COD_PED_VENDA > 0` → **`VENDA (NF)`** | demais → **`LANÇAMENTO MANUAL`**.
+- **Fluxo de Caixa (`fluxo_caixa`)**:
+  - Títulos **Pagos (`PG`)** são alocados na **data de pagamento** (`DAT_PAGTO_*` → colunas `valor_recebido` / `valor_pago`).
+  - Títulos **Em Aberto / Vencidos (`AB`)** são alocados na **data de vencimento** (`DAT_VENC_*` → colunas `valor_a_receber` / `valor_a_pagar`).
+  - Saldos calculados: `saldo_previsto = A Receber − A Pagar`, `saldo_realizado = Recebido − Pago`, `saldo_liquido = Total Entradas − Total Saídas`.
 
 ---
 
