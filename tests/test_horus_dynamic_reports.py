@@ -281,6 +281,29 @@ def test_parametros_fiscais_vendas_and_notas_fiscais():
     assert p4.dataset_id == "notas_fiscais"
     assert any(f.field == "identificador_fiscal" and f.value == "SDOACAO" for f in p4.filters)
 
+    # 4. Vendas por Local de Estoque (PEDIDOS_VENDA.COD_LOCAL + LOCAL_ESTOQUE)
+    v_loc, _, _ = _parse_local_report_intent("vendas por local de estoque em novembro de 2026", base, SAMPLE_BRANCHES, [])
+    assert v_loc.dataset_id == "vendas_faturamento"
+    assert v_loc.group_by == "LOCAL_ESTOQUE"
+    assert v_loc.date_from == "2026-11-01" and v_loc.date_to == "2026-11-30"
+    comp_vloc = compile_report_sql(v_loc, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "PEDIDOS_VENDA" in comp_vloc["data_sql"]
+    assert "LOCAL_ESTOQUE" in comp_vloc["data_sql"]
+    assert "COALESCE(PV.COD_LOCAL, PF.COD_LOCAL)" in comp_vloc["data_sql"]
+    assert comp_vloc["data_sql"].count("%s") == len(comp_vloc["params"])
+    _ = comp_vloc["data_sql"] % tuple(["'x'"] * len(comp_vloc["params"]))
+
+    # Filtro de vendas por local específico (nome e código)
+    v_loc_f, _, _ = _parse_local_report_intent("vendas do local de estoque Mula Preta por produto", base, SAMPLE_BRANCHES, [])
+    assert v_loc_f.dataset_id == "vendas_faturamento"
+    assert v_loc_f.group_by == "ITEM"
+    assert any(f.field == "local_estoque" and f.value == "MULA PRETA" for f in v_loc_f.filters)
+
+    v_loc_c, _, _ = _parse_local_report_intent("vendas do local 12 por cliente", base, SAMPLE_BRANCHES, [])
+    assert v_loc_c.dataset_id == "vendas_faturamento"
+    assert v_loc_c.group_by == "CLIENTE"
+    assert any(f.field == "cod_local" and str(f.value) == "12" for f in v_loc_c.filters)
+
 
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()

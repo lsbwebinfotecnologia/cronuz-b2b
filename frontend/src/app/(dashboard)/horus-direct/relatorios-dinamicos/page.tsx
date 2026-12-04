@@ -406,6 +406,8 @@ export default function HorusRelatoriosDinamicosPage() {
   const [fieldSearch, setFieldSearch] = useState('');
   const [publisherSuggestions, setPublisherSuggestions] = useState<{ cod_editora: number; nome: string }[]>([]);
   const [loadingPublishers, setLoadingPublishers] = useState(false);
+  const [stockLocationSuggestions, setStockLocationSuggestions] = useState<{ cod_local: number; nome: string }[]>([]);
+  const [loadingStockLocations, setLoadingStockLocations] = useState(false);
 
   // ── Resultado & Planilha ───────────────────────────────────────────────────
   const [executing, setExecuting] = useState(false);
@@ -996,6 +998,26 @@ export default function HorusRelatoriosDinamicosPage() {
       // silencioso
     } finally {
       setLoadingPublishers(false);
+    }
+  };
+
+  const searchStockLocations = async (term: string) => {
+    const token = getToken();
+    if (!token || !horusSqlEnabled) return;
+    setLoadingStockLocations(true);
+    try {
+      const res = await fetch(
+        `${API}/horus-direct/reports/stock-locations?q=${encodeURIComponent(term)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setStockLocationSuggestions(data.locations || []);
+      }
+    } catch {
+      // silencioso
+    } finally {
+      setLoadingStockLocations(false);
     }
   };
 
@@ -2110,11 +2132,23 @@ export default function HorusRelatoriosDinamicosPage() {
                             <div className="relative">
                               <input
                                 type="text"
-                                list={flt.field === 'editora' ? `pub-list-${idx}` : undefined}
+                                list={
+                                  flt.field === 'editora'
+                                    ? `pub-list-${idx}`
+                                    : flt.field === 'local_estoque' || flt.field === 'cod_local'
+                                    ? `loc-list-${idx}`
+                                    : undefined
+                                }
                                 value={String(flt.value ?? '')}
                                 onFocus={() => {
                                   if (flt.field === 'editora' && publisherSuggestions.length === 0) {
                                     searchPublishers(String(flt.value || ''));
+                                  }
+                                  if (
+                                    (flt.field === 'local_estoque' || flt.field === 'cod_local') &&
+                                    stockLocationSuggestions.length === 0
+                                  ) {
+                                    searchStockLocations(String(flt.value || ''));
                                   }
                                 }}
                                 onChange={(e) => {
@@ -2122,9 +2156,21 @@ export default function HorusRelatoriosDinamicosPage() {
                                   if (flt.field === 'editora' && e.target.value.length >= 2) {
                                     searchPublishers(e.target.value);
                                   }
+                                  if (
+                                    (flt.field === 'local_estoque' || flt.field === 'cod_local') &&
+                                    e.target.value.length >= 2
+                                  ) {
+                                    searchStockLocations(e.target.value);
+                                  }
                                 }}
                                 placeholder={
-                                  flt.field === 'editora' ? 'Digite a editora...' : 'Digite o valor...'
+                                  flt.field === 'editora'
+                                    ? 'Digite a editora...'
+                                    : flt.field === 'local_estoque'
+                                    ? 'Digite o nome do local de estoque...'
+                                    : flt.field === 'cod_local'
+                                    ? 'Código do local (ex.: 12)...'
+                                    : 'Digite o valor...'
                                 }
                                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] text-slate-900 dark:text-white"
                               />
@@ -2135,7 +2181,21 @@ export default function HorusRelatoriosDinamicosPage() {
                                   ))}
                                 </datalist>
                               )}
-                              {flt.field === 'editora' && loadingPublishers && (
+                              {(flt.field === 'local_estoque' || flt.field === 'cod_local') && (
+                                <datalist id={`loc-list-${idx}`}>
+                                  {stockLocationSuggestions.map((loc) => (
+                                    <option
+                                      key={loc.cod_local}
+                                      value={flt.field === 'cod_local' ? String(loc.cod_local) : loc.nome}
+                                    >
+                                      {loc.cod_local} — {loc.nome}
+                                    </option>
+                                  ))}
+                                </datalist>
+                              )}
+                              {((flt.field === 'editora' && loadingPublishers) ||
+                                ((flt.field === 'local_estoque' || flt.field === 'cod_local') &&
+                                  loadingStockLocations)) && (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
                               )}
                             </div>

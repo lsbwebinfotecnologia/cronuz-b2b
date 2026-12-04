@@ -262,15 +262,17 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             {"id": "ITEM", "label": "Ranking por Produto (ISBN)", "description": "Consolida unidades e valor vendido por título no período."},
             {"id": "EDITORA", "label": "Vendas por Editora", "description": "Total de exemplares e faturamento líquido por editora."},
             {"id": "CLIENTE", "label": "Vendas por Cliente", "description": "Ranking de clientes por faturamento e volume comprado."},
+            {"id": "LOCAL_ESTOQUE", "label": "Vendas por Local de Estoque", "description": "Consolida o que foi vendido por Local de Estoque (COD_LOCAL do Pedido de Venda)."},
             {"id": "OPERACAO", "label": "Resumo por Operação Fiscal", "description": "Separa Venda Normal, Acerto de Consignação, Remessa e Doação."},
             {"id": "FILIAL", "label": "Vendas por Filial", "description": "Comparativo de faturamento e volume entre filiais."},
             {"id": "NONE", "label": "Analítico por NF e Item", "description": "Detalhamento completo nota a nota e item a item."},
         ],
         "default_columns_by_group": {
-            "NONE": ["data_emissao", "nro_nf", "operacao_fiscal", "gerou_financeiro", "filial_nome", "cliente_nome", "isbn", "titulo", "editora", "qtd_vendida", "preco_unitario", "valor_liquido"],
+            "NONE": ["data_emissao", "nro_nf", "operacao_fiscal", "gerou_financeiro", "filial_nome", "local_estoque", "cliente_nome", "isbn", "titulo", "editora", "qtd_vendida", "preco_unitario", "valor_liquido"],
             "ITEM": ["isbn", "titulo", "editora", "qtd_vendida", "qtd_nfs", "preco_unitario", "valor_bruto", "valor_liquido", "desconto_pct"],
             "EDITORA": ["editora", "qtd_skus", "qtd_vendida", "qtd_nfs", "valor_bruto", "valor_liquido", "desconto_pct"],
             "CLIENTE": ["cliente_nome", "cliente_documento", "qtd_nfs", "qtd_vendida", "valor_bruto", "valor_liquido", "desconto_pct"],
+            "LOCAL_ESTOQUE": ["filial_nome", "cod_local", "local_estoque", "qtd_nfs", "qtd_skus", "qtd_vendida", "valor_bruto", "valor_liquido", "desconto_pct"],
             "OPERACAO": ["identificador_fiscal", "operacao_fiscal", "qtd_nfs", "qtd_skus", "qtd_vendida", "valor_bruto", "valor_liquido", "desconto_pct"],
             "FILIAL": ["filial_nome", "qtd_nfs", "qtd_skus", "qtd_vendida", "valor_bruto", "valor_liquido"],
         },
@@ -307,20 +309,22 @@ DATASETS: Dict[str, Dict[str, Any]] = {
                 enum_options=GEROU_FINANCEIRO_OPTIONS,
             ),
             "cfop": _f("cfop", "CFOP", "Nota Fiscal", "code", ["NONE"], align="center"),
-            "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["NONE", "FILIAL"], filterable=False, default_visible=True),
+            "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["NONE", "FILIAL", "LOCAL_ESTOQUE"], filterable=False, default_visible=True),
+            "cod_local": _f("cod_local", "Cód. Local Estoque", "Local de Estoque", "code", ["NONE", "LOCAL_ESTOQUE"], align="right"),
+            "local_estoque": _f("local_estoque", "Local de Estoque", "Local de Estoque", "text", ["NONE", "LOCAL_ESTOQUE"], default_visible=True),
             "cod_cli": _f("cod_cli", "Cód. Cliente", "Cliente", "code", ["NONE", "CLIENTE"], align="right"),
             "cliente_nome": _f("cliente_nome", "Cliente", "Cliente", "text", ["NONE", "CLIENTE"], default_visible=True),
             "cliente_documento": _f("cliente_documento", "CNPJ / CPF", "Cliente", "code", ["NONE", "CLIENTE"]),
             "isbn": _f("isbn", "ISBN / EAN", "Produto", "code", ["NONE", "ITEM"], default_visible=True),
             "titulo": _f("titulo", "Título do Produto", "Produto", "text", ["NONE", "ITEM"], default_visible=True),
             "editora": _f("editora", "Editora / Selo", "Produto", "text", ["NONE", "ITEM", "EDITORA"], default_visible=True),
-            "qtd_nfs": _f("qtd_nfs", "Qtd. NFs", "Métricas", "integer", ["ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], filterable=False),
-            "qtd_skus": _f("qtd_skus", "Qtd. Títulos", "Métricas", "integer", ["EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], filterable=False),
-            "qtd_vendida": _f("qtd_vendida", "Qtd. Vendida", "Métricas", "integer", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], default_visible=True),
-            "preco_unitario": _f("preco_unitario", "Preço Médio Líq.", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"]),
-            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"]),
-            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"], default_visible=True),
-            "desconto_pct": _f("desconto_pct", "Desconto Médio %", "Métricas", "percent", ["NONE", "ITEM", "EDITORA", "CLIENTE", "OPERACAO", "FILIAL"]),
+            "qtd_nfs": _f("qtd_nfs", "Qtd. NFs", "Métricas", "integer", ["ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], filterable=False),
+            "qtd_skus": _f("qtd_skus", "Qtd. Títulos", "Métricas", "integer", ["EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], filterable=False),
+            "qtd_vendida": _f("qtd_vendida", "Qtd. Vendida", "Métricas", "integer", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "preco_unitario": _f("preco_unitario", "Preço Médio Líq.", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
+            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
+            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "desconto_pct": _f("desconto_pct", "Desconto Médio %", "Métricas", "percent", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
         },
     },
 
@@ -692,6 +696,26 @@ def get_system_presets() -> List[Dict[str, Any]]:
                 "date_from": d30_from,
                 "date_to": d30_to,
                 "columns": ["editora", "qtd_skus", "qtd_vendida", "qtd_nfs", "valor_bruto", "valor_liquido", "desconto_pct"],
+                "filters": [
+                    {"field": "identificador_fiscal", "operator": "eq", "value": "SVENDA"},
+                    {"field": "gerou_financeiro", "operator": "eq", "value": "SIM"},
+                ],
+                "sort_by": "valor_liquido",
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+        },
+        {
+            "code": "vendas_30d_local_estoque",
+            "name": "Vendas por Local de Estoque (Últimos 30 dias)",
+            "description": "Consolida faturamento e exemplares vendidos em cada Local de Estoque (COD_LOCAL do Pedido de Venda) com financeiro gerado.",
+            "spec": {
+                "dataset_id": "vendas_faturamento",
+                "group_by": "LOCAL_ESTOQUE",
+                "branch_ids": [],
+                "date_from": d30_from,
+                "date_to": d30_to,
+                "columns": ["filial_nome", "cod_local", "local_estoque", "qtd_nfs", "qtd_skus", "qtd_vendida", "valor_bruto", "valor_liquido", "desconto_pct"],
                 "filters": [
                     {"field": "identificador_fiscal", "operator": "eq", "value": "SVENDA"},
                     {"field": "gerou_financeiro", "operator": "eq", "value": "SIM"},
@@ -1290,6 +1314,11 @@ def _parse_local_report_intent(
             spec.columns = list(ds_meta["default_columns_by_group"]["FILIAL"])
             steps.append("grouping")
             notes.append("agrupado por Filial")
+        elif any(k in txt for k in ("por local de estoque", "por local", "locais de estoque")):
+            spec.group_by = "LOCAL_ESTOQUE"
+            spec.columns = list(ds_meta["default_columns_by_group"]["LOCAL_ESTOQUE"])
+            steps.append("grouping")
+            notes.append("agrupado por Local de Estoque")
         elif any(k in txt for k in ("por operacao", "por parametro fiscal", "operacao fiscal")):
             spec.group_by = "OPERACAO"
             spec.columns = list(ds_meta["default_columns_by_group"]["OPERACAO"])
@@ -1361,6 +1390,21 @@ def _parse_local_report_intent(
             spec.filters = [f for f in spec.filters if f.field != "isbn"]
             spec.filters.append(ReportFilter(field="isbn", operator="eq", value=m_isbn_v.group(1)))
             notes.append(f"ISBN {m_isbn_v.group(1)}")
+
+        # Filtro explícito por Local de Estoque (código ou nome) em Vendas
+        m_loc_num = re.search(r"\b(?:cod_local|local\s+de\s+estoque|local)\s*(?:n[oº°]?\.?\s*)?(\d{1,5})\b", txt)
+        if m_loc_num:
+            spec.filters = [f for f in spec.filters if f.field != "cod_local"]
+            spec.filters.append(ReportFilter(field="cod_local", operator="eq", value=m_loc_num.group(1)))
+            notes.append(f"Local de Estoque #{m_loc_num.group(1)}")
+        else:
+            m_loc_name = re.search(r"(?:do\s+|no\s+)?local\s+de\s+estoque\s+([a-z0-9\s&\-\.]{2,40})", txt)
+            if m_loc_name:
+                raw_loc = re.split(r"\b(?:por|agrupado|ordenado|com|da filial|na filial|filial|onde|que|no mes|mes|em|de 20|entre)\b", m_loc_name.group(1).strip())[0].strip()
+                if raw_loc and raw_loc not in ("s", "todos", "especifico", "x"):
+                    spec.filters = [f for f in spec.filters if f.field != "local_estoque"]
+                    spec.filters.append(ReportFilter(field="local_estoque", operator="contains", value=raw_loc.upper()))
+                    notes.append(f"local '{raw_loc.upper()}'")
 
     elif spec.dataset_id == "notas_fiscais":
         # Direção (Emitidas / Recebidas / Ambas)
@@ -1712,6 +1756,7 @@ def build_next_guided_question(
                         {"id": "grouping:ITEM", "label": "Por Produto (Ranking ISBN)", "step": "grouping", "value": "ITEM"},
                         {"id": "grouping:EDITORA", "label": "Por Editora", "step": "grouping", "value": "EDITORA"},
                         {"id": "grouping:CLIENTE", "label": "Por Cliente", "step": "grouping", "value": "CLIENTE"},
+                        {"id": "grouping:LOCAL_ESTOQUE", "label": "Por Local de Estoque", "step": "grouping", "value": "LOCAL_ESTOQUE"},
                         {"id": "grouping:OPERACAO", "label": "Por Operação Fiscal (Venda x Acerto x Remessa)", "step": "grouping", "value": "OPERACAO"},
                         {"id": "grouping:FILIAL", "label": "Por Filial", "step": "grouping", "value": "FILIAL"},
                         {"id": "grouping:NONE", "label": "Analítico (Nota a Nota / Item)", "step": "grouping", "value": "NONE"},

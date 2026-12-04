@@ -1279,6 +1279,67 @@ def get_horus_invoice_details(
         raise HTTPException(status_code=502, detail=f"Falha ao carregar detalhes da nota fiscal no Horus: {exc}")
 
 
+@router.get("/stock-locations")
+def search_horus_stock_locations(
+    q: str = Query(default="", max_length=80),
+    company_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """Lista locais de estoque reais (LOCAL_ESTOQUE) das filiais do seller para autocomplete de filtros."""
+    _, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, company_id)
+    settings = _assert_feature_access(db, cid, is_master)
+
+    if not settings.horus_sql_enabled:
+        return {"locations": []}
+
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    if not branches:
+        return {"locations": []}
+
+    branch_filter = " OR ".join(
+        f"(COD_EMPRESA = {int(b['cod_empresa'])} AND COD_FILIAL = {int(b['cod_filial'])})"
+        for b in branches
+    )
+    term = (q or "").strip()
+    try:
+        sql_client = HorusSQLClient(db, cid, pool_slot="dynamic_reports")
+        if term:
+            sql = f"""
+                SELECT TOP 50
+                    COD_LOCAL AS cod_local,
+                    MAX(CAST(RTRIM(LTRIM(ISNULL(NOM_LOCAL, ''))) AS NVARCHAR(160))) AS nome
+                FROM LOCAL_ESTOQUE WITH (NOLOCK)
+                WHERE ({branch_filter})
+                  AND (UPPER(ISNULL(NOM_LOCAL, '')) LIKE UPPER(%s) OR CAST(COD_LOCAL AS VARCHAR(20)) LIKE %s)
+                GROUP BY COD_LOCAL
+                ORDER BY MAX(NOM_LOCAL) ASC, COD_LOCAL ASC
+            """
+            like_val = f"%{term}%"
+            rows = sql_client.query(sql, (like_val, like_val), max_rows=50)
+        else:
+            sql = f"""
+                SELECT TOP 80
+                    COD_LOCAL AS cod_local,
+                    MAX(CAST(RTRIM(LTRIM(ISNULL(NOM_LOCAL, ''))) AS NVARCHAR(160))) AS nome
+                FROM LOCAL_ESTOQUE WITH (NOLOCK)
+                WHERE ({branch_filter})
+                  AND RTRIM(LTRIM(ISNULL(NOM_LOCAL, ''))) <> ''
+                GROUP BY COD_LOCAL
+                ORDER BY MAX(NOM_LOCAL) ASC, COD_LOCAL ASC
+            """
+            rows = sql_client.query(sql, None, max_rows=80)
+        locs = [
+            {"cod_local": int(r["cod_local"]), "nome": str(r.get("nome") or "").strip()}
+            for r in (rows or [])
+            if str(r.get("nome") or "").strip()
+        ]
+        return {"locations": locs}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao consultar locais de estoque no Horus: {exc}")
+
+
 @router.get("/publishers")
 def search_horus_publishers(
     q: str = Query(default="", max_length=80),
