@@ -1011,7 +1011,7 @@ def get_horus_invoice_details(
             if not h_rows:
                 raise HTTPException(status_code=404, detail="Nota fiscal emitida não encontrada no Horus.")
             h = h_rows[0]
-            cod_ped_v = int(h.get("cod_pedido") or 0)
+            cod_cli_v = int(h.get("cod_parceiro") or 0)
 
             fin_sql = """
                 SELECT
@@ -1040,11 +1040,12 @@ def get_horus_invoice_details(
                 FROM LANCTOS_CRECEBER LR WITH (NOLOCK)
                 WHERE LR.COD_EMPRESA = %s
                   AND LR.COD_FILIAL = %s
-                  AND (LR.COD_NF = %s OR (%s > 0 AND LR.COD_PED_VENDA = %s))
+                  AND LR.COD_CLI = %s
+                  AND LR.COD_NF = %s
                   AND ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')
                 ORDER BY LR.DAT_VENC_CRECEBER ASC, LR.NRO_LANCTO_CRECEBER ASC
             """
-            fin_rows = sql_client.query(fin_sql, (cod_empresa, cod_filial, cod_nf, cod_ped_v, cod_ped_v), max_rows=200) or []
+            fin_rows = sql_client.query(fin_sql, (cod_empresa, cod_filial, cod_cli_v, cod_nf), max_rows=200) or []
 
             items_sql = """
                 SELECT

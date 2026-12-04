@@ -512,7 +512,8 @@ def _compile_vendas(
         "SELECT 1 FROM LANCTOS_CRECEBER LR WITH (NOLOCK) "
         "WHERE LR.COD_EMPRESA = NF.COD_EMPRESA "
         "AND LR.COD_FILIAL = NF.COD_FILIAL "
-        "AND (LR.COD_NF = NF.COD_NF OR (NF.COD_PED_VENDA IS NOT NULL AND NF.COD_PED_VENDA > 0 AND LR.COD_PED_VENDA = NF.COD_PED_VENDA)) "
+        "AND LR.COD_CLI = NF.COD_CLI "
+        "AND LR.COD_NF = NF.COD_NF "
         "AND ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')"
         ") THEN N'SIM' ELSE N'NÃO' END"
     )
@@ -774,181 +775,290 @@ def _compile_notas_fiscais(
     if not include_emitidas and not include_recebidas:
         include_emitidas = True
 
-    id_saida = _sql_identificador_saida_expr("NF.COD_NATUREZA", "PF")
-    op_saida = _sql_operacao_saida_expr("NF.COD_NATUREZA", "PF")
-    id_entrada = _sql_identificador_entrada_expr("NE.COD_NATUREZA", "PF")
-    op_entrada = _sql_operacao_entrada_expr("NE.COD_NATUREZA", "PF")
+    id_saida = _sql_identificador_saida_expr("SE.COD_NATUREZA", "PF")
+    op_saida = _sql_operacao_saida_expr("SE.COD_NATUREZA", "PF")
+    id_entrada = _sql_identificador_entrada_expr("SR.COD_NATUREZA", "PF")
+    op_entrada = _sql_operacao_entrada_expr("SR.COD_NATUREZA", "PF")
 
-    emitidas_sql = f"""
+    helper_ctes: List[str] = [
+        """
+    FornecUnico AS (
+        SELECT
+            FG.COD_EMPRESA,
+            FG.COD_FILIAL,
+            FG.COD_FORNECEDOR,
+            MAX(FG.NOM_FORNECEDOR) AS NOM_FORNECEDOR,
+            MAX(NULLIF(FG.CNPF_CNPJ, '')) AS CNPF_CNPJ,
+            MAX(NULLIF(FG.CPF, '')) AS CPF
+        FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = FG.COD_EMPRESA AND B.cod_filial = FG.COD_FILIAL
+        GROUP BY FG.COD_EMPRESA, FG.COD_FILIAL, FG.COD_FORNECEDOR
+    )"""
+    ]
+
+    union_parts: List[str] = []
+    pre_params: List[Any] = []
+    tables_used: List[str] = ["PARAMETROS_FISCAIS (NOLOCK)", "FORNECEDORES_GERAL (NOLOCK)"]
+
+    if include_emitidas:
+        helper_ctes.append(
+            """
+    ScopedEmitidas AS (
         SELECT
             B.branch_id,
             B.filial_nome,
-            NF.COD_EMPRESA AS _cod_empresa,
-            NF.COD_FILIAL AS _cod_filial,
-            NF.COD_NF AS _cod_nf,
+            NF.COD_EMPRESA,
+            NF.COD_FILIAL,
+            NF.COD_NF,
+            NF.DAT_EMISSAO_NF,
+            NF.DAT_SAIDA_NF,
+            NF.NRO_NOTA_FISCAL,
+            NF.SERIE_FISCAL,
+            NF.SIT_NF,
+            NF.COD_PED_VENDA,
+            NF.CHAVE_ACESSO_NFE,
+            NF.STA_CLI,
+            NF.COD_CLI,
+            NF.COD_PARAM_FISCAL,
+            NF.COD_NATUREZA,
+            NF.VOLUME_NF,
+            NF.PES_VOLUME,
+            NF.PESO_LIQUIDO,
+            NF.VLR_BRUTO_NF,
+            NF.VLR_DESCONTO_NF,
+            NF.VLR_FRETE_NF,
+            NF.VLR_LIQUIDO_NF
+        FROM NF_MESTRE NF WITH (NOLOCK)
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NF.COD_EMPRESA AND B.cod_filial = NF.COD_FILIAL
+        WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
+          AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+    ),
+    FinCR AS (
+        SELECT
+            LR.COD_EMPRESA,
+            LR.COD_FILIAL,
+            LR.COD_CLI,
+            LR.COD_NF,
+            COUNT(*) AS qtd_titulos_fin,
+            SUM(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0))) AS valor_financeiro
+        FROM LANCTOS_CRECEBER LR WITH (NOLOCK)
+        INNER JOIN ScopedEmitidas SE
+            ON SE.COD_EMPRESA = LR.COD_EMPRESA
+           AND SE.COD_FILIAL = LR.COD_FILIAL
+           AND SE.COD_CLI = LR.COD_CLI
+           AND SE.COD_NF = LR.COD_NF
+        WHERE ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')
+        GROUP BY LR.COD_EMPRESA, LR.COD_FILIAL, LR.COD_CLI, LR.COD_NF
+    ),
+    ItOut AS (
+        SELECT
+            NFI.COD_EMPRESA,
+            NFI.COD_FILIAL,
+            NFI.COD_NF,
+            COUNT(*) AS qtd_itens,
+            SUM(ISNULL(NFI.QTD_ITENS, 0)) AS qtd_exemplares
+        FROM NF_ITENS NFI WITH (NOLOCK)
+        INNER JOIN ScopedEmitidas SE
+            ON SE.COD_EMPRESA = NFI.COD_EMPRESA
+           AND SE.COD_FILIAL = NFI.COD_FILIAL
+           AND SE.COD_NF = NFI.COD_NF
+        GROUP BY NFI.COD_EMPRESA, NFI.COD_FILIAL, NFI.COD_NF
+    )"""
+        )
+        union_parts.append(
+            f"""
+        SELECT
+            SE.branch_id,
+            SE.filial_nome,
+            SE.COD_EMPRESA AS _cod_empresa,
+            SE.COD_FILIAL AS _cod_filial,
+            SE.COD_NF AS _cod_nf,
             N'EMITIDA' AS _tipo_nota,
             N'EMITIDA' AS tipo_nota,
-            CAST(NF.DAT_EMISSAO_NF AS DATE) AS data_emissao,
-            CAST(ISNULL(NF.DAT_SAIDA_NF, NF.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
-            CAST(RTRIM(LTRIM(ISNULL(CAST(NF.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NF.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
-            CAST(RTRIM(LTRIM(ISNULL(NF.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
-            CASE WHEN ISNULL(NF.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
-            CAST(ISNULL(CAST(NF.COD_PED_VENDA AS VARCHAR(40)), '') AS NVARCHAR(40)) AS cod_pedido,
-            CAST(RTRIM(LTRIM(ISNULL(NF.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
-            CASE WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
-            ISNULL(NF.COD_CLI, 0) AS cod_parceiro,
+            CAST(SE.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(ISNULL(SE.DAT_SAIDA_NF, SE.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(SE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(SE.COD_NF AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            CAST(RTRIM(LTRIM(ISNULL(SE.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
+            CASE WHEN ISNULL(SE.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
+            CAST(ISNULL(CAST(SE.COD_PED_VENDA AS VARCHAR(40)), '') AS NVARCHAR(40)) AS cod_pedido,
+            CAST(RTRIM(LTRIM(ISNULL(SE.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
+            CASE WHEN UPPER(ISNULL(SE.STA_CLI, 'C')) = 'F' THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
+            ISNULL(SE.COD_CLI, 0) AS cod_parceiro,
             CAST(RTRIM(LTRIM(CASE
-                WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN ISNULL(F_OUT.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
+                WHEN UPPER(ISNULL(SE.STA_CLI, 'C')) = 'F' THEN ISNULL(F_OUT.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
                 ELSE ISNULL(C.NOM_CLI, N'(CONSUMIDOR / NÃO IDENTIFICADO)')
             END)) AS NVARCHAR(255)) AS parceiro_nome,
             CAST(RTRIM(LTRIM(CASE
-                WHEN UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F' THEN ISNULL(NULLIF(F_OUT.CNPF_CNPJ, ''), ISNULL(F_OUT.CPF, ''))
+                WHEN UPPER(ISNULL(SE.STA_CLI, 'C')) = 'F' THEN ISNULL(F_OUT.CNPF_CNPJ, ISNULL(F_OUT.CPF, ''))
                 ELSE ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, ''))
             END)) AS NVARCHAR(40)) AS parceiro_documento,
             {id_saida} AS identificador_fiscal,
             {op_saida} AS operacao_fiscal,
             CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS parametro_fiscal,
-            CAST(RTRIM(LTRIM(ISNULL(NF.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            CAST(RTRIM(LTRIM(ISNULL(SE.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
             CASE WHEN ISNULL(FIN.qtd_titulos_fin, 0) > 0 THEN N'SIM' ELSE N'NÃO' END AS gerou_financeiro,
             ISNULL(FIN.qtd_titulos_fin, 0) AS qtd_titulos_fin,
             CAST(ISNULL(FIN.valor_financeiro, 0) AS FLOAT) AS valor_financeiro,
-            ISNULL(CAST(NF.VOLUME_NF AS INT), 0) AS volume_nf,
-            CAST(ISNULL(NF.PES_VOLUME, ISNULL(NF.PESO_LIQUIDO, 0)) AS FLOAT) AS peso_bruto,
+            ISNULL(CAST(SE.VOLUME_NF AS INT), 0) AS volume_nf,
+            CAST(ISNULL(SE.PES_VOLUME, ISNULL(SE.PESO_LIQUIDO, 0)) AS FLOAT) AS peso_bruto,
             ISNULL(IT.qtd_itens, 0) AS qtd_itens,
             CAST(ISNULL(IT.qtd_exemplares, 0) AS FLOAT) AS qtd_exemplares,
-            CAST(ISNULL(NF.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
-            CAST(ISNULL(NF.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
-            CAST(ISNULL(NF.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
-            CAST(ISNULL(NF.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido
-        FROM NF_MESTRE NF WITH (NOLOCK)
-        INNER JOIN SelectedBranches B
-            ON B.cod_empresa = NF.COD_EMPRESA AND B.cod_filial = NF.COD_FILIAL
+            CAST(ISNULL(SE.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
+            CAST(ISNULL(SE.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
+            CAST(ISNULL(SE.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
+            CAST(ISNULL(SE.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido
+        FROM ScopedEmitidas SE
         LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
-            ON PF.COD_EMPRESA = NF.COD_EMPRESA AND PF.COD_FILIAL = NF.COD_FILIAL AND PF.COD_PARAM_FISCAL = NF.COD_PARAM_FISCAL
+            ON PF.COD_EMPRESA = SE.COD_EMPRESA AND PF.COD_FILIAL = SE.COD_FILIAL AND PF.COD_PARAM_FISCAL = SE.COD_PARAM_FISCAL
         LEFT JOIN CLIENTES C WITH (NOLOCK)
-            ON UPPER(ISNULL(NF.STA_CLI, 'C')) <> 'F' AND C.COD_CLI = NF.COD_CLI
-        OUTER APPLY (
-            SELECT TOP 1 FG.NOM_FORNECEDOR, FG.CNPF_CNPJ, FG.CPF
-            FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
-            WHERE UPPER(ISNULL(NF.STA_CLI, 'C')) = 'F'
-              AND FG.COD_EMPRESA = NF.COD_EMPRESA
-              AND FG.COD_FILIAL = NF.COD_FILIAL
-              AND FG.COD_FORNECEDOR = NF.COD_CLI
-        ) F_OUT
-        OUTER APPLY (
-            SELECT
-                COUNT(*) AS qtd_titulos_fin,
-                SUM(ISNULL(LR.VLR_LANCTO_TOTAL, ISNULL(LR.VLR_LANCTO_CRECEBER, 0))) AS valor_financeiro
-            FROM LANCTOS_CRECEBER LR WITH (NOLOCK)
-            WHERE LR.COD_EMPRESA = NF.COD_EMPRESA
-              AND LR.COD_FILIAL = NF.COD_FILIAL
-              AND (LR.COD_NF = NF.COD_NF OR (NF.COD_PED_VENDA IS NOT NULL AND NF.COD_PED_VENDA > 0 AND LR.COD_PED_VENDA = NF.COD_PED_VENDA))
-              AND ISNULL(LR.STA_LANCTO_CRECEBER, '') NOT IN ('C', 'CA', 'CAN')
-        ) FIN
-        OUTER APPLY (
-            SELECT
-                COUNT(*) AS qtd_itens,
-                SUM(ISNULL(NFI.QTD_ITENS, 0)) AS qtd_exemplares
-            FROM NF_ITENS NFI WITH (NOLOCK)
-            WHERE NFI.COD_EMPRESA = NF.COD_EMPRESA
-              AND NFI.COD_FILIAL = NF.COD_FILIAL
-              AND NFI.COD_NF = NF.COD_NF
-        ) IT
-        WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
-          AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+            ON UPPER(ISNULL(SE.STA_CLI, 'C')) <> 'F' AND C.COD_CLI = SE.COD_CLI
+        LEFT JOIN FornecUnico F_OUT
+            ON UPPER(ISNULL(SE.STA_CLI, 'C')) = 'F'
+           AND F_OUT.COD_EMPRESA = SE.COD_EMPRESA
+           AND F_OUT.COD_FILIAL = SE.COD_FILIAL
+           AND F_OUT.COD_FORNECEDOR = SE.COD_CLI
+        LEFT JOIN FinCR FIN
+            ON FIN.COD_EMPRESA = SE.COD_EMPRESA
+           AND FIN.COD_FILIAL = SE.COD_FILIAL
+           AND FIN.COD_CLI = SE.COD_CLI
+           AND FIN.COD_NF = SE.COD_NF
+        LEFT JOIN ItOut IT
+            ON IT.COD_EMPRESA = SE.COD_EMPRESA
+           AND IT.COD_FILIAL = SE.COD_FILIAL
+           AND IT.COD_NF = SE.COD_NF
     """
+        )
+        pre_params.extend([dt_from, dt_to])
+        tables_used.extend(["NF_MESTRE (NOLOCK)", "NF_ITENS (NOLOCK)", "LANCTOS_CRECEBER (NOLOCK)", "CLIENTES (NOLOCK)"])
 
-    recebidas_sql = f"""
+    if include_recebidas:
+        helper_ctes.append(
+            """
+    ScopedRecebidas AS (
         SELECT
             B.branch_id,
             B.filial_nome,
-            NE.COD_EMPRESA AS _cod_empresa,
-            NE.COD_FILIAL AS _cod_filial,
-            NE.COD_NF_ENTRADA AS _cod_nf,
+            NE.COD_EMPRESA,
+            NE.COD_FILIAL,
+            NE.COD_NF_ENTRADA,
+            NE.DAT_EMISSAO_NF,
+            NE.DAT_RECEPCAO_NF,
+            NE.NRO_NOTA_FISCAL,
+            NE.SERIE_FISCAL,
+            NE.SIT_NF,
+            NE.COD_PEDIDO,
+            NE.CHAVE_ACESSO_NFE,
+            NE.COD_FORNECEDOR,
+            NE.COD_CLI,
+            NE.COD_PARAM_FISCAL,
+            NE.COD_NATUREZA,
+            NE.VOLUME_NF,
+            NE.VLR_BRUTO_NF,
+            NE.VLR_DESCONTO_NF,
+            NE.VLR_FRETE_NF,
+            NE.VLR_LIQUIDO_NF
+        FROM NF_ENTRADA NE WITH (NOLOCK)
+        INNER JOIN SelectedBranches B
+            ON B.cod_empresa = NE.COD_EMPRESA AND B.cod_filial = NE.COD_FILIAL
+        WHERE NE.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
+          AND NE.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+    ),
+    FinCP AS (
+        SELECT
+            LP.COD_EMPRESA,
+            LP.COD_FILIAL,
+            LP.COD_NF_ENTRADA,
+            COUNT(*) AS qtd_titulos_fin,
+            SUM(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0))) AS valor_financeiro
+        FROM LANCTOS_CPAGAR_GERAL LP WITH (NOLOCK)
+        INNER JOIN ScopedRecebidas SR
+            ON SR.COD_EMPRESA = LP.COD_EMPRESA
+           AND SR.COD_FILIAL = LP.COD_FILIAL
+           AND SR.COD_NF_ENTRADA = LP.COD_NF_ENTRADA
+        WHERE ISNULL(LP.STA_LANCTO_CPAGAR, '') NOT IN ('C', 'CA', 'CAN')
+        GROUP BY LP.COD_EMPRESA, LP.COD_FILIAL, LP.COD_NF_ENTRADA
+    ),
+    ItIn AS (
+        SELECT
+            INF.COD_EMPRESA,
+            INF.COD_FILIAL,
+            INF.COD_NF_ENTRADA,
+            COUNT(*) AS qtd_itens,
+            SUM(ISNULL(INF.QTD_ITENS, 0)) AS qtd_exemplares
+        FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+        INNER JOIN ScopedRecebidas SR
+            ON SR.COD_EMPRESA = INF.COD_EMPRESA
+           AND SR.COD_FILIAL = INF.COD_FILIAL
+           AND SR.COD_NF_ENTRADA = INF.COD_NF_ENTRADA
+        GROUP BY INF.COD_EMPRESA, INF.COD_FILIAL, INF.COD_NF_ENTRADA
+    )"""
+        )
+        union_parts.append(
+            f"""
+        SELECT
+            SR.branch_id,
+            SR.filial_nome,
+            SR.COD_EMPRESA AS _cod_empresa,
+            SR.COD_FILIAL AS _cod_filial,
+            SR.COD_NF_ENTRADA AS _cod_nf,
             N'RECEBIDA' AS _tipo_nota,
             N'RECEBIDA' AS tipo_nota,
-            CAST(NE.DAT_EMISSAO_NF AS DATE) AS data_emissao,
-            CAST(ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
-            CAST(RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
-            CAST(RTRIM(LTRIM(ISNULL(NE.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
-            CASE WHEN ISNULL(NE.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
-            CAST(ISNULL(CAST(NE.COD_PEDIDO AS VARCHAR(40)), '') AS NVARCHAR(40)) AS cod_pedido,
-            CAST(RTRIM(LTRIM(ISNULL(NE.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
-            CASE WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
-            CASE WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(NE.COD_FORNECEDOR, 0) ELSE ISNULL(NE.COD_CLI, 0) END AS cod_parceiro,
+            CAST(SR.DAT_EMISSAO_NF AS DATE) AS data_emissao,
+            CAST(ISNULL(SR.DAT_RECEPCAO_NF, SR.DAT_EMISSAO_NF) AS DATE) AS data_recepcao,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(SR.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(SR.COD_NF_ENTRADA AS VARCHAR(40))))) AS NVARCHAR(40)) AS nro_nf,
+            CAST(RTRIM(LTRIM(ISNULL(SR.SERIE_FISCAL, ''))) AS NVARCHAR(20)) AS serie,
+            CASE WHEN ISNULL(SR.SIT_NF, '') IN ('C', 'CAN') THEN N'CANCELADA' ELSE N'ATIVA' END AS situacao_nf,
+            CAST(ISNULL(CAST(SR.COD_PEDIDO AS VARCHAR(40)), '') AS NVARCHAR(40)) AS cod_pedido,
+            CAST(RTRIM(LTRIM(ISNULL(SR.CHAVE_ACESSO_NFE, ''))) AS NVARCHAR(60)) AS chave_nfe,
+            CASE WHEN ISNULL(SR.COD_FORNECEDOR, 0) > 0 THEN N'FORNECEDOR' ELSE N'CLIENTE' END AS tipo_parceiro,
+            CASE WHEN ISNULL(SR.COD_FORNECEDOR, 0) > 0 THEN ISNULL(SR.COD_FORNECEDOR, 0) ELSE ISNULL(SR.COD_CLI, 0) END AS cod_parceiro,
             CAST(RTRIM(LTRIM(CASE
-                WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(F_IN.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
+                WHEN ISNULL(SR.COD_FORNECEDOR, 0) > 0 THEN ISNULL(F_IN.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)')
                 ELSE ISNULL(C_IN.NOM_CLI, N'(CLIENTE NÃO IDENTIFICADO)')
             END)) AS NVARCHAR(255)) AS parceiro_nome,
             CAST(RTRIM(LTRIM(CASE
-                WHEN ISNULL(NE.COD_FORNECEDOR, 0) > 0 THEN ISNULL(NULLIF(F_IN.CNPF_CNPJ, ''), ISNULL(F_IN.CPF, ''))
+                WHEN ISNULL(SR.COD_FORNECEDOR, 0) > 0 THEN ISNULL(F_IN.CNPF_CNPJ, ISNULL(F_IN.CPF, ''))
                 ELSE ISNULL(NULLIF(C_IN.CNPJ, ''), ISNULL(C_IN.CPF, ''))
             END)) AS NVARCHAR(40)) AS parceiro_documento,
             {id_entrada} AS identificador_fiscal,
             {op_entrada} AS operacao_fiscal,
             CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS parametro_fiscal,
-            CAST(RTRIM(LTRIM(ISNULL(NE.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
+            CAST(RTRIM(LTRIM(ISNULL(SR.COD_NATUREZA, ''))) AS NVARCHAR(20)) AS cfop,
             CASE WHEN ISNULL(FIN.qtd_titulos_fin, 0) > 0 THEN N'SIM' ELSE N'NÃO' END AS gerou_financeiro,
             ISNULL(FIN.qtd_titulos_fin, 0) AS qtd_titulos_fin,
             CAST(ISNULL(FIN.valor_financeiro, 0) AS FLOAT) AS valor_financeiro,
-            ISNULL(CAST(NE.VOLUME_NF AS INT), 0) AS volume_nf,
+            ISNULL(CAST(SR.VOLUME_NF AS INT), 0) AS volume_nf,
             CAST(0.0 AS FLOAT) AS peso_bruto,
             ISNULL(IT.qtd_itens, 0) AS qtd_itens,
             CAST(ISNULL(IT.qtd_exemplares, 0) AS FLOAT) AS qtd_exemplares,
-            CAST(ISNULL(NE.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
-            CAST(ISNULL(NE.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
-            CAST(ISNULL(NE.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
-            CAST(ISNULL(NE.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido
-        FROM NF_ENTRADA NE WITH (NOLOCK)
-        INNER JOIN SelectedBranches B
-            ON B.cod_empresa = NE.COD_EMPRESA AND B.cod_filial = NE.COD_FILIAL
+            CAST(ISNULL(SR.VLR_BRUTO_NF, 0) AS FLOAT) AS valor_bruto,
+            CAST(ISNULL(SR.VLR_DESCONTO_NF, 0) AS FLOAT) AS valor_desconto,
+            CAST(ISNULL(SR.VLR_FRETE_NF, 0) AS FLOAT) AS valor_frete,
+            CAST(ISNULL(SR.VLR_LIQUIDO_NF, 0) AS FLOAT) AS valor_liquido
+        FROM ScopedRecebidas SR
         LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
-            ON PF.COD_EMPRESA = NE.COD_EMPRESA AND PF.COD_FILIAL = NE.COD_FILIAL AND PF.COD_PARAM_FISCAL = NE.COD_PARAM_FISCAL
-        OUTER APPLY (
-            SELECT TOP 1 FG.NOM_FORNECEDOR, FG.CNPF_CNPJ, FG.CPF
-            FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
-            WHERE ISNULL(NE.COD_FORNECEDOR, 0) > 0
-              AND FG.COD_EMPRESA = NE.COD_EMPRESA
-              AND FG.COD_FILIAL = NE.COD_FILIAL
-              AND FG.COD_FORNECEDOR = NE.COD_FORNECEDOR
-              AND (NE.COD_GRP_FORNECEDOR IS NULL OR FG.COD_GRP_FORNECEDOR = NE.COD_GRP_FORNECEDOR)
-        ) F_IN
+            ON PF.COD_EMPRESA = SR.COD_EMPRESA AND PF.COD_FILIAL = SR.COD_FILIAL AND PF.COD_PARAM_FISCAL = SR.COD_PARAM_FISCAL
+        LEFT JOIN FornecUnico F_IN
+            ON ISNULL(SR.COD_FORNECEDOR, 0) > 0
+           AND F_IN.COD_EMPRESA = SR.COD_EMPRESA
+           AND F_IN.COD_FILIAL = SR.COD_FILIAL
+           AND F_IN.COD_FORNECEDOR = SR.COD_FORNECEDOR
         LEFT JOIN CLIENTES C_IN WITH (NOLOCK)
-            ON ISNULL(NE.COD_FORNECEDOR, 0) <= 0 AND ISNULL(NE.COD_CLI, 0) > 0 AND C_IN.COD_CLI = NE.COD_CLI
-        OUTER APPLY (
-            SELECT
-                COUNT(*) AS qtd_titulos_fin,
-                SUM(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0))) AS valor_financeiro
-            FROM LANCTOS_CPAGAR_GERAL LP WITH (NOLOCK)
-            WHERE LP.COD_EMPRESA = NE.COD_EMPRESA
-              AND LP.COD_FILIAL = NE.COD_FILIAL
-              AND LP.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
-              AND ISNULL(LP.STA_LANCTO_CPAGAR, '') NOT IN ('C', 'CA', 'CAN')
-        ) FIN
-        OUTER APPLY (
-            SELECT
-                COUNT(*) AS qtd_itens,
-                SUM(ISNULL(INF.QTD_ITENS, 0)) AS qtd_exemplares
-            FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
-            WHERE INF.COD_EMPRESA = NE.COD_EMPRESA
-              AND INF.COD_FILIAL = NE.COD_FILIAL
-              AND INF.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
-        ) IT
-        WHERE NE.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
-          AND NE.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
+            ON ISNULL(SR.COD_FORNECEDOR, 0) <= 0 AND ISNULL(SR.COD_CLI, 0) > 0 AND C_IN.COD_CLI = SR.COD_CLI
+        LEFT JOIN FinCP FIN
+            ON FIN.COD_EMPRESA = SR.COD_EMPRESA
+           AND FIN.COD_FILIAL = SR.COD_FILIAL
+           AND FIN.COD_NF_ENTRADA = SR.COD_NF_ENTRADA
+        LEFT JOIN ItIn IT
+            ON IT.COD_EMPRESA = SR.COD_EMPRESA
+           AND IT.COD_FILIAL = SR.COD_FILIAL
+           AND IT.COD_NF_ENTRADA = SR.COD_NF_ENTRADA
     """
-
-    union_parts: List[str] = []
-    pre_params: List[Any] = []
-    tables_used: List[str] = ["PARAMETROS_FISCAIS (NOLOCK)"]
-    if include_emitidas:
-        union_parts.append(emitidas_sql)
+        )
         pre_params.extend([dt_from, dt_to])
-        tables_used.extend(["NF_MESTRE (NOLOCK)", "NF_ITENS (NOLOCK)", "LANCTOS_CRECEBER (NOLOCK)", "CLIENTES (NOLOCK)"])
-    if include_recebidas:
-        union_parts.append(recebidas_sql)
-        pre_params.extend([dt_from, dt_to])
-        tables_used.extend(["NF_ENTRADA (NOLOCK)", "ITENS_NOTAS_FISCAIS (NOLOCK)", "LANCTOS_CPAGAR_GERAL (NOLOCK)", "FORNECEDORES_GERAL (NOLOCK)"])
+        tables_used.extend(["NF_ENTRADA (NOLOCK)", "ITENS_NOTAS_FISCAIS (NOLOCK)", "LANCTOS_CPAGAR_GERAL (NOLOCK)"])
 
     # Filtros sobre atributos da nota (aplicados ANTES do GROUP BY) vs. métricas agregadas (DEPOIS do GROUP BY)
     base_filter_fields = {
@@ -978,7 +1088,7 @@ def _compile_notas_fiscais(
                 post_parts.append(c)
                 post_params.extend(p)
 
-    cte_base = f"""
+    cte_base = f"""{",".join(helper_ctes)},
     RawNotes AS (
         {"UNION ALL".join(union_parts)}
     ),
