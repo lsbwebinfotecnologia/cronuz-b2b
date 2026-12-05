@@ -4,21 +4,20 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
-  BookOpen,
-  Building2,
   Calculator,
-  Calendar,
+  Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   ChevronUp,
   ClipboardCheck,
   Download,
-  Eye,
   FileSpreadsheet,
-  Filter,
-  HelpCircle,
   History,
-  Layers,
+  Info,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -26,7 +25,7 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
-  Warehouse,
+  Table2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -61,6 +60,23 @@ interface GlossaryEntry {
   short: string;
   description: string;
   formula: string;
+}
+
+interface FilterSupplierOption {
+  cod_fornecedor: number;
+  nom_fornecedor: string;
+  contracts: Array<{
+    cod_empresa: number;
+    cod_filial: number;
+    cod_ctr: number;
+    sta_ctr: string;
+    dat_ctr: string | null;
+  }>;
+}
+
+interface FilterPublisherOption {
+  cod_editora: number;
+  nom_editora: string;
 }
 
 interface SupplierSummaryRow {
@@ -98,7 +114,9 @@ interface SupplierItemRow {
   cod_item: number;
   isbn: string;
   nom_item: string;
+  cod_editora?: number;
   nom_editora: string;
+  nom_genero?: string;
   qtd_atendida: number;
   qtd_vendida: number;
   qtd_faturada: number;
@@ -249,18 +267,10 @@ interface AuditBatchRow {
   created_at: string | null;
 }
 
-// Estado de seleção de escopo de estoque (SDE) por filial
-interface BranchStockSelection {
-  enabled: boolean;
-  mode: 'ALL_VENDAVEL' | 'ALL_LOCALS' | 'CUSTOM';
-  selectedLocais: number[];
-}
+// ── Utilitários ───────────────────────────────────────────────────────────────
 
 function fmtCurrency(val: number): string {
-  return new Intl.NumberFormat('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  }).format(val || 0);
+  return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(val || 0);
 }
 
 function fmtInt(val: number): string {
@@ -268,7 +278,7 @@ function fmtInt(val: number): string {
 }
 
 function fmtDateBR(iso: string | null | undefined): string {
-  if (!iso) return 'Sem registro';
+  if (!iso) return '—';
   const clean = iso.slice(0, 10);
   const parts = clean.split('-');
   if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
@@ -294,6 +304,10 @@ function branchKey(emp: number, fil: number): string {
   return `${emp}-${fil}`;
 }
 
+function localKey(emp: number, fil: number, loc: number): string {
+  return `${emp}-${fil}-${loc}`;
+}
+
 function supplierKey(emp: number, fil: number, forn: number): string {
   return `${emp}-${fil}-${forn}`;
 }
@@ -302,59 +316,372 @@ function itemRowKey(it: SupplierItemRow): string {
   return `${it.cod_empresa}-${it.cod_filial}-${it.cod_ctr}-${it.cod_item}`;
 }
 
-export default function HorusConsignacaoFornecedoresPage() {
-  const [activeTab, setActiveTab] = useState<'MASSIVE' | 'SUPPLIER_DETAIL' | 'BATCHES'>('MASSIVE');
+// ── Componente Combo Multi-Select Compacto (Estilo Access Moderno) ───────────
 
-  // Contexto inicial (filiais, locais do Horus, glossário)
+interface ComboItem {
+  value: string;
+  label: string;
+  sublabel?: string;
+  group?: string;
+  badge?: string;
+}
+
+function MultiSelectCombo({
+  items,
+  selected,
+  onChange,
+  placeholder,
+  allLabel = '(TODOS)',
+  searchable = true,
+  disabled = false,
+  footerNote,
+}: {
+  items: ComboItem[];
+  selected: string[];
+  onChange: (next: string[]) => void;
+  placeholder: string;
+  allLabel?: string;
+  searchable?: boolean;
+  disabled?: boolean;
+  footerNote?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, []);
+
+  const filtered = useMemo(() => {
+    if (!q.trim()) return items;
+    const t = q.trim().toLowerCase();
+    return items.filter(
+      (i) =>
+        i.label.toLowerCase().includes(t) ||
+        (i.sublabel || '').toLowerCase().includes(t) ||
+        (i.group || '').toLowerCase().includes(t)
+    );
+  }, [items, q]);
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, ComboItem[]>();
+    for (const it of filtered) {
+      const g = it.group || '';
+      if (!map.has(g)) map.set(g, []);
+      map.get(g)!.push(it);
+    }
+    return Array.from(map.entries());
+  }, [filtered]);
+
+  const summaryText = useMemo(() => {
+    if (selected.length === 0) return allLabel;
+    if (selected.length === 1) {
+      return items.find((i) => i.value === selected[0])?.label || selected[0];
+    }
+    if (items.length > 0 && selected.length === items.length) return `${allLabel} (${items.length})`;
+    return `${selected.length} selecionados`;
+  }, [allLabel, items, selected]);
+
+  const toggle = (val: string) => {
+    if (selected.includes(val)) onChange(selected.filter((x) => x !== val));
+    else onChange([...selected, val]);
+  };
+
+  return (
+    <div ref={ref} className="relative w-full">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+        className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-medium text-slate-800 dark:text-slate-100 flex items-center justify-between gap-2 hover:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 disabled:opacity-50 transition text-left"
+      >
+        <span className="truncate">{summaryText || placeholder}</span>
+        <ChevronDown className={`w-4 h-4 text-slate-400 shrink-0 transition ${open ? 'rotate-180' : ''}`} />
+      </button>
+
+      {open && (
+        <div className="absolute left-0 right-0 mt-1 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden min-w-[260px]">
+          {searchable && (
+            <div className="p-2 border-b border-slate-100 dark:border-slate-800">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  placeholder="Filtrar opções..."
+                  autoFocus
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px] focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/50">
+            <button
+              type="button"
+              onClick={() => onChange([])}
+              className="text-xs font-semibold text-indigo-600 hover:underline"
+            >
+              {allLabel}
+            </button>
+            {items.length > 1 && (
+              <button
+                type="button"
+                onClick={() => onChange(items.map((i) => i.value))}
+                className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:underline"
+              >
+                Marcar Todos
+              </button>
+            )}
+          </div>
+
+          <div className="max-h-56 overflow-y-auto p-1">
+            {grouped.length === 0 ? (
+              <p className="p-3 text-xs text-slate-500 text-center">Nenhuma opção encontrada.</p>
+            ) : (
+              grouped.map(([groupName, groupItems]) => (
+                <div key={groupName || 'default'}>
+                  {groupName && (
+                    <div className="px-2.5 py-1 text-xs font-bold uppercase tracking-wide text-slate-500 bg-slate-50 dark:bg-slate-800/60 rounded mt-1 first:mt-0">
+                      {groupName}
+                    </div>
+                  )}
+                  {groupItems.map((it) => {
+                    const active = selected.includes(it.value);
+                    return (
+                      <button
+                        key={it.value}
+                        type="button"
+                        onClick={() => toggle(it.value)}
+                        className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-[13px] transition ${
+                          active
+                            ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200 font-semibold'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              active
+                                ? 'bg-indigo-600 border-indigo-600 text-white'
+                                : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900'
+                            }`}
+                          >
+                            {active && <Check className="w-3 h-3" />}
+                          </span>
+                          <span className="truncate">{it.label}</span>
+                        </span>
+                        {it.badge && (
+                          <span className="text-xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                            {it.badge}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+
+          {footerNote && (
+            <div className="px-2.5 py-1.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-xs text-slate-500">
+              {footerNote}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Componente Combo Single-Select Pesquisável ───────────────────────────────
+
+function SearchableCombo({
+  items,
+  value,
+  onChange,
+  allLabel = '(TODOS)',
+  placeholder = 'Selecionar...',
+  disabled = false,
+}: {
+  items: ComboItem[];
+  value: string;
+  onChange: (val: string) => void;
+  allLabel?: string;
+  placeholder?: string;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, []);
+
+  const filtered = useMemo(() => {
+    if (!q.trim()) return items;
+    const t = q.trim().toLowerCase();
+    return items.filter(
+      (i) => i.label.toLowerCase().includes(t) || (i.sublabel || '').toLowerCase().includes(t) || i.value.toLowerCase().includes(t)
+    );
+  }, [items, q]);
+
+  const currentLabel = useMemo(() => {
+    if (!value) return allLabel;
+    return items.find((i) => i.value === value)?.label || placeholder;
+  }, [allLabel, items, placeholder, value]);
+
+  return (
+    <div ref={ref} className="relative w-full">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+        className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-medium text-slate-800 dark:text-slate-100 flex items-center justify-between gap-2 hover:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 disabled:opacity-50 transition text-left"
+      >
+        <span className="truncate">{currentLabel}</span>
+        <ChevronDown className={`w-4 h-4 text-slate-400 shrink-0 transition ${open ? 'rotate-180' : ''}`} />
+      </button>
+
+      {open && (
+        <div className="absolute left-0 right-0 mt-1 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden min-w-[260px]">
+          <div className="p-2 border-b border-slate-100 dark:border-slate-800">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="Pesquisar código ou nome..."
+                autoFocus
+                className="w-full h-8 pl-8 pr-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px] focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+
+          <div className="max-h-60 overflow-y-auto p-1">
+            <button
+              type="button"
+              onClick={() => {
+                onChange('');
+                setOpen(false);
+                setQ('');
+              }}
+              className={`w-full px-2.5 py-1.5 rounded-lg text-left text-[13px] transition ${
+                !value
+                  ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 font-bold'
+                  : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              {allLabel}
+            </button>
+            {filtered.map((it) => (
+              <button
+                key={it.value}
+                type="button"
+                onClick={() => {
+                  onChange(it.value);
+                  setOpen(false);
+                  setQ('');
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-left text-[13px] flex items-center justify-between gap-2 transition ${
+                  value === it.value
+                    ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 font-bold'
+                    : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                <span className="truncate">{it.label}</span>
+                {it.sublabel && <span className="text-xs font-mono text-slate-400 shrink-0">{it.sublabel}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Página Principal (Access Moderno + Experiência Excel) ────────────────────
+
+export default function HorusConsignacaoFornecedoresPage() {
+  // Abas estilo Access (iguais aos prints do Horus + Lotes Auditados)
+  const [activeTab, setActiveTab] = useState<'INFO' | 'LEGENDA' | 'CALCULO_SPA' | 'LOTES'>('INFO');
+  // Sub-modo da aba Informações: resumo massivo de fornecedores OU grade analítica de itens
+  const [infoViewMode, setInfoViewMode] = useState<'SUPPLIERS' | 'ITEMS'>('SUPPLIERS');
+  const [filtersCollapsed, setFiltersCollapsed] = useState(false);
+
+  // Contexto (filiais + locais Horus + glossário)
   const [loadingContext, setLoadingContext] = useState(true);
   const [contextError, setContextError] = useState<string | null>(null);
   const [contextWarning, setContextWarning] = useState<string | null>(null);
   const [branches, setBranches] = useState<BranchOption[]>([]);
   const [glossary, setGlossary] = useState<GlossaryEntry[]>([]);
-  const [showGlossary, setShowGlossary] = useState(false);
 
-  // Filtros de Escopo Multi-Filial / Multi-Local
-  const [selectedContractBranches, setSelectedContractBranches] = useState<string[]>([]);
-  const [stockSelections, setStockSelections] = useState<Record<string, BranchStockSelection>>({});
-  const [showFiltersPanel, setShowFiltersPanel] = useState(true);
+  // Combos dinâmicos (Fornecedores + Contratos + Editoras)
+  const [loadingOptions, setLoadingOptions] = useState(false);
+  const [supplierOptions, setSupplierOptions] = useState<FilterSupplierOption[]>([]);
+  const [publisherOptions, setPublisherOptions] = useState<FilterPublisherOption[]>([]);
 
-  // Filtros de Período de Vendas (QV) e Proteções
-  const [salesPeriodMode, setSalesPeriodMode] = useState<'LAST_SETTLEMENT' | 'DAYS' | 'CUSTOM'>('LAST_SETTLEMENT');
-  const [salesDays, setSalesDays] = useState<number>(30);
+  // ── Estado dos Filtros (Estilo PRelAcertoConsgCompra) ────────────────────
+  // Filiais dos Contratos (vazio = todas)
+  const [selectedBranchKeys, setSelectedBranchKeys] = useState<string[]>([]);
+  // Filiais Extras para somar no SDE (quando o usuário quiser ver saldo de outras filiais no SDE)
+  const [extraSdeBranchKeys, setExtraSdeBranchKeys] = useState<string[]>([]);
+  // Locais de Estoque selecionados para SDE (formato "emp-fil-loc", vazio = Todos os Locais Vendáveis das filiais)
+  const [selectedLocalKeys, setSelectedLocalKeys] = useState<string[]>([]);
+  const [includeArmazenagemWhenAll, setIncludeArmazenagemWhenAll] = useState<boolean>(false);
+
+  const [selectedPublisher, setSelectedPublisher] = useState<string>('');
+  const [selectedSupplier, setSelectedSupplier] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<'B' | 'A' | 'AB'>('B');
+  const [selectedContract, setSelectedContract] = useState<string>('');
+
+  const [useLastSettlementDate, setUseLastSettlementDate] = useState<boolean>(true);
   const [dateFrom, setDateFrom] = useState<string>(() => {
     const d = new Date();
     d.setDate(d.getDate() - 30);
     return d.toISOString().slice(0, 10);
   });
   const [dateTo, setDateTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
-  const [includeEventsInScc, setIncludeEventsInScc] = useState<boolean>(true);
-  const [onlyWithSpa, setOnlyWithSpa] = useState<boolean>(true);
-  const [multiSupplierStrategy, setMultiSupplierStrategy] = useState<'FIFO_OLDEST_CONTRACT' | 'FLAG_MANUAL_REVIEW'>('FIFO_OLDEST_CONTRACT');
-  const [supplierSearch, setSupplierSearch] = useState<string>('');
 
-  // Dados do Levantamento Massivo
-  const [loadingSurvey, setLoadingSurvey] = useState(false);
-  const [surveyError, setSurveyError] = useState<string | null>(null);
+  const [omitCompletedItems, setOmitCompletedItems] = useState<boolean>(true);
+  const [onlyWithSpa, setOnlyWithSpa] = useState<boolean>(true);
+  const [includeEventsInScc, setIncludeEventsInScc] = useState<boolean>(true);
+  const [multiSupplierStrategy, setMultiSupplierStrategy] = useState<'FIFO_OLDEST_CONTRACT' | 'FLAG_MANUAL_REVIEW'>('FIFO_OLDEST_CONTRACT');
+
+  // ── Dados Carregados ─────────────────────────────────────────────────────
+  const [loadingSearch, setLoadingSearch] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [surveySummary, setSurveySummary] = useState<SurveySummary | null>(null);
   const [suppliers, setSuppliers] = useState<SupplierSummaryRow[]>([]);
   const [spaItemsBySupplier, setSpaItemsBySupplier] = useState<Record<string, SupplierItemRow[]>>({});
   const [selectedSupplierKeys, setSelectedSupplierKeys] = useState<Set<string>>(new Set());
 
-  // Dados da Visão Analítica (Fornecedor selecionado)
   const [focusedSupplier, setFocusedSupplier] = useState<SupplierSummaryRow | null>(null);
-  const [loadingItems, setLoadingItems] = useState(false);
   const [supplierItems, setSupplierItems] = useState<SupplierItemRow[]>([]);
-  const [itemSearch, setItemSearch] = useState<string>('');
-  const [onlyItemsWithSpa, setOnlyItemsWithSpa] = useState<boolean>(false);
+  const [gridFilter, setGridFilter] = useState<string>('');
   const [editedQtyMap, setEditedQtyMap] = useState<Record<string, number>>({});
+  const [activeRowIndex, setActiveRowIndex] = useState<number>(0);
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  // Drawer Raio-X do Cálculo SPA
-  const [xrayItem, setXrayItem] = useState<SupplierItemRow | null>(null);
+  // Aba Cálculo SPA (Raio-X do item selecionado)
+  const [selectedCalcItem, setSelectedCalcItem] = useState<SupplierItemRow | null>(null);
   const [loadingXray, setLoadingXray] = useState(false);
   const [xrayData, setXrayData] = useState<ItemXRayData | null>(null);
 
-  // Geração / Validação de Acerto
+  // Modais de Acerto & Lotes
   const [submittingSettlement, setSubmittingSettlement] = useState(false);
   const [executionMode, setExecutionMode] = useState<'VALIDATE_ONLY' | 'COMMIT_HORUS'>('VALIDATE_ONLY');
   const [autoCapToMax, setAutoCapToMax] = useState<boolean>(true);
@@ -368,14 +695,15 @@ export default function HorusConsignacaoFornecedoresPage() {
   } | null>(null);
   const [batchResultModal, setBatchResultModal] = useState<SettlementBatchResult | null>(null);
 
-  // Histórico de Lotes
   const [loadingBatches, setLoadingBatches] = useState(false);
   const [auditBatches, setAuditBatches] = useState<AuditBatchRow[]>([]);
 
+  // ── Mapas e Derivados ────────────────────────────────────────────────────
+
   const glossaryMap = useMemo(() => {
-    const map: Record<string, GlossaryEntry> = {};
-    for (const g of glossary) map[g.code] = g;
-    return map;
+    const m: Record<string, GlossaryEntry> = {};
+    for (const g of glossary) m[g.code] = g;
+    return m;
   }, [glossary]);
 
   const branchNameMap = useMemo(() => {
@@ -384,7 +712,87 @@ export default function HorusConsignacaoFornecedoresPage() {
     return m;
   }, [branches]);
 
-  // ── 1. Carregar Contexto (Filiais + Locais do Horus + Glossário) ──────────
+  const effectiveContractBranchKeys = useMemo(() => {
+    if (selectedBranchKeys.length > 0) return selectedBranchKeys;
+    return branches.map((b) => branchKey(b.cod_empresa, b.cod_filial));
+  }, [branches, selectedBranchKeys]);
+
+  const effectiveSdeBranchKeys = useMemo(() => {
+    return Array.from(new Set([...effectiveContractBranchKeys, ...extraSdeBranchKeys]));
+  }, [effectiveContractBranchKeys, extraSdeBranchKeys]);
+
+  const branchComboItems: ComboItem[] = useMemo(
+    () =>
+      branches.map((b) => ({
+        value: branchKey(b.cod_empresa, b.cod_filial),
+        label: b.nome,
+        badge: `E${b.cod_empresa}/F${b.cod_filial}`,
+      })),
+    [branches]
+  );
+
+  const extraBranchComboItems: ComboItem[] = useMemo(
+    () =>
+      branches
+        .filter((b) => !effectiveContractBranchKeys.includes(branchKey(b.cod_empresa, b.cod_filial)))
+        .map((b) => ({
+          value: branchKey(b.cod_empresa, b.cod_filial),
+          label: b.nome,
+          badge: `E${b.cod_empresa}/F${b.cod_filial}`,
+        })),
+    [branches, effectiveContractBranchKeys]
+  );
+
+  // Locais disponíveis no combo = todos os locais das filiais ativas no SDE (principais + extras)
+  const localComboItems: ComboItem[] = useMemo(() => {
+    const list: ComboItem[] = [];
+    for (const b of branches) {
+      const bk = branchKey(b.cod_empresa, b.cod_filial);
+      if (!effectiveSdeBranchKeys.includes(bk)) continue;
+      for (const loc of b.horus_locals || []) {
+        list.push({
+          value: localKey(b.cod_empresa, b.cod_filial, loc.cod_local),
+          label: `${loc.cod_local} — ${loc.nom_local}`,
+          group: `${b.nome} (E${b.cod_empresa}/F${b.cod_filial})`,
+          badge: loc.is_vendavel ? 'Vend.' : 'Arm.',
+        });
+      }
+    }
+    return list;
+  }, [branches, effectiveSdeBranchKeys]);
+
+  const supplierComboItems: ComboItem[] = useMemo(
+    () =>
+      supplierOptions.map((s) => ({
+        value: String(s.cod_fornecedor),
+        label: `${s.cod_fornecedor} — ${s.nom_fornecedor}`,
+        sublabel: `${s.contracts.length} ctr`,
+      })),
+    [supplierOptions]
+  );
+
+  const publisherComboItems: ComboItem[] = useMemo(
+    () =>
+      publisherOptions.map((p) => ({
+        value: String(p.cod_editora),
+        label: p.nom_editora,
+        sublabel: `#${p.cod_editora}`,
+      })),
+    [publisherOptions]
+  );
+
+  const contractComboItems: ComboItem[] = useMemo(() => {
+    if (!selectedSupplier) return [];
+    const sup = supplierOptions.find((s) => String(s.cod_fornecedor) === selectedSupplier);
+    if (!sup) return [];
+    return sup.contracts.map((c) => ({
+      value: String(c.cod_ctr),
+      label: `Contrato #${c.cod_ctr} (${c.sta_ctr === 'B' ? 'Em Balanço' : c.sta_ctr === 'A' ? 'Aberto' : c.sta_ctr})`,
+      sublabel: fmtDateBR(c.dat_ctr),
+    }));
+  }, [selectedSupplier, supplierOptions]);
+
+  // ── 1. Carregar Contexto Inicial ──────────────────────────────────────────
   const loadContext = useCallback(async () => {
     setLoadingContext(true);
     setContextError(null);
@@ -397,30 +805,21 @@ export default function HorusConsignacaoFornecedoresPage() {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || 'Não foi possível carregar as configurações do módulo.');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível carregar as configurações do módulo.');
 
       const loadedBranches: BranchOption[] = Array.isArray(data.branches) ? data.branches : [];
       setBranches(loadedBranches);
       setGlossary(Array.isArray(data.glossary) ? data.glossary : []);
       if (data.warning) setContextWarning(data.warning);
 
-      // Selecionar a primeira filial por padrão para contratos e estoque SDE
       if (loadedBranches.length > 0) {
-        const firstKey = branchKey(loadedBranches[0].cod_empresa, loadedBranches[0].cod_filial);
-        setSelectedContractBranches([firstKey]);
-        const initStock: Record<string, BranchStockSelection> = {};
-        loadedBranches.forEach((b, idx) => {
-          const bk = branchKey(b.cod_empresa, b.cod_filial);
-          const hasConfigured = Array.isArray(b.configured_locais) && b.configured_locais.length > 0;
-          initStock[bk] = {
-            enabled: idx === 0,
-            mode: hasConfigured ? 'CUSTOM' : 'ALL_VENDAVEL',
-            selectedLocais: hasConfigured ? [...b.configured_locais] : [],
-          };
-        });
-        setStockSelections(initStock);
+        const first = loadedBranches[0];
+        const fk = branchKey(first.cod_empresa, first.cod_filial);
+        setSelectedBranchKeys([fk]);
+        // Se a primeira filial tiver locais configurados no cadastro de filiais, pré-seleciona no combo de locais
+        if (Array.isArray(first.configured_locais) && first.configured_locais.length > 0) {
+          setSelectedLocalKeys(first.configured_locais.map((l) => localKey(first.cod_empresa, first.cod_filial, l)));
+        }
       }
     } catch (err: any) {
       setContextError(err?.message || 'Erro ao inicializar o módulo de Consignação com Fornecedores.');
@@ -433,159 +832,209 @@ export default function HorusConsignacaoFornecedoresPage() {
     loadContext();
   }, [loadContext]);
 
-  // ── Helper para montar o payload de filtros atual ─────────────────────────
+  // ── 2. Carregar Combos Dinâmicos (Fornecedores, Contratos, Editoras) ──────
+  const loadFilterOptions = useCallback(async () => {
+    if (branches.length === 0) return;
+    setLoadingOptions(true);
+    try {
+      const token = getToken();
+      const user = getUser();
+      const pairs: Array<[number, number]> = effectiveContractBranchKeys.map((bk) => {
+        const [e, f] = bk.split('-').map(Number);
+        return [e, f];
+      });
+      const res = await fetch(`${API_URL}/horus-supplier-consignment/filter-options`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          company_id: user?.company_id || undefined,
+          contract_branches: pairs,
+          status_filter: statusFilter,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setSupplierOptions(Array.isArray(data.suppliers) ? data.suppliers : []);
+        setPublisherOptions(Array.isArray(data.publishers) ? data.publishers : []);
+      }
+    } catch {
+      // silencioso
+    } finally {
+      setLoadingOptions(false);
+    }
+  }, [branches.length, effectiveContractBranchKeys, statusFilter]);
+
+  useEffect(() => {
+    loadFilterOptions();
+  }, [loadFilterOptions]);
+
+  // Limpa contrato quando troca de fornecedor
+  useEffect(() => {
+    setSelectedContract('');
+  }, [selectedSupplier]);
+
+  // ── Helper de Payload de Filtros ──────────────────────────────────────────
   const buildFilterPayload = useCallback(() => {
-    const contractPairs: Array<[number, number]> = [];
-    for (const bk of selectedContractBranches) {
+    const contractPairs: Array<[number, number]> = effectiveContractBranchKeys.map((bk) => {
       const [e, f] = bk.split('-').map(Number);
-      if (e > 0 && f > 0) contractPairs.push([e, f]);
-    }
-    if (contractPairs.length === 0 && branches.length > 0) {
-      contractPairs.push([branches[0].cod_empresa, branches[0].cod_filial]);
-    }
+      return [e, f];
+    });
 
-    const scopes: Array<{ cod_empresa: number; cod_filial: number; cod_locais: number[] }> = [];
-    let onlyVendavelWhenAll = true;
-
-    for (const b of branches) {
-      const bk = branchKey(b.cod_empresa, b.cod_filial);
-      const sel = stockSelections[bk];
-      if (!sel || !sel.enabled) continue;
-      if (sel.mode === 'CUSTOM' && sel.selectedLocais.length > 0) {
-        scopes.push({
-          cod_empresa: b.cod_empresa,
-          cod_filial: b.cod_filial,
-          cod_locais: sel.selectedLocais,
-        });
-      } else if (sel.mode === 'ALL_LOCALS') {
-        onlyVendavelWhenAll = false;
-        scopes.push({
-          cod_empresa: b.cod_empresa,
-          cod_filial: b.cod_filial,
-          cod_locais: [],
-        });
-      } else {
-        scopes.push({
-          cod_empresa: b.cod_empresa,
-          cod_filial: b.cod_filial,
-          cod_locais: [],
-        });
+    // Agrupar locais selecionados por (emp, fil)
+    const localsByBranch: Record<string, number[]> = {};
+    for (const lk of selectedLocalKeys) {
+      const [e, f, l] = lk.split('-').map(Number);
+      if (e > 0 && f > 0 && l > 0) {
+        const bk = branchKey(e, f);
+        if (effectiveSdeBranchKeys.includes(bk)) {
+          if (!localsByBranch[bk]) localsByBranch[bk] = [];
+          localsByBranch[bk].push(l);
+        }
       }
     }
+
+    const stockScopes = effectiveSdeBranchKeys.map((bk) => {
+      const [e, f] = bk.split('-').map(Number);
+      return {
+        cod_empresa: e,
+        cod_filial: f,
+        cod_locais: localsByBranch[bk] || [],
+      };
+    });
 
     const user = getUser();
     return {
       company_id: user?.company_id || undefined,
       contract_branches: contractPairs,
-      stock_scopes: scopes,
-      only_vendavel_when_all_locals: onlyVendavelWhenAll,
+      stock_scopes: stockScopes,
+      only_vendavel_when_all_locals: !includeArmazenagemWhenAll,
       include_events_in_scc: includeEventsInScc,
-      sales_period_mode: salesPeriodMode,
-      days: salesDays,
-      date_from: salesPeriodMode === 'CUSTOM' ? dateFrom : undefined,
-      date_to: salesPeriodMode === 'CUSTOM' ? dateTo : undefined,
+      sales_period_mode: useLastSettlementDate ? 'LAST_SETTLEMENT' : 'CUSTOM',
+      days: 30,
+      date_from: useLastSettlementDate ? undefined : dateFrom,
+      date_to: useLastSettlementDate ? undefined : dateTo,
+      cod_fornecedor: selectedSupplier ? Number(selectedSupplier) : undefined,
+      cod_editora: selectedPublisher ? Number(selectedPublisher) : undefined,
+      cod_ctr: selectedContract ? Number(selectedContract) : undefined,
+      status_filter: statusFilter,
+      omit_completed_items: omitCompletedItems,
+      only_with_spa: onlyWithSpa,
       multi_supplier_strategy: multiSupplierStrategy,
     };
   }, [
-    branches,
     dateFrom,
     dateTo,
+    effectiveContractBranchKeys,
+    effectiveSdeBranchKeys,
+    includeArmazenagemWhenAll,
     includeEventsInScc,
     multiSupplierStrategy,
-    salesDays,
-    salesPeriodMode,
-    selectedContractBranches,
-    stockSelections,
+    omitCompletedItems,
+    onlyWithSpa,
+    selectedContract,
+    selectedLocalKeys,
+    selectedPublisher,
+    selectedSupplier,
+    statusFilter,
+    useLastSettlementDate,
   ]);
 
-  // ── 2. Executar Levantamento Massivo ──────────────────────────────────────
-  const runMassiveSurvey = useCallback(async () => {
-    setLoadingSurvey(true);
-    setSurveyError(null);
+  // ── 3. Ação Principal: Buscar (Massivo ou Fornecedor Direto) ──────────────
+  const handleSearch = useCallback(async () => {
+    setLoadingSearch(true);
+    setSearchError(null);
     setSelectedSupplierKeys(new Set());
+    setActiveRowIndex(0);
+    setActiveTab('INFO');
     try {
       const token = getToken();
-      const body = {
-        ...buildFilterPayload(),
-        search: supplierSearch.trim() || undefined,
-        only_with_spa: onlyWithSpa,
-      };
+      const body = buildFilterPayload();
       const res = await fetch(`${API_URL}/horus-supplier-consignment/massive-survey`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || 'Não foi possível executar o levantamento de consignação.');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível buscar as informações no Horus.');
+
       setSurveySummary(data.summary || null);
-      setSuppliers(Array.isArray(data.suppliers) ? data.suppliers : []);
+      const sups: SupplierSummaryRow[] = Array.isArray(data.suppliers) ? data.suppliers : [];
+      setSuppliers(sups);
       setSpaItemsBySupplier(data.spa_items_by_supplier || {});
-      toast.success(
-        `Levantamento concluído: ${data.summary?.suppliers_with_spa ?? 0} fornecedor(es) com sugestão de acerto.`
-      );
+
+      // Se o usuário filtrou 1 fornecedor específico no combo, abre direto na grade de Itens Excel!
+      if (body.cod_fornecedor) {
+        const loadedItems: SupplierItemRow[] = Array.isArray(data.items) ? data.items : [];
+        setSupplierItems(loadedItems);
+        setFocusedSupplier(sups[0] || null);
+        const initQty: Record<string, number> = {};
+        for (const it of loadedItems) initQty[itemRowKey(it)] = it.spa;
+        setEditedQtyMap(initQty);
+        setSelectedCalcItem(loadedItems[0] || null);
+        setInfoViewMode('ITEMS');
+        toast.success(`${loadedItems.length} item(ns) carregados para o fornecedor selecionado.`);
+      } else {
+        setFocusedSupplier(null);
+        setSupplierItems([]);
+        setInfoViewMode('SUPPLIERS');
+        toast.success(
+          `Levantamento concluído: ${data.summary?.suppliers_with_spa ?? 0} fornecedor(es) com acerto sugerido.`
+        );
+      }
     } catch (err: any) {
-      const msg = err?.message || 'Erro ao consultar o levantamento massivo.';
-      setSurveyError(msg);
+      const msg = err?.message || 'Erro ao buscar informações de consignação.';
+      setSearchError(msg);
       toast.error(msg);
     } finally {
-      setLoadingSurvey(false);
+      setLoadingSearch(false);
     }
-  }, [buildFilterPayload, onlyWithSpa, supplierSearch]);
+  }, [buildFilterPayload]);
 
-  // ── 3. Abrir Grade Analítica do Fornecedor ────────────────────────────────
-  const openSupplierDetail = useCallback(
+  // ── 4. Abrir Itens de 1 Fornecedor a partir do Resumo Massivo ─────────────
+  const openSupplierItems = useCallback(
     async (sup: SupplierSummaryRow) => {
       setFocusedSupplier(sup);
-      setActiveTab('SUPPLIER_DETAIL');
-      setLoadingItems(true);
-      setSupplierItems([]);
-      setItemSearch('');
+      setInfoViewMode('ITEMS');
+      setActiveTab('INFO');
+      setLoadingSearch(true);
+      setSearchError(null);
+      setGridFilter('');
+      setActiveRowIndex(0);
       try {
         const token = getToken();
-        const body = {
-          ...buildFilterPayload(),
-          cod_empresa: sup.cod_empresa,
-          cod_filial: sup.cod_filial,
-          cod_fornecedor: sup.cod_fornecedor,
-          only_with_spa: false,
-        };
+        const fp = buildFilterPayload();
         const res = await fetch(`${API_URL}/horus-supplier-consignment/supplier-items`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(body),
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            ...fp,
+            cod_empresa: sup.cod_empresa,
+            cod_filial: sup.cod_filial,
+            cod_fornecedor: sup.cod_fornecedor,
+            only_with_spa: onlyWithSpa,
+          }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.detail || 'Não foi possível carregar os itens deste fornecedor.');
-        }
+        if (!res.ok) throw new Error(data.detail || 'Não foi possível carregar os itens deste fornecedor.');
         const loaded: SupplierItemRow[] = Array.isArray(data.items) ? data.items : [];
         setSupplierItems(loaded);
         const initQty: Record<string, number> = {};
-        for (const it of loaded) {
-          initQty[itemRowKey(it)] = it.spa;
-        }
+        for (const it of loaded) initQty[itemRowKey(it)] = it.spa;
         setEditedQtyMap(initQty);
+        setSelectedCalcItem(loaded[0] || null);
       } catch (err: any) {
         toast.error(err?.message || 'Erro ao carregar itens do fornecedor.');
       } finally {
-        setLoadingItems(false);
+        setLoadingSearch(false);
       }
     },
-    [buildFilterPayload]
+    [buildFilterPayload, onlyWithSpa]
   );
 
-  // ── 4. Abrir Raio-X do Cálculo SPA (1 Item) ───────────────────────────────
-  const openItemXRay = useCallback(
+  // ── 5. Carregar Raio-X para a Aba "Cálculo SPA" ──────────────────────────
+  const loadItemXRay = useCallback(
     async (it: SupplierItemRow) => {
-      setXrayItem(it);
+      setSelectedCalcItem(it);
       setXrayData(null);
       setLoadingXray(true);
       try {
@@ -593,10 +1042,7 @@ export default function HorusConsignacaoFornecedoresPage() {
         const fp = buildFilterPayload();
         const res = await fetch(`${API_URL}/horus-supplier-consignment/item-xray`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
             company_id: fp.company_id,
             cod_empresa: it.cod_empresa,
@@ -609,12 +1055,9 @@ export default function HorusConsignacaoFornecedoresPage() {
           }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.detail || 'Não foi possível carregar o Raio-X deste item.');
-        }
-        setXrayData(data);
-      } catch (err: any) {
-        toast.error(err?.message || 'Erro ao abrir Raio-X do item.');
+        if (res.ok) setXrayData(data);
+      } catch {
+        // silencioso
       } finally {
         setLoadingXray(false);
       }
@@ -622,7 +1065,13 @@ export default function HorusConsignacaoFornecedoresPage() {
     [buildFilterPayload, includeEventsInScc]
   );
 
-  // ── 5. Carregar Histórico de Lotes ────────────────────────────────────────
+  useEffect(() => {
+    if (activeTab === 'CALCULO_SPA' && selectedCalcItem) {
+      loadItemXRay(selectedCalcItem);
+    }
+  }, [activeTab, selectedCalcItem, loadItemXRay]);
+
+  // ── 6. Histórico de Lotes ─────────────────────────────────────────────────
   const loadAuditBatches = useCallback(async () => {
     setLoadingBatches(true);
     try {
@@ -633,9 +1082,7 @@ export default function HorusConsignacaoFornecedoresPage() {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setAuditBatches(Array.isArray(data.batches) ? data.batches : []);
-      }
+      if (res.ok) setAuditBatches(Array.isArray(data.batches) ? data.batches : []);
     } catch {
       // silencioso
     } finally {
@@ -644,40 +1091,173 @@ export default function HorusConsignacaoFornecedoresPage() {
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'BATCHES') {
-      loadAuditBatches();
-    }
+    if (activeTab === 'LOTES') loadAuditBatches();
   }, [activeTab, loadAuditBatches]);
 
-  // ── 6. Preparar e Confirmar Geração de Acerto (Por Fornecedor ou Geral) ──
-  const triggerSupplierSettlement = (sup: SupplierSummaryRow) => {
-    const skey = supplierKey(sup.cod_empresa, sup.cod_filial, sup.cod_fornecedor);
-    const items = (spaItemsBySupplier[skey] || []).filter((it) => it.spa > 0);
-    if (items.length === 0) {
-      toast.warning('Este fornecedor não possui itens com sugestão de acerto (SPA > 0).');
-      return;
+  // ── 7. Filtragem Local na Grade + Navegação Access ────────────────────────
+  const visibleSuppliers = useMemo(() => {
+    if (!gridFilter.trim()) return suppliers;
+    const t = gridFilter.trim().toLowerCase();
+    return suppliers.filter(
+      (s) =>
+        s.nom_fornecedor.toLowerCase().includes(t) ||
+        String(s.cod_fornecedor).includes(t) ||
+        (s.cnpj_fornecedor || '').includes(t) ||
+        s.contracts.some((c) => String(c).includes(t))
+    );
+  }, [gridFilter, suppliers]);
+
+  const visibleItems = useMemo(() => {
+    if (!gridFilter.trim()) return supplierItems;
+    const t = gridFilter.trim().toLowerCase();
+    return supplierItems.filter(
+      (it) =>
+        it.nom_item.toLowerCase().includes(t) ||
+        it.isbn.toLowerCase().includes(t) ||
+        it.nom_editora.toLowerCase().includes(t) ||
+        (it.nom_genero || '').toLowerCase().includes(t) ||
+        String(it.cod_item).includes(t) ||
+        String(it.cod_ctr).includes(t)
+    );
+  }, [gridFilter, supplierItems]);
+
+  const totalVisibleRows = infoViewMode === 'ITEMS' ? visibleItems.length : visibleSuppliers.length;
+
+  const clampedRowIndex = useMemo(() => {
+    if (totalVisibleRows === 0) return 0;
+    return Math.min(Math.max(0, activeRowIndex), totalVisibleRows - 1);
+  }, [activeRowIndex, totalVisibleRows]);
+
+  const detailTotals = useMemo(() => {
+    let totalScf = 0;
+    let totalSpa = 0;
+    let totalQty = 0;
+    let totalNet = 0;
+    let itemsCount = 0;
+    for (const it of supplierItems) {
+      totalScf += it.scf;
+      totalSpa += it.spa;
+      const q = editedQtyMap[itemRowKey(it)] ?? 0;
+      if (q > 0) {
+        itemsCount += 1;
+        totalQty += q;
+        totalNet += q * it.vlr_liquido;
+      }
     }
-    setConfirmModalPayload({
-      title: `Gerar Acerto — ${sup.nom_fornecedor}`,
-      subtitle: `Contrato(s): ${sup.contracts.map((c) => `#${c}`).join(', ')} • ${items.length} item(ns)`,
-      mode: 'SINGLE_SUPPLIER',
-      items: items.map((it) => ({ ...it, qtd_acertar: Math.min(it.spa, it.scf) })),
-    });
+    return { totalScf, totalSpa, totalQty, totalNet, itemsCount };
+  }, [editedQtyMap, supplierItems]);
+
+  const handleQtyChange = (it: SupplierItemRow, rawVal: string) => {
+    const key = itemRowKey(it);
+    const cleaned = rawVal.replace(/\D/g, '');
+    let num = cleaned ? parseInt(cleaned, 10) : 0;
+    if (num > it.scf) {
+      num = it.scf;
+      toast.warning(`Limitado ao saldo máximo do contrato (${it.scf} un.) para não negativar.`);
+    }
+    setEditedQtyMap((prev) => ({ ...prev, [key]: num }));
   };
 
-  const triggerBulkSettlement = () => {
+  const handleQtyKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, idx: number) => {
+    if (e.key === 'Enter' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = visibleItems[idx + 1];
+      if (next) {
+        setActiveRowIndex(idx + 1);
+        setSelectedCalcItem(next);
+        const el = qtyInputRefs.current[itemRowKey(next)];
+        el?.focus();
+        el?.select();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = visibleItems[idx - 1];
+      if (prev) {
+        setActiveRowIndex(idx - 1);
+        setSelectedCalcItem(prev);
+        const el = qtyInputRefs.current[itemRowKey(prev)];
+        el?.focus();
+        el?.select();
+      }
+    }
+  };
+
+  // ── 8. Ações de Rodapé: Exportar & Gerar Acerto ──────────────────────────
+  const handleExportExcel = async () => {
+    setExportingExcel(true);
+    try {
+      const token = getToken();
+      const fp = buildFilterPayload();
+      const isDetail = infoViewMode === 'ITEMS' && focusedSupplier;
+      const body: any = {
+        ...fp,
+        export_scope: isDetail ? 'SUPPLIER_DETAIL' : 'MASSIVE',
+      };
+      if (isDetail && focusedSupplier) {
+        body.cod_empresa = focusedSupplier.cod_empresa;
+        body.cod_filial = focusedSupplier.cod_filial;
+        body.cod_fornecedor = focusedSupplier.cod_fornecedor;
+      }
+      const res = await fetch(`${API_URL}/horus-supplier-consignment/export-survey-excel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.detail || 'Não foi possível exportar a planilha.');
+      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = isDetail && focusedSupplier
+        ? `acerto_fornecedor_${focusedSupplier.cod_fornecedor}.xlsx`
+        : 'levantamento_consignacao_fornecedores.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      toast.success('Planilha Excel exportada com sucesso!');
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao exportar Excel.');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const handleOpenGenerateModal = () => {
+    if (infoViewMode === 'ITEMS') {
+      const chosen: Array<SupplierItemRow & { qtd_acertar: number }> = [];
+      for (const it of supplierItems) {
+        const q = editedQtyMap[itemRowKey(it)] ?? 0;
+        if (q > 0) chosen.push({ ...it, qtd_acertar: Math.min(q, it.scf) });
+      }
+      if (chosen.length === 0) {
+        toast.warning('Nenhum item com quantidade maior que zero na coluna "Acertar".');
+        return;
+      }
+      setConfirmModalPayload({
+        title: `Gerar Acerto — ${focusedSupplier?.nom_fornecedor || 'Fornecedor'}`,
+        subtitle: `${chosen.length} item(ns) conferidos com proteção anti-negativação`,
+        mode: 'SINGLE_SUPPLIER',
+        items: chosen,
+      });
+      return;
+    }
+
+    // Modo Massivo (Fornecedores)
     const targetKeys =
       selectedSupplierKeys.size > 0
         ? Array.from(selectedSupplierKeys)
-        : suppliers.filter((s) => s.total_spa > 0).map((s) => supplierKey(s.cod_empresa, s.cod_filial, s.cod_fornecedor));
+        : visibleSuppliers
+            .filter((s) => s.total_spa > 0)
+            .map((s) => supplierKey(s.cod_empresa, s.cod_filial, s.cod_fornecedor));
 
     const allItems: Array<SupplierItemRow & { qtd_acertar: number }> = [];
     for (const skey of targetKeys) {
-      const supItems = spaItemsBySupplier[skey] || [];
-      for (const it of supItems) {
-        if (it.spa > 0) {
-          allItems.push({ ...it, qtd_acertar: Math.min(it.spa, it.scf) });
-        }
+      for (const it of spaItemsBySupplier[skey] || []) {
+        if (it.spa > 0) allItems.push({ ...it, qtd_acertar: Math.min(it.spa, it.scf) });
       }
     }
     if (allItems.length === 0) {
@@ -685,35 +1265,17 @@ export default function HorusConsignacaoFornecedoresPage() {
       return;
     }
     setConfirmModalPayload({
-      title: `Gerar Acerto Geral (${targetKeys.length} fornecedor${targetKeys.length > 1 ? 'es' : ''})`,
-      subtitle: `${allItems.length} item(ns) no lote geral com revalidação anti-negativação em tempo real no Horus`,
-      mode: 'BULK_SUPPLIERS',
+      title:
+        targetKeys.length === 1
+          ? `Gerar Acerto — ${allItems[0].nom_fornecedor}`
+          : `Gerar Acerto Geral (${targetKeys.length} fornecedores)`,
+      subtitle: `${allItems.length} item(ns) com revalidação transacional no Horus`,
+      mode: targetKeys.length === 1 ? 'SINGLE_SUPPLIER' : 'BULK_SUPPLIERS',
       items: allItems,
     });
   };
 
-  const triggerFocusedSupplierSettlement = () => {
-    if (!focusedSupplier) return;
-    const chosen: Array<SupplierItemRow & { qtd_acertar: number }> = [];
-    for (const it of supplierItems) {
-      const q = editedQtyMap[itemRowKey(it)] ?? 0;
-      if (q > 0) {
-        chosen.push({ ...it, qtd_acertar: Math.min(q, it.scf) });
-      }
-    }
-    if (chosen.length === 0) {
-      toast.warning('Informe pelo menos 1 item com quantidade a acertar maior que zero.');
-      return;
-    }
-    setConfirmModalPayload({
-      title: `Gerar Acerto — ${focusedSupplier.nom_fornecedor}`,
-      subtitle: `${chosen.length} item(ns) conferidos com trava automática contra negativação`,
-      mode: 'SINGLE_SUPPLIER',
-      items: chosen,
-    });
-  };
-
-  const executeSettlementValidation = async () => {
+  const executeSettlement = async () => {
     if (!confirmModalPayload) return;
     setSubmittingSettlement(true);
     try {
@@ -721,10 +1283,7 @@ export default function HorusConsignacaoFornecedoresPage() {
       const fp = buildFilterPayload();
       const res = await fetch(`${API_URL}/horus-supplier-consignment/generate-settlement`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           company_id: fp.company_id,
           mode: confirmModalPayload.mode,
@@ -755,101 +1314,21 @@ export default function HorusConsignacaoFornecedoresPage() {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || 'Não foi possível processar o lote de acerto no Horus.');
-      }
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível processar o acerto no Horus.');
+
       setConfirmModalPayload(null);
       setBatchResultModal(data);
       if (executionMode === 'COMMIT_HORUS' && (data.summary?.committed_count ?? 0) > 0) {
         toast.success(`Conferência gravada no Horus (Lote #${data.batch_id})!`);
-        // Recarrega saldos atualizados para impedir reenvio duplicado
-        if (activeTab === 'SUPPLIER_DETAIL' && focusedSupplier) {
-          openSupplierDetail(focusedSupplier);
-        } else {
-          runMassiveSurvey();
-        }
+        if (infoViewMode === 'ITEMS' && focusedSupplier) openSupplierItems(focusedSupplier);
+        else handleSearch();
       } else {
-        toast.success(`Lote #${data.batch_id} validado e auditado com sucesso!`);
+        toast.success(`Lote #${data.batch_id} validado e salvo no histórico!`);
       }
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao processar o acerto.');
+      toast.error(err?.message || 'Erro ao processar acerto.');
     } finally {
       setSubmittingSettlement(false);
-    }
-  };
-
-  const rollbackBatchInHorus = async (batch: AuditBatchRow) => {
-    const confirmed = window.confirm(
-      `Confirmar o estorno da conferência do Lote #${batch.id} (${batch.nom_fornecedor || 'Geral'}) no Horus?\n\n` +
-        'Somente itens ainda não faturados no Horus serão revertidos.'
-    );
-    if (!confirmed) return;
-    setRollingBackBatchId(batch.id);
-    try {
-      const token = getToken();
-      const user = getUser();
-      const cidParam = user?.company_id ? `?company_id=${user.company_id}` : '';
-      const res = await fetch(`${API_URL}/horus-supplier-consignment/batches/${batch.id}/rollback-horus${cidParam}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || 'Não foi possível estornar o lote no Horus.');
-      }
-      toast.success(data.message || 'Estorno concluído com sucesso.');
-      loadAuditBatches();
-    } catch (err: any) {
-      toast.error(err?.message || 'Erro ao estornar o lote.');
-    } finally {
-      setRollingBackBatchId(null);
-    }
-  };
-
-  const exportSurveyExcel = async (scope: 'MASSIVE' | 'SUPPLIER_DETAIL') => {
-    setExportingExcel(true);
-    try {
-      const token = getToken();
-      const fp = buildFilterPayload();
-      const body: any = {
-        ...fp,
-        export_scope: scope,
-        only_with_spa: scope === 'MASSIVE' ? onlyWithSpa : onlyItemsWithSpa,
-      };
-      if (scope === 'SUPPLIER_DETAIL' && focusedSupplier) {
-        body.cod_empresa = focusedSupplier.cod_empresa;
-        body.cod_filial = focusedSupplier.cod_filial;
-        body.cod_fornecedor = focusedSupplier.cod_fornecedor;
-      }
-      const res = await fetch(`${API_URL}/horus-supplier-consignment/export-survey-excel`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.detail || 'Não foi possível gerar a planilha Excel.');
-      }
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download =
-        scope === 'SUPPLIER_DETAIL' && focusedSupplier
-          ? `consignacao_fornecedor_${focusedSupplier.cod_fornecedor}.xlsx`
-          : 'levantamento_consignacao_fornecedores.xlsx';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
-      toast.success('Planilha Excel gerada com sucesso!');
-    } catch (err: any) {
-      toast.error(err?.message || 'Erro ao exportar Excel.');
-    } finally {
-      setExportingExcel(false);
     }
   };
 
@@ -861,10 +1340,7 @@ export default function HorusConsignacaoFornecedoresPage() {
       const res = await fetch(`${API_URL}/horus-supplier-consignment/batches/${batchId}/export-excel${cidParam}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.detail || 'Falha ao baixar planilha.');
-      }
+      if (!res.ok) throw new Error('Falha ao baixar planilha do lote.');
       const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -875,169 +1351,62 @@ export default function HorusConsignacaoFornecedoresPage() {
       a.remove();
       window.URL.revokeObjectURL(url);
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao exportar planilha.');
+      toast.error(err?.message || 'Erro ao baixar Excel.');
     }
   };
 
-  // ── Helpers de seleção de Filiais/Locais ──────────────────────────────────
-  const toggleContractBranch = (bk: string) => {
-    setSelectedContractBranches((prev) => {
-      if (prev.includes(bk)) {
-        if (prev.length === 1) return prev; // manter ao menos 1 filial selecionada
-        return prev.filter((x) => x !== bk);
-      }
-      return [...prev, bk];
-    });
-  };
-
-  const toggleAllStockBranches = (enableAll: boolean) => {
-    setStockSelections((prev) => {
-      const next = { ...prev };
-      for (const b of branches) {
-        const bk = branchKey(b.cod_empresa, b.cod_filial);
-        next[bk] = {
-          ...(next[bk] || { mode: 'ALL_VENDAVEL', selectedLocais: [] }),
-          enabled: enableAll,
-        };
-      }
-      if (!enableAll && branches.length > 0) {
-        const firstBk = branchKey(branches[0].cod_empresa, branches[0].cod_filial);
-        next[firstBk] = { ...next[firstBk], enabled: true };
-      }
-      return next;
-    });
-  };
-
-  const toggleStockBranchEnabled = (bk: string) => {
-    setStockSelections((prev) => {
-      const cur = prev[bk] || { enabled: false, mode: 'ALL_VENDAVEL', selectedLocais: [] };
-      const enabledCount = Object.values(prev).filter((v) => v.enabled).length;
-      if (cur.enabled && enabledCount <= 1) {
-        toast.info('Mantenha pelo menos uma filial ativa para calcular o SDE.');
-        return prev;
-      }
-      return { ...prev, [bk]: { ...cur, enabled: !cur.enabled } };
-    });
-  };
-
-  const setBranchStockMode = (bk: string, mode: 'ALL_VENDAVEL' | 'ALL_LOCALS' | 'CUSTOM') => {
-    setStockSelections((prev) => {
-      const cur = prev[bk] || { enabled: true, mode: 'ALL_VENDAVEL', selectedLocais: [] };
-      return { ...prev, [bk]: { ...cur, enabled: true, mode } };
-    });
-  };
-
-  const toggleBranchLocal = (bk: string, codLocal: number) => {
-    setStockSelections((prev) => {
-      const cur = prev[bk] || { enabled: true, mode: 'CUSTOM', selectedLocais: [] };
-      const exists = cur.selectedLocais.includes(codLocal);
-      const updated = exists
-        ? cur.selectedLocais.filter((l) => l !== codLocal)
-        : [...cur.selectedLocais, codLocal];
-      return {
-        ...prev,
-        [bk]: {
-          ...cur,
-          enabled: true,
-          mode: updated.length > 0 ? 'CUSTOM' : 'ALL_VENDAVEL',
-          selectedLocais: updated,
-        },
-      };
-    });
-  };
-
-  // ── Filtragem local na grade analítica + totais dinâmicos ─────────────────
-  const filteredSupplierItems = useMemo(() => {
-    let list = supplierItems;
-    if (onlyItemsWithSpa) {
-      list = list.filter((it) => it.spa > 0 || (editedQtyMap[itemRowKey(it)] ?? 0) > 0);
+  const rollbackBatch = async (batch: AuditBatchRow) => {
+    if (
+      !window.confirm(
+        `Estornar a conferência do Lote #${batch.id} (${batch.nom_fornecedor || 'Geral'}) no Horus?\n\nSomente itens ainda não faturados serão revertidos.`
+      )
+    ) {
+      return;
     }
-    if (itemSearch.trim()) {
-      const t = itemSearch.trim().toLowerCase();
-      list = list.filter(
-        (it) =>
-          it.nom_item.toLowerCase().includes(t) ||
-          it.isbn.toLowerCase().includes(t) ||
-          it.nom_editora.toLowerCase().includes(t) ||
-          String(it.cod_item).includes(t) ||
-          String(it.cod_ctr).includes(t)
-      );
-    }
-    return list;
-  }, [editedQtyMap, itemSearch, onlyItemsWithSpa, supplierItems]);
-
-  const detailTotals = useMemo(() => {
-    let itemsSelected = 0;
-    let totalQty = 0;
-    let totalNet = 0;
-    for (const it of supplierItems) {
-      const q = editedQtyMap[itemRowKey(it)] ?? 0;
-      if (q > 0) {
-        itemsSelected += 1;
-        totalQty += q;
-        totalNet += q * it.vlr_liquido;
-      }
-    }
-    return { itemsSelected, totalQty, totalNet };
-  }, [editedQtyMap, supplierItems]);
-
-  const handleQtyChange = (it: SupplierItemRow, rawVal: string) => {
-    const key = itemRowKey(it);
-    const cleaned = rawVal.replace(/\D/g, '');
-    let num = cleaned ? parseInt(cleaned, 10) : 0;
-    if (num > it.scf) {
-      num = it.scf;
-      toast.warning(`Quantidade limitada ao saldo máximo do contrato (${it.scf} un.) para não negativar.`);
-    }
-    setEditedQtyMap((prev) => ({ ...prev, [key]: num }));
-  };
-
-  const handleQtyKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, idx: number) => {
-    if (e.key === 'Enter' || e.key === 'ArrowDown') {
-      e.preventDefault();
-      const next = filteredSupplierItems[idx + 1];
-      if (next) {
-        const el = qtyInputRefs.current[itemRowKey(next)];
-        el?.focus();
-        el?.select();
-      }
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      const prev = filteredSupplierItems[idx - 1];
-      if (prev) {
-        const el = qtyInputRefs.current[itemRowKey(prev)];
-        el?.focus();
-        el?.select();
-      }
-    } else if (e.key === 'Escape') {
-      setActiveTab('MASSIVE');
+    setRollingBackBatchId(batch.id);
+    try {
+      const token = getToken();
+      const user = getUser();
+      const cidParam = user?.company_id ? `?company_id=${user.company_id}` : '';
+      const res = await fetch(`${API_URL}/horus-supplier-consignment/batches/${batch.id}/rollback-horus${cidParam}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível estornar o lote.');
+      toast.success(data.message || 'Estorno concluído.');
+      loadAuditBatches();
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao estornar.');
+    } finally {
+      setRollingBackBatchId(null);
     }
   };
 
-  // ── Render ────────────────────────────────────────────────────────────────
+  // ── Estados de Carregamento / Erro Inicial ────────────────────────────────
 
   if (loadingContext) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3 text-slate-600 dark:text-slate-300">
-        <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
-        <p className="text-sm font-medium">Carregando filiais e locais de estoque do Horus...</p>
+      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-2.5 text-slate-600 dark:text-slate-300">
+        <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+        <p className="text-sm font-medium">Conectando ao Horus e carregando filiais e locais...</p>
       </div>
     );
   }
 
   if (contextError) {
     return (
-      <div className="max-w-2xl mx-auto mt-10 p-6 rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/50 shadow-sm">
+      <div className="max-w-xl mx-auto mt-10 p-5 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 shadow-sm">
         <div className="flex items-start gap-3">
-          <AlertTriangle className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
+          <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
           <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Não foi possível abrir o módulo de Consignação com Fornecedores
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Não foi possível abrir o Acerto de Consignação
             </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">{contextError}</p>
+            <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1">{contextError}</p>
             <button
               onClick={loadContext}
-              className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold transition"
+              className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold"
             >
               <RefreshCw className="w-4 h-4" />
               Tentar Novamente
@@ -1048,1125 +1417,1028 @@ export default function HorusConsignacaoFornecedoresPage() {
     );
   }
 
+  // ── Render Principal (Access Moderno) ─────────────────────────────────────
+
   return (
-    <div className="space-y-4 pb-8">
-      {/* ── Cabeçalho Superior ────────────────────────────────────────────── */}
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-          <div className="flex items-start gap-3">
-            {activeTab === 'SUPPLIER_DETAIL' && (
-              <button
-                onClick={() => setActiveTab('MASSIVE')}
-                className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition shrink-0"
-                title="Voltar para o levantamento massivo (Esc)"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-            )}
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <ClipboardCheck className="w-5 h-5 text-emerald-600 shrink-0" />
-                <h1 className="text-base md:text-lg font-bold text-slate-900 dark:text-white">
-                  {activeTab === 'SUPPLIER_DETAIL' && focusedSupplier
-                    ? `Levantamento Analítico — ${focusedSupplier.nom_fornecedor}`
-                    : 'Acertos de Consignação com Fornecedores (Horus)'}
-                </h1>
-                <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                  Cálculo SPA Multi-Filial
-                </span>
-              </div>
-              <p className="text-[13px] text-slate-500 dark:text-slate-400 mt-0.5">
-                {activeTab === 'SUPPLIER_DETAIL' && focusedSupplier
-                  ? `Contratos: ${focusedSupplier.contracts.map((c) => `#${c}`).join(', ')} • Último acerto: ${fmtDateBR(focusedSupplier.last_settlement_date)} • Vendas (QV) desde ${fmtDateBR(focusedSupplier.qv_since)}`
-                  : 'Levantamento massivo e analítico com proteção anti-negativação, visão de estoque por filiais/locais e vendas desde o último acerto.'}
-              </p>
-            </div>
+    <div className="flex flex-col gap-2.5 h-[calc(100vh-74px)] min-h-[640px]">
+      {/* ── 1. Painel de Filtros Compacto (Access Moderno — 2 Colunas) ────── */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs shrink-0">
+        {/* Barra de Título Fina */}
+        <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <ClipboardCheck className="w-4 h-4 text-indigo-600 shrink-0" />
+            <h1 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+              Acerto de Consignação — COMPRA (Fornecedores)
+            </h1>
+            <span className="hidden sm:inline-flex px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              SDE sem descontar reservado
+            </span>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => setShowGlossary((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-[13px] font-semibold transition ${
-                showGlossary
-                  ? 'bg-indigo-50 border-indigo-300 text-indigo-700 dark:bg-indigo-950/50 dark:border-indigo-700 dark:text-indigo-300'
-                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-              }`}
-            >
-              <HelpCircle className="w-4 h-4" />
-              Entenda as Siglas (SPA)
-            </button>
-
-            <button
-              onClick={() => setActiveTab(activeTab === 'BATCHES' ? 'MASSIVE' : 'BATCHES')}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-[13px] font-semibold transition ${
-                activeTab === 'BATCHES'
-                  ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-900'
-                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-              }`}
-            >
-              <History className="w-4 h-4" />
-              Lotes Auditados
-            </button>
-
-            {/* Ação Primária Única por Contexto (sem botões duplicados!) */}
-            {activeTab === 'MASSIVE' && (
-              <button
-                onClick={runMassiveSurvey}
-                disabled={loadingSurvey}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[13px] font-bold shadow-sm transition"
-              >
-                {loadingSurvey ? <Loader2 className="w-4 h-4 animate-spin" /> : <Calculator className="w-4 h-4" />}
-                {loadingSurvey ? 'Calculando...' : 'Calcular Levantamento Geral'}
-              </button>
-            )}
-
-            {activeTab === 'SUPPLIER_DETAIL' && (
-              <button
-                onClick={triggerFocusedSupplierSettlement}
-                disabled={detailTotals.itemsSelected === 0 || submittingSettlement}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[13px] font-bold shadow-sm transition"
-              >
-                <ShieldCheck className="w-4 h-4" />
-                Gerar Acerto ({fmtInt(detailTotals.totalQty)} un. • {fmtCurrency(detailTotals.totalNet)})
-              </button>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() => setFiltersCollapsed((v) => !v)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 transition"
+          >
+            {filtersCollapsed ? 'Mostrar Filtros' : 'Recolher Filtros'}
+            {filtersCollapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+          </button>
         </div>
 
         {contextWarning && (
-          <div className="mt-3 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex items-start gap-2 text-[13px] text-amber-800 dark:text-amber-300">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="mx-3.5 mt-2 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>{contextWarning}</span>
           </div>
         )}
 
-        {/* ── Glossário Interativo das Siglas (Cálculo SPA) ───────────────── */}
-        {showGlossary && (
-          <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-indigo-600" />
-                Significado de Cada Sigla e Inteligência do Cálculo SPA
-              </h2>
-              <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 rounded-lg">
-                Regra: SDE usa Saldo Disponível direto dos locais (sem descontar reservado)
-              </span>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-              {glossary.map((g) => (
-                <div
-                  key={g.code}
-                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60"
+        {!filtersCollapsed && (
+          <div className="p-3 grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+            {/* COLUNA ESQUERDA: Combos principais (Filial, Editora, Fornecedor, Status, Contrato, Período) */}
+            <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-12 gap-x-3 gap-y-2 items-center">
+              {/* Filial(is) */}
+              <label className="sm:col-span-2 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                Filial(is):
+              </label>
+              <div className="sm:col-span-10">
+                <MultiSelectCombo
+                  items={branchComboItems}
+                  selected={selectedBranchKeys}
+                  onChange={setSelectedBranchKeys}
+                  allLabel="(TODAS AS FILIAIS)"
+                  placeholder="Selecionar filial(is)..."
+                />
+              </div>
+
+              {/* Editora */}
+              <label className="sm:col-span-2 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                Editora:
+              </label>
+              <div className="sm:col-span-4">
+                <SearchableCombo
+                  items={publisherComboItems}
+                  value={selectedPublisher}
+                  onChange={setSelectedPublisher}
+                  allLabel="(TODAS)"
+                  disabled={loadingOptions}
+                />
+              </div>
+
+              {/* Status */}
+              <label className="sm:col-span-2 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                Status:
+              </label>
+              <div className="sm:col-span-4">
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value as any)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
                 >
-                  <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-xs font-bold">
-                      {g.code}
-                    </span>
-                    <span className="text-[13px] font-bold text-slate-800 dark:text-slate-100">{g.label}</span>
+                  <option value="B">EM BALANÇO</option>
+                  <option value="AB">ATIVOS (ABERTO + BALANÇO)</option>
+                  <option value="A">ABERTO</option>
+                </select>
+              </div>
+
+              {/* Fornecedor */}
+              <label className="sm:col-span-2 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                Fornecedor:
+              </label>
+              <div className="sm:col-span-6">
+                <SearchableCombo
+                  items={supplierComboItems}
+                  value={selectedSupplier}
+                  onChange={setSelectedSupplier}
+                  allLabel="(TODOS — LEVANTAMENTO MASSIVO)"
+                  disabled={loadingOptions}
+                />
+              </div>
+
+              {/* Contrato */}
+              <label className="sm:col-span-1 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                Ctr:
+              </label>
+              <div className="sm:col-span-3">
+                <SearchableCombo
+                  items={contractComboItems}
+                  value={selectedContract}
+                  onChange={setSelectedContract}
+                  allLabel="(TODOS)"
+                  disabled={!selectedSupplier || contractComboItems.length === 0}
+                />
+              </div>
+
+              {/* Período De / Até */}
+              <label className="sm:col-span-2 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                Período:
+              </label>
+              <div className="sm:col-span-10 flex flex-wrap items-center gap-2">
+                <input
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  disabled={useLastSettlementDate}
+                  className="h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] disabled:opacity-45"
+                />
+                <span className="text-xs font-bold text-slate-500">Até</span>
+                <input
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  disabled={useLastSettlementDate}
+                  className="h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] disabled:opacity-45"
+                />
+                {useLastSettlementDate && (
+                  <span className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                    Usando último acerto (ou criação do contrato)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* COLUNA DIREITA: Combos de Locais/Outras Filiais (SDE) + Opções + Botão Buscar */}
+            <div className="lg:col-span-5 lg:border-l lg:border-slate-200 dark:lg:border-slate-800 lg:pl-3.5 flex flex-col justify-between gap-2">
+              <div className="space-y-2">
+                {/* Combo Multi-Select de Locais de Estoque (SDE) */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <label className="sm:col-span-4 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                    Local(is) SDE:
+                  </label>
+                  <div className="sm:col-span-8">
+                    <MultiSelectCombo
+                      items={localComboItems}
+                      selected={selectedLocalKeys}
+                      onChange={setSelectedLocalKeys}
+                      allLabel={includeArmazenagemWhenAll ? '(TODOS OS LOCAIS)' : '(TODOS VENDÁVEIS)'}
+                      placeholder="Selecionar local(is)..."
+                      footerNote="SDE = Saldo Disponível direto dos locais marcados."
+                    />
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
-                    {g.description}
-                  </p>
-                  <p className="text-xs font-mono text-indigo-700 dark:text-indigo-300 mt-1.5 bg-white dark:bg-slate-900 px-2 py-1 rounded border border-slate-200 dark:border-slate-700">
-                    {g.formula}
-                  </p>
                 </div>
-              ))}
+
+                {/* Combo Multi-Select de Outras Filiais no SDE */}
+                {branches.length > 1 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                    <label className="sm:col-span-4 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
+                      Outras Filiais SDE:
+                    </label>
+                    <div className="sm:col-span-8">
+                      <MultiSelectCombo
+                        items={extraBranchComboItems}
+                        selected={extraSdeBranchKeys}
+                        onChange={setExtraSdeBranchKeys}
+                        allLabel="(NENHUMA FILIAL EXTRA)"
+                        placeholder="Somar saldo de outras filiais..."
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Checkboxes Compactos (Opções do Relatório) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5 pt-1 text-xs text-slate-700 dark:text-slate-200">
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={omitCompletedItems}
+                      onChange={(e) => setOmitCompletedItems(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded text-indigo-600"
+                    />
+                    <span>Omitir acertos concluídos</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={onlyWithSpa}
+                      onChange={(e) => setOnlyWithSpa(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded text-indigo-600"
+                    />
+                    <span className="font-semibold">Mostrar somente acertos</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useLastSettlementDate}
+                      onChange={(e) => setUseLastSettlementDate(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded text-emerald-600"
+                    />
+                    <span>Vendas desde último acerto</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={includeEventsInScc}
+                      onChange={(e) => setIncludeEventsInScc(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded text-indigo-600"
+                    />
+                    <span>Proteger Eventos (SCE)</span>
+                  </label>
+                  {selectedLocalKeys.length === 0 && (
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none sm:col-span-2">
+                      <input
+                        type="checkbox"
+                        checked={includeArmazenagemWhenAll}
+                        onChange={(e) => setIncludeArmazenagemWhenAll(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded text-indigo-600"
+                      />
+                      <span>Incluir locais de armazenagem/avaria quando todos selecionados</span>
+                    </label>
+                  )}
+                </div>
+              </div>
+
+              {/* Estratégia Multi-fornecedor + Botão Buscar */}
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                <select
+                  value={multiSupplierStrategy}
+                  onChange={(e) => setMultiSupplierStrategy(e.target.value as any)}
+                  title="Regra quando o mesmo ISBN existe em 2 ou mais fornecedores (SGC > SCF)"
+                  className="h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[205px]"
+                >
+                  <option value="FIFO_OLDEST_CONTRACT">Multi-Forn: FIFO (Mais antigo)</option>
+                  <option value="FLAG_MANUAL_REVIEW">Multi-Forn: Revisão manual</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={handleSearch}
+                  disabled={loadingSearch}
+                  className="h-9 px-5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[13px] font-bold inline-flex items-center gap-2 shadow-xs transition shrink-0"
+                >
+                  {loadingSearch ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                  {loadingSearch ? 'Buscando...' : 'Buscar'}
+                </button>
+              </div>
             </div>
           </div>
         )}
       </div>
 
-      {/* ── Painel de Filtros Multi-Filial, Multi-Local e Período QV ──────── */}
-      {activeTab !== 'BATCHES' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowFiltersPanel((v) => !v)}
-            className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition"
-          >
-            <div className="flex items-center gap-2 flex-wrap">
-              <Filter className="w-4 h-4 text-indigo-600" />
-              <span className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                Parâmetros do Levantamento (Filiais, Locais de Estoque SDE & Período QV)
-              </span>
-              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                {selectedContractBranches.length} filial(is) de contrato •{' '}
-                {Object.values(stockSelections).filter((s) => s.enabled).length} filial(is) no SDE
-              </span>
-            </div>
-            {showFiltersPanel ? (
-              <ChevronUp className="w-4 h-4 text-slate-500" />
-            ) : (
-              <ChevronDown className="w-4 h-4 text-slate-500" />
-            )}
-          </button>
+      {/* ── 2. Área Principal com Abas Estilo Access Moderno ─────────────── */}
+      <div className="flex-1 min-h-0 flex flex-col bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
+        {/* Barra de Abas (Informações | Legenda | Cálculo SPA | Lotes Auditados) */}
+        <div className="px-3 pt-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex items-center justify-between gap-2 flex-wrap shrink-0">
+          <div className="flex items-center gap-1">
+            {[
+              { id: 'INFO', label: 'Informações', icon: Table2 },
+              { id: 'LEGENDA', label: 'Legenda', icon: Info },
+              { id: 'CALCULO_SPA', label: 'Cálculo SPA', icon: Calculator },
+              { id: 'LOTES', label: 'Lotes Auditados', icon: History },
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id as any)}
+                  className={`px-3.5 py-2 text-[13px] font-semibold rounded-t-lg border-t border-x inline-flex items-center gap-1.5 -mb-px transition ${
+                    active
+                      ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-indigo-700 dark:text-indigo-300'
+                      : 'bg-transparent border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
 
-          {showFiltersPanel && (
-            <div className="px-4 pb-4 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-4">
-              {/* Linha 1: Filiais dos Contratos + Período de Vendas QV */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                {/* Filiais dos Contratos */}
-                <div className="lg:col-span-5 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60">
-                  <div className="flex items-center justify-between mb-2">
-                    <label className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                      <Building2 className="w-3.5 h-3.5 text-indigo-600" />
-                      1. Filial(is) dos Contratos de Fornecedor
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSelectedContractBranches(
-                          selectedContractBranches.length === branches.length
-                            ? [branchKey(branches[0].cod_empresa, branches[0].cod_filial)]
-                            : branches.map((b) => branchKey(b.cod_empresa, b.cod_filial))
-                        )
-                      }
-                      className="text-xs font-semibold text-indigo-600 hover:underline"
-                    >
-                      {selectedContractBranches.length === branches.length ? 'Apenas 1ª' : 'Marcar Todas'}
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {branches.map((b) => {
-                      const bk = branchKey(b.cod_empresa, b.cod_filial);
-                      const active = selectedContractBranches.includes(bk);
-                      return (
-                        <button
-                          key={bk}
-                          type="button"
-                          onClick={() => toggleContractBranch(bk)}
-                          className={`px-3 py-1.5 rounded-lg border text-[13px] font-semibold transition ${
-                            active
-                              ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
-                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
-                          }`}
-                        >
-                          {b.nome}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Período de Vendas (QV) */}
-                <div className="lg:col-span-7 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60">
-                  <label className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300 flex items-center gap-1.5 mb-2">
-                    <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                    2. Período de Vendas (QV)
-                  </label>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSalesPeriodMode('LAST_SETTLEMENT')}
-                      className={`px-3 py-1.5 rounded-lg border text-[13px] font-semibold transition ${
-                        salesPeriodMode === 'LAST_SETTLEMENT'
-                          ? 'bg-emerald-600 border-emerald-600 text-white'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      Conforme Último Acerto (por Fornecedor)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSalesPeriodMode('DAYS')}
-                      className={`px-3 py-1.5 rounded-lg border text-[13px] font-semibold transition ${
-                        salesPeriodMode === 'DAYS'
-                          ? 'bg-indigo-600 border-indigo-600 text-white'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      Últimos Dias
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSalesPeriodMode('CUSTOM')}
-                      className={`px-3 py-1.5 rounded-lg border text-[13px] font-semibold transition ${
-                        salesPeriodMode === 'CUSTOM'
-                          ? 'bg-indigo-600 border-indigo-600 text-white'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      Intervalo de Datas
-                    </button>
-
-                    {salesPeriodMode === 'DAYS' && (
-                      <select
-                        value={salesDays}
-                        onChange={(e) => setSalesDays(Number(e.target.value))}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-semibold text-slate-800 dark:text-slate-100"
-                      >
-                        <option value={15}>Últimos 15 dias</option>
-                        <option value={30}>Últimos 30 dias</option>
-                        <option value={60}>Últimos 60 dias</option>
-                        <option value={90}>Últimos 90 dias</option>
-                        <option value={180}>Últimos 180 dias</option>
-                      </select>
-                    )}
-
-                    {salesPeriodMode === 'CUSTOM' && (
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="date"
-                          value={dateFrom}
-                          onChange={(e) => setDateFrom(e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
-                        />
-                        <span className="text-xs font-semibold text-slate-500">até</span>
-                        <input
-                          type="date"
-                          value={dateTo}
-                          onChange={(e) => setDateTo(e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
-                        />
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Linha 2: Seleção Multi-Filial e Multi-Local de Estoque para SDE */}
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
-                  <div>
-                    <label className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                      <Warehouse className="w-3.5 h-3.5 text-emerald-600" />
-                      3. Estoque Disponível (SDE) — Escolha 1 ou Várias Filiais e seus Locais
-                    </label>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      O SDE soma o <strong>Saldo Disponível direto</strong> dos locais marcados abaixo (sem descontar saldo reservado).
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => toggleAllStockBranches(true)}
-                      className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-indigo-600 hover:bg-indigo-50 transition"
-                    >
-                      Todas as Filiais
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleAllStockBranches(false)}
-                      className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 transition"
-                    >
-                      Somente 1ª Filial
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                  {branches.map((b) => {
-                    const bk = branchKey(b.cod_empresa, b.cod_filial);
-                    const sel = stockSelections[bk] || { enabled: false, mode: 'ALL_VENDAVEL', selectedLocais: [] };
-                    return (
-                      <div
-                        key={bk}
-                        className={`p-3 rounded-xl border transition ${
-                          sel.enabled
-                            ? 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-700 shadow-xs'
-                            : 'bg-slate-100/60 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800 opacity-75'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="flex items-center gap-2 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={sel.enabled}
-                              onChange={() => toggleStockBranchEnabled(bk)}
-                              className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
-                            />
-                            <span className="text-[13px] font-bold text-slate-800 dark:text-slate-100">
-                              {b.nome}
-                            </span>
-                          </label>
-                          <span className="text-xs font-mono text-slate-500">
-                            E{b.cod_empresa}/F{b.cod_filial}
-                          </span>
-                        </div>
-
-                        {sel.enabled && (
-                          <div className="mt-2.5 space-y-2">
-                            <div className="flex flex-wrap gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setBranchStockMode(bk, 'ALL_VENDAVEL')}
-                                className={`px-2 py-1 rounded-md text-xs font-semibold border transition ${
-                                  sel.mode === 'ALL_VENDAVEL'
-                                    ? 'bg-emerald-600 border-emerald-600 text-white'
-                                    : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                                }`}
-                              >
-                                Todos Vendáveis
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setBranchStockMode(bk, 'ALL_LOCALS')}
-                                className={`px-2 py-1 rounded-md text-xs font-semibold border transition ${
-                                  sel.mode === 'ALL_LOCALS'
-                                    ? 'bg-emerald-600 border-emerald-600 text-white'
-                                    : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                                }`}
-                              >
-                                Todos os Locais
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setBranchStockMode(bk, 'CUSTOM')}
-                                className={`px-2 py-1 rounded-md text-xs font-semibold border transition ${
-                                  sel.mode === 'CUSTOM'
-                                    ? 'bg-indigo-600 border-indigo-600 text-white'
-                                    : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                                }`}
-                              >
-                                Escolher Locais ({sel.selectedLocais.length})
-                              </button>
-                            </div>
-
-                            {b.horus_locals.length > 0 && sel.mode === 'CUSTOM' && (
-                              <div className="max-h-36 overflow-y-auto pr-1 space-y-1 pt-1 border-t border-slate-100 dark:border-slate-800">
-                                {b.horus_locals.map((loc) => {
-                                  const checked = sel.selectedLocais.includes(loc.cod_local);
-                                  return (
-                                    <label
-                                      key={loc.cod_local}
-                                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                                    >
-                                      <span className="flex items-center gap-2 min-w-0">
-                                        <input
-                                          type="checkbox"
-                                          checked={checked}
-                                          onChange={() => toggleBranchLocal(bk, loc.cod_local)}
-                                          className="w-3.5 h-3.5 rounded text-indigo-600"
-                                        />
-                                        <span className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">
-                                          {loc.cod_local} — {loc.nom_local}
-                                        </span>
-                                      </span>
-                                      <span
-                                        className={`text-xs px-1.5 py-0.5 rounded font-semibold shrink-0 ${
-                                          loc.is_vendavel
-                                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                                            : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-                                        }`}
-                                      >
-                                        {loc.is_vendavel ? 'Vend.' : 'Arm.'}
-                                      </span>
-                                    </label>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                            {b.horus_locals.length === 0 && sel.mode === 'CUSTOM' && (
-                              <p className="text-xs text-slate-500">
-                                Locais carregados via Horus indisponíveis para esta filial; usando saldo geral dos locais configurados.
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Linha 3: Regras de Proteção */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="flex items-center gap-2 cursor-pointer text-[13px] font-medium text-slate-700 dark:text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={includeEventsInScc}
-                      onChange={(e) => setIncludeEventsInScc(e.target.checked)}
-                      className="w-4 h-4 rounded text-indigo-600"
-                    />
-                    Proteger mercadorias em Eventos/Exposição (somar SCE no SCC)
-                  </label>
-
-                  {activeTab === 'MASSIVE' && (
-                    <label className="flex items-center gap-2 cursor-pointer text-[13px] font-medium text-slate-700 dark:text-slate-200">
-                      <input
-                        type="checkbox"
-                        checked={onlyWithSpa}
-                        onChange={(e) => setOnlyWithSpa(e.target.checked)}
-                        className="w-4 h-4 rounded text-indigo-600"
-                      />
-                      Exibir apenas fornecedores com acerto sugerido (SPA &gt; 0)
-                    </label>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    Item em 2+ Fornecedores:
-                  </span>
-                  <select
-                    value={multiSupplierStrategy}
-                    onChange={(e) => setMultiSupplierStrategy(e.target.value as any)}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-semibold text-slate-800 dark:text-slate-100"
-                  >
-                    <option value="FIFO_OLDEST_CONTRACT">Alocar sem duplicar (Contrato mais antigo)</option>
-                    <option value="FLAG_MANUAL_REVIEW">Mostrar SPA teórico e sinalizar revisão</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ── VISÃO 1: LEVANTAMENTO MASSIVO POR FORNECEDOR ──────────────────── */}
-      {activeTab === 'MASSIVE' && (
-        <div className="space-y-4">
-          {surveyError && (
-            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex items-start gap-3 text-sm text-rose-800 dark:text-rose-200">
-              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-rose-600" />
-              <span>{surveyError}</span>
-            </div>
-          )}
-
-          {/* KPIs */}
-          {surveySummary && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-                <p className="text-xs font-bold uppercase text-slate-500">Fornecedores com Acerto</p>
-                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1">
-                  {fmtInt(surveySummary.suppliers_with_spa)}
-                  <span className="text-xs font-medium text-slate-400 ml-1.5">
-                    / {fmtInt(surveySummary.total_suppliers)} ativos
-                  </span>
-                </p>
-              </div>
-              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-                <p className="text-xs font-bold uppercase text-slate-500">Itens c/ Sugestão (SPA &gt; 0)</p>
-                <p className="text-2xl font-bold text-indigo-600 dark:text-indigo-400 mt-1">
-                  {fmtInt(surveySummary.items_with_spa)}
-                  <span className="text-xs font-medium text-slate-400 ml-1.5">
-                    / {fmtInt(surveySummary.total_items)} itens
-                  </span>
-                </p>
-              </div>
-              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-                <p className="text-xs font-bold uppercase text-slate-500">Exemplares Sugeridos (SPA)</p>
-                <p className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">
-                  {fmtInt(surveySummary.total_spa)}
-                  <span className="text-xs font-medium text-slate-400 ml-1.5">
-                    de {fmtInt(surveySummary.total_scf)} SCF
-                  </span>
-                </p>
-              </div>
-              <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
-                <p className="text-xs font-bold uppercase text-slate-500">Valor Líquido Estimado</p>
-                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1">
-                  {fmtCurrency(surveySummary.total_value_spa)}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Barra de Busca e Ação Geral */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={supplierSearch}
-                onChange={(e) => setSupplierSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') runMassiveSurvey();
-                }}
-                placeholder="Filtrar fornecedor por nome, CNPJ, código ou contrato..."
-                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px] text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {suppliers.length > 0 && (
+          {/* Busca rápida na grade (quando na aba Informações) */}
+          {activeTab === 'INFO' && (suppliers.length > 0 || supplierItems.length > 0) && (
+            <div className="flex items-center gap-2 pb-1.5">
+              {infoViewMode === 'ITEMS' && !selectedSupplier && (
                 <button
                   type="button"
-                  onClick={() => exportSurveyExcel('MASSIVE')}
-                  disabled={exportingExcel}
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-700 dark:text-slate-200 text-[13px] font-semibold transition disabled:opacity-50"
+                  onClick={() => {
+                    setInfoViewMode('SUPPLIERS');
+                    setGridFilter('');
+                    setActiveRowIndex(0);
+                  }}
+                  className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1"
                 >
-                  {exportingExcel ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                  Exportar Excel
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Fornecedores
                 </button>
               )}
-              {suppliers.some((s) => s.total_spa > 0) && (
-                <button
-                  onClick={triggerBulkSettlement}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13px] font-bold shadow-xs transition"
-                >
-                  <Layers className="w-4 h-4" />
-                  {selectedSupplierKeys.size > 0
-                    ? `Gerar Acerto Geral (${selectedSupplierKeys.size} selecionados)`
-                    : `Gerar Acerto Geral (${suppliers.filter((s) => s.total_spa > 0).length} fornecedores)`}
-                </button>
+              {infoViewMode === 'ITEMS' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: Record<string, number> = {};
+                      for (const it of supplierItems) next[itemRowKey(it)] = it.spa;
+                      setEditedQtyMap(next);
+                      toast.info('Quantidades preenchidas com a sugestão SPA.');
+                    }}
+                    className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Aplicar SPA
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: Record<string, number> = {};
+                      for (const it of supplierItems) next[itemRowKey(it)] = 0;
+                      setEditedQtyMap(next);
+                    }}
+                    className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Zerar
+                  </button>
+                </>
               )}
-            </div>
-          </div>
-
-          {/* Tabela Massiva de Fornecedores */}
-          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
-            {!surveySummary && !loadingSurvey ? (
-              <div className="p-12 text-center">
-                <Calculator className="w-10 h-10 text-indigo-400 mx-auto mb-3" />
-                <h3 className="text-base font-bold text-slate-800 dark:text-slate-100">
-                  Configure os filtros acima e clique em &ldquo;Calcular Levantamento Geral&rdquo;
-                </h3>
-                <p className="text-[13px] text-slate-500 dark:text-slate-400 max-w-xl mx-auto mt-1">
-                  O sistema consultará todos os contratos ativos de fornecedores no Horus, cruzará o estoque disponível (SDE) das filiais/locais selecionados e mostrará o resumo pronto para acerto.
-                </p>
-              </div>
-            ) : loadingSurvey ? (
-              <div className="p-12 flex flex-col items-center gap-3 text-slate-600 dark:text-slate-300">
-                <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
-                <p className="text-sm font-medium">Calculando saldos consignados, estoques por local e vendas no Horus...</p>
-              </div>
-            ) : suppliers.length === 0 ? (
-              <div className="p-12 text-center text-slate-500 dark:text-slate-400">
-                <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2" />
-                <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                  Nenhum fornecedor encontrado com os filtros atuais
-                </p>
-                <p className="text-[13px] mt-1">
-                  Experimente desmarcar &ldquo;Exibir apenas fornecedores com acerto sugerido (SPA &gt; 0)&rdquo; ou revisar as filiais selecionadas.
-                </p>
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                    <th className="py-3 px-3 w-10 text-center">
-                      <input
-                        type="checkbox"
-                        checked={
-                          suppliers.filter((s) => s.total_spa > 0).length > 0 &&
-                          selectedSupplierKeys.size === suppliers.filter((s) => s.total_spa > 0).length
-                        }
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            setSelectedSupplierKeys(
-                              new Set(
-                                suppliers
-                                  .filter((s) => s.total_spa > 0)
-                                  .map((s) => supplierKey(s.cod_empresa, s.cod_filial, s.cod_fornecedor))
-                              )
-                            );
-                          } else {
-                            setSelectedSupplierKeys(new Set());
-                          }
-                        }}
-                        className="w-4 h-4 rounded text-indigo-600"
-                      />
-                    </th>
-                    <th className="py-3 px-3">Fornecedor / Contrato(s)</th>
-                    <th className="py-3 px-3">Último Acerto</th>
-                    <th className="py-3 px-3 text-right" title={glossaryMap.SCF?.description}>
-                      SCF
-                    </th>
-                    <th className="py-3 px-3 text-right" title={glossaryMap.SDE?.description}>
-                      SDE
-                    </th>
-                    <th className="py-3 px-3 text-right" title={glossaryMap.QV?.description}>
-                      QV
-                    </th>
-                    <th className="py-3 px-3 text-right text-emerald-700 dark:text-emerald-400" title={glossaryMap.SPA?.description}>
-                      SPA (Sugerido)
-                    </th>
-                    <th className="py-3 px-3 text-right">Valor Estimado</th>
-                    <th className="py-3 px-3">Alertas</th>
-                    <th className="py-3 px-3 text-right">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
-                  {suppliers.map((sup) => {
-                    const skey = supplierKey(sup.cod_empresa, sup.cod_filial, sup.cod_fornecedor);
-                    const checked = selectedSupplierKeys.has(skey);
-                    const hasSpa = sup.total_spa > 0;
-                    return (
-                      <tr
-                        key={skey}
-                        onDoubleClick={() => openSupplierDetail(sup)}
-                        className={`hover:bg-indigo-50/40 dark:hover:bg-indigo-950/20 transition cursor-pointer ${
-                          hasSpa ? '' : 'opacity-75'
-                        }`}
-                      >
-                        <td
-                          className="py-3 px-3 text-center"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <input
-                            type="checkbox"
-                            disabled={!hasSpa}
-                            checked={checked}
-                            onChange={(e) => {
-                              const next = new Set(selectedSupplierKeys);
-                              if (e.target.checked) next.add(skey);
-                              else next.delete(skey);
-                              setSelectedSupplierKeys(next);
-                            }}
-                            className="w-4 h-4 rounded text-indigo-600 disabled:opacity-30"
-                          />
-                        </td>
-                        <td className="py-3 px-3" onClick={() => openSupplierDetail(sup)}>
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                hasSpa ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
-                              }`}
-                              title={hasSpa ? 'Fornecedor sinalizado com sugestão de acerto' : 'Sem sugestão de acerto'}
-                            />
-                            <div>
-                              <p className="font-bold text-slate-900 dark:text-white leading-snug">
-                                {sup.cod_fornecedor} — {sup.nom_fornecedor}
-                              </p>
-                              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                                {branchNameMap[branchKey(sup.cod_empresa, sup.cod_filial)] || `E${sup.cod_empresa}/F${sup.cod_filial}`}{' '}
-                                • Ctr: {sup.contracts.map((c) => `#${c}`).join(', ')} • {sup.items_with_spa}/{sup.total_items} itens
-                              </p>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 whitespace-nowrap">
-                          <span className="text-[13px] font-medium text-slate-700 dark:text-slate-200">
-                            {fmtDateBR(sup.last_settlement_date)}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono font-semibold text-slate-700 dark:text-slate-200">
-                          {fmtInt(sup.total_scf)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(sup.total_sde)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(sup.total_qv)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                          {fmtInt(sup.total_spa)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
-                          {fmtCurrency(sup.total_value_spa)}
-                        </td>
-                        <td className="py-3 px-3">
-                          <div className="flex flex-wrap gap-1">
-                            {sup.pending_conference_items > 0 && (
-                              <span
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
-                                title="Existem itens com conferência gravada aguardando faturamento no Horus"
-                              >
-                                <ShieldAlert className="w-3 h-3" />
-                                {sup.pending_conference_items} pend.
-                              </span>
-                            )}
-                            {sup.multi_supplier_items > 0 && (
-                              <span
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
-                                title="Itens consignados em mais de um fornecedor (SGC > SCF)"
-                              >
-                                {sup.multi_supplier_items} shared
-                              </span>
-                            )}
-                            {sup.pending_conference_items === 0 && sup.multi_supplier_items === 0 && (
-                              <span className="text-xs text-slate-400">—</span>
-                            )}
-                          </div>
-                        </td>
-                        <td
-                          className="py-3 px-3 text-right whitespace-nowrap"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              onClick={() => openSupplierDetail(sup)}
-                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-xs font-semibold text-slate-700 dark:text-slate-200 transition"
-                            >
-                              Abrir Itens
-                            </button>
-                            {hasSpa && (
-                              <button
-                                onClick={() => triggerSupplierSettlement(sup)}
-                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
-                              >
-                                Gerar Acerto
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ── VISÃO 2: GRADE ANALÍTICA ESTILO EXCEL DO FORNECEDOR ───────────── */}
-      {activeTab === 'SUPPLIER_DETAIL' && (
-        <div className="space-y-3">
-          {/* Barra de Ferramentas da Planilha */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3 flex-1">
-              <div className="relative flex-1 min-w-[240px] max-w-md">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <div className="relative w-56">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
-                  value={itemSearch}
-                  onChange={(e) => setItemSearch(e.target.value)}
-                  placeholder="Buscar por ISBN, código Horus, título ou editora..."
-                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px]"
+                  value={gridFilter}
+                  onChange={(e) => {
+                    setGridFilter(e.target.value);
+                    setActiveRowIndex(0);
+                  }}
+                  placeholder={infoViewMode === 'ITEMS' ? 'Filtrar ISBN, título, editora...' : 'Filtrar fornecedor...'}
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px]"
                 />
               </div>
-              <label className="flex items-center gap-2 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={onlyItemsWithSpa}
-                  onChange={(e) => setOnlyItemsWithSpa(e.target.checked)}
-                  className="w-4 h-4 rounded text-emerald-600"
-                />
-                Somente c/ Sugestão (SPA &gt; 0)
-              </label>
             </div>
+          )}
+        </div>
 
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => exportSurveyExcel('SUPPLIER_DETAIL')}
-                disabled={exportingExcel || supplierItems.length === 0}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
-              >
-                {exportingExcel ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                Exportar Excel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const next: Record<string, number> = {};
-                  for (const it of supplierItems) next[itemRowKey(it)] = it.spa;
-                  setEditedQtyMap(next);
-                  toast.info('Quantidades restauradas para a sugestão SPA.');
-                }}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Aplicar Sugestão SPA
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const next: Record<string, number> = {};
-                  for (const it of supplierItems) next[itemRowKey(it)] = 0;
-                  setEditedQtyMap(next);
-                  toast.info('Todas as quantidades foram zeradas.');
-                }}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Zerar Qtds
-              </button>
+        {/* ── CONTEÚDO DA ABA 1: INFORMAÇÕES (PLANILHA EXCEL) ─────────────── */}
+        {activeTab === 'INFO' && (
+          <div className="flex-1 min-h-0 flex flex-col">
+            {searchError && (
+              <div className="m-3 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-[13px] text-rose-800 dark:text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{searchError}</span>
+              </div>
+            )}
+
+            {infoViewMode === 'ITEMS' && focusedSupplier && (
+              <div className="px-3.5 py-1.5 bg-indigo-50/60 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-indigo-900 dark:text-indigo-200">
+                  Fornecedor: {focusedSupplier.cod_fornecedor} — {focusedSupplier.nom_fornecedor}
+                </span>
+                <span className="text-slate-600 dark:text-slate-300 font-mono">
+                  Contratos: {focusedSupplier.contracts.map((c) => `#${c}`).join(', ')} • Último Acerto:{' '}
+                  {fmtDateBR(focusedSupplier.last_settlement_date)} • QV desde: {fmtDateBR(focusedSupplier.qv_since)}
+                </span>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-auto">
+              {loadingSearch ? (
+                <div className="h-full flex flex-col items-center justify-center gap-2.5 text-slate-500 p-8">
+                  <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+                  <p className="text-sm font-medium">Consultando contratos, estoques por local e vendas no Horus...</p>
+                </div>
+              ) : !surveySummary ? (
+                <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500">
+                  <Table2 className="w-10 h-10 text-slate-300 dark:text-slate-700 mb-2" />
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    Selecione os filtros acima e clique em &ldquo;Buscar&rdquo;
+                  </p>
+                  <p className="text-[13px] mt-1 max-w-lg">
+                    Deixe Fornecedor em <strong>(TODOS — LEVANTAMENTO MASSIVO)</strong> para ver o resumo geral de todos os fornecedores com acerto, ou selecione um fornecedor específico para abrir direto os itens.
+                  </p>
+                </div>
+              ) : infoViewMode === 'SUPPLIERS' ? (
+                visibleSuppliers.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center p-8 text-slate-500">
+                    <CheckCircle2 className="w-8 h-8 text-emerald-500 mb-2" />
+                    <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      Nenhum fornecedor encontrado com os filtros informados.
+                    </p>
+                  </div>
+                ) : (
+                  <table className="w-full text-left border-collapse">
+                    <thead className="sticky top-0 z-10 bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
+                      <tr>
+                        <th className="py-2 px-2.5 w-9 text-center border-r border-slate-200 dark:border-slate-700">
+                          <input
+                            type="checkbox"
+                            checked={
+                              visibleSuppliers.filter((s) => s.total_spa > 0).length > 0 &&
+                              selectedSupplierKeys.size === visibleSuppliers.filter((s) => s.total_spa > 0).length
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedSupplierKeys(
+                                  new Set(
+                                    visibleSuppliers
+                                      .filter((s) => s.total_spa > 0)
+                                      .map((s) => supplierKey(s.cod_empresa, s.cod_filial, s.cod_fornecedor))
+                                  )
+                                );
+                              } else {
+                                setSelectedSupplierKeys(new Set());
+                              }
+                            }}
+                            className="w-3.5 h-3.5 rounded text-indigo-600"
+                          />
+                        </th>
+                        <th className="py-2 px-2 w-8 text-center border-r border-slate-200 dark:border-slate-700" title="Sinalizado com sugestão">
+                          ●
+                        </th>
+                        <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Cód.</th>
+                        <th className="py-2 px-2.5 min-w-[240px] border-r border-slate-200 dark:border-slate-700">Fornecedor</th>
+                        <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Filial</th>
+                        <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Contratos</th>
+                        <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Últ. Acerto</th>
+                        <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700">Itens</th>
+                        <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SCF?.description}>
+                          SCF
+                        </th>
+                        <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SCC?.description}>
+                          SCC
+                        </th>
+                        <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SCE?.description}>
+                          SCE
+                        </th>
+                        <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SDE?.description}>
+                          SDE
+                        </th>
+                        <th
+                          className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700 bg-indigo-100/80 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200"
+                          title={glossaryMap.SPA?.description}
+                        >
+                          SPA
+                        </th>
+                        <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.QV?.description}>
+                          QV
+                        </th>
+                        <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">Vlr. Estimado</th>
+                        <th className="py-2 px-2.5 text-center">Alertas</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800 text-[13px]">
+                      {visibleSuppliers.map((sup, idx) => {
+                        const skey = supplierKey(sup.cod_empresa, sup.cod_filial, sup.cod_fornecedor);
+                        const isSelectedRow = idx === clampedRowIndex;
+                        const isChecked = selectedSupplierKeys.has(skey);
+                        const hasSpa = sup.total_spa > 0;
+                        return (
+                          <tr
+                            key={skey}
+                            onClick={() => setActiveRowIndex(idx)}
+                            onDoubleClick={() => openSupplierItems(sup)}
+                            className={`cursor-pointer transition ${
+                              isSelectedRow
+                                ? 'bg-indigo-50/90 dark:bg-indigo-950/40'
+                                : idx % 2 === 1
+                                ? 'bg-slate-50/50 dark:bg-slate-900/50 hover:bg-indigo-50/40'
+                                : 'bg-white dark:bg-slate-900 hover:bg-indigo-50/40'
+                            }`}
+                          >
+                            <td
+                              className="py-1.5 px-2.5 text-center border-r border-slate-100 dark:border-slate-800"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={!hasSpa}
+                                checked={isChecked}
+                                onChange={(e) => {
+                                  const next = new Set(selectedSupplierKeys);
+                                  if (e.target.checked) next.add(skey);
+                                  else next.delete(skey);
+                                  setSelectedSupplierKeys(next);
+                                }}
+                                className="w-3.5 h-3.5 rounded text-indigo-600 disabled:opacity-30"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2 text-center border-r border-slate-100 dark:border-slate-800">
+                              <span
+                                className={`inline-block w-2.5 h-2.5 rounded-full ${
+                                  hasSpa ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
+                                }`}
+                              />
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-600 dark:text-slate-400 border-r border-slate-100 dark:border-slate-800">
+                              {sup.cod_fornecedor}
+                            </td>
+                            <td className="py-1.5 px-2.5 border-r border-slate-100 dark:border-slate-800">
+                              <button
+                                type="button"
+                                onClick={() => openSupplierItems(sup)}
+                                className="font-semibold text-slate-900 dark:text-white hover:text-indigo-600 text-left"
+                              >
+                                {sup.nom_fornecedor}
+                              </button>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                              {branchNameMap[branchKey(sup.cod_empresa, sup.cod_filial)] || `E${sup.cod_empresa}/F${sup.cod_filial}`}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                              {sup.contracts.map((c) => `#${c}`).join(', ')}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                              {fmtDateBR(sup.last_settlement_date)}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                              {sup.items_with_spa}/{sup.total_items}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono font-semibold border-r border-slate-100 dark:border-slate-800">
+                              {fmtInt(sup.total_scf)}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                              {fmtInt(sup.total_scc)}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                              {fmtInt(sup.total_sce)}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                              {fmtInt(sup.total_sde)}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono font-bold text-indigo-800 dark:text-indigo-200 bg-indigo-50/70 dark:bg-indigo-950/30 border-r border-slate-100 dark:border-slate-800">
+                              {fmtInt(sup.total_spa)}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                              {fmtInt(sup.total_qv)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                              {fmtCurrency(sup.total_value_spa)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-center whitespace-nowrap">
+                              {sup.pending_conference_items > 0 ? (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-xs font-semibold">
+                                  <ShieldAlert className="w-3 h-3" /> {sup.pending_conference_items} pend.
+                                </span>
+                              ) : sup.multi_supplier_items > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-xs font-semibold">
+                                  {sup.multi_supplier_items} multi
+                                </span>
+                              ) : (
+                                <span className="text-xs text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )
+              ) : visibleItems.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center p-8 text-slate-500">
+                  <p className="text-sm font-semibold">Nenhum item encontrado neste filtro.</p>
+                </div>
+              ) : (
+                /* GRADE ANALÍTICA ESTILO EXCEL (COLUNAS IGUAIS AO HORUS + ACERTAR INLINE) */
+                <table className="w-full text-left border-collapse">
+                  <thead className="sticky top-0 z-10 bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
+                    <tr>
+                      <th className="py-2 px-2 w-7 text-center border-r border-slate-200 dark:border-slate-700">●</th>
+                      <th className="py-2 px-2 border-r border-slate-200 dark:border-slate-700">Código</th>
+                      <th className="py-2 px-2 border-r border-slate-200 dark:border-slate-700">ISBN</th>
+                      <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Editora</th>
+                      <th className="py-2 px-2.5 min-w-[230px] border-r border-slate-200 dark:border-slate-700">Descrição Item</th>
+                      <th className="py-2 px-2 border-r border-slate-200 dark:border-slate-700">Gênero</th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SCF?.description}>
+                        SCF
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SCC?.description}>
+                        SCC
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SCE?.description}>
+                        SCE
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SDE?.description}>
+                        SDE
+                      </th>
+                      <th
+                        className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700 bg-indigo-100/80 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200"
+                        title={glossaryMap.SPA?.description}
+                      >
+                        SPA
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.QV?.description}>
+                        QV
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SGC?.description}>
+                        SGC
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700" title={glossaryMap.SEP?.description}>
+                        SEP
+                      </th>
+                      <th className="py-2 px-2 text-center border-r border-slate-200 dark:border-slate-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200">
+                        Acertar
+                      </th>
+                      <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700">Vlr. Líq.</th>
+                      <th className="py-2 px-2.5 text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800 text-[13px]">
+                    {visibleItems.map((it, idx) => {
+                      const rk = itemRowKey(it);
+                      const isSel = idx === clampedRowIndex;
+                      const qtyVal = editedQtyMap[rk] ?? 0;
+                      return (
+                        <tr
+                          key={rk}
+                          onClick={() => {
+                            setActiveRowIndex(idx);
+                            setSelectedCalcItem(it);
+                          }}
+                          onDoubleClick={() => {
+                            setActiveRowIndex(idx);
+                            setSelectedCalcItem(it);
+                            setActiveTab('CALCULO_SPA');
+                          }}
+                          className={`transition ${
+                            isSel
+                              ? 'bg-indigo-50/90 dark:bg-indigo-950/40'
+                              : idx % 2 === 1
+                              ? 'bg-slate-50/40 dark:bg-slate-900/50 hover:bg-indigo-50/30'
+                              : 'bg-white dark:bg-slate-900 hover:bg-indigo-50/30'
+                          }`}
+                        >
+                          <td className="py-1.5 px-2 text-center border-r border-slate-100 dark:border-slate-800">
+                            <span
+                              className={`inline-block w-2.5 h-2.5 rounded-full ${
+                                it.spa > 0 ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
+                              }`}
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 font-mono text-xs text-slate-600 dark:text-slate-400 border-r border-slate-100 dark:border-slate-800">
+                            {it.cod_item}
+                          </td>
+                          <td className="py-1.5 px-2 font-mono text-xs text-slate-700 dark:text-slate-200 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                            {it.isbn || '—'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800 max-w-[140px] truncate">
+                            {it.nom_editora || '—'}
+                          </td>
+                          <td className="py-1.5 px-2.5 border-r border-slate-100 dark:border-slate-800">
+                            <p className="font-medium text-slate-900 dark:text-white truncate max-w-[300px]" title={it.nom_item}>
+                              {it.nom_item}
+                            </p>
+                            {(it.has_pending_conference || it.is_multi_supplier) && (
+                              <div className="flex items-center gap-1 mt-0.5">
+                                {it.has_pending_conference && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-xs font-semibold">
+                                    {it.pending_conference_qty} pend. faturar
+                                  </span>
+                                )}
+                                {it.is_multi_supplier && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-xs font-semibold">
+                                    Multi-fornec.
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-xs text-slate-500 border-r border-slate-100 dark:border-slate-800 max-w-[120px] truncate">
+                            {it.nom_genero || '—'}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono font-bold border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.scf)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.scc_clientes)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.sce_eventos)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedCalcItem(it);
+                                setActiveTab('CALCULO_SPA');
+                              }}
+                              className="font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                              title="Ver Cálculo SPA e saldo por filiais/locais"
+                            >
+                              {fmtInt(it.sde)}
+                            </button>
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono font-bold text-indigo-800 dark:text-indigo-200 bg-indigo-50/70 dark:bg-indigo-950/30 border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.spa)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.qv)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-slate-500 border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.sgc)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-slate-500 border-r border-slate-100 dark:border-slate-800">
+                            {fmtInt(it.sep)}
+                          </td>
+                          <td className="py-1 px-2 text-center bg-emerald-50/40 dark:bg-emerald-950/20 border-r border-slate-100 dark:border-slate-800">
+                            <input
+                              ref={(el) => {
+                                qtyInputRefs.current[rk] = el;
+                              }}
+                              type="text"
+                              inputMode="numeric"
+                              value={String(qtyVal)}
+                              onChange={(e) => handleQtyChange(it, e.target.value)}
+                              onKeyDown={(e) => handleQtyKeyDown(e, idx)}
+                              onFocus={(e) => {
+                                setActiveRowIndex(idx);
+                                setSelectedCalcItem(it);
+                                e.target.select();
+                              }}
+                              disabled={it.has_pending_conference || it.scf <= 0}
+                              className="w-14 h-7 text-center font-mono font-bold rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[13px] focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-40"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-slate-700 dark:text-slate-200 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                            {fmtCurrency(it.vlr_liquido)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                            {fmtCurrency(qtyVal * it.vlr_liquido)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </div>
           </div>
+        )}
 
-          {/* Planilha de Itens */}
-          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
-            {loadingItems ? (
-              <div className="p-12 flex flex-col items-center gap-3 text-slate-600 dark:text-slate-300">
-                <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
-                <p className="text-sm font-medium">Carregando itens e cálculo SPA detalhado do fornecedor...</p>
+        {/* ── CONTEÚDO DA ABA 2: LEGENDA (FIEL AO PRINT DO HORUS, MODERNA) ── */}
+        {activeTab === 'LEGENDA' && (
+          <div className="flex-1 overflow-auto p-5">
+            <div className="max-w-5xl grid grid-cols-1 md:grid-cols-2 gap-4">
+              {glossary.map((g) => (
+                <div
+                  key={g.code}
+                  className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <span className="px-2.5 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-xs font-bold">
+                      {g.code}
+                    </span>
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">{g.label}</span>
+                  </div>
+                  <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                    {g.description}
+                  </p>
+                  <p className="text-xs font-mono text-indigo-700 dark:text-indigo-300 mt-2 bg-white dark:bg-slate-900 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700">
+                    {g.formula}
+                  </p>
+                </div>
+              ))}
+              <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 flex items-start gap-3">
+                <span className="w-4 h-4 rounded-full bg-emerald-500 shrink-0 mt-1" />
+                <div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white">
+                    Linha sinalizada com sugestão de acerto
+                  </p>
+                  <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1">
+                    O círculo verde indica fornecedores ou itens que possuem <strong>SPA &gt; 0</strong>. O <strong>SDE</strong> considera o Saldo Disponível direto dos locais filtrados (sem descontar saldo reservado).
+                  </p>
+                </div>
               </div>
-            ) : filteredSupplierItems.length === 0 ? (
-              <div className="p-10 text-center text-sm text-slate-500">
-                Nenhum item encontrado para este filtro.
+            </div>
+          </div>
+        )}
+
+        {/* ── CONTEÚDO DA ABA 3: CÁLCULO SPA (RAIO-X DO ITEM SELECIONADO) ─── */}
+        {activeTab === 'CALCULO_SPA' && (
+          <div className="flex-1 overflow-auto p-4 space-y-4">
+            {!selectedCalcItem ? (
+              <div className="h-full flex flex-col items-center justify-center text-slate-500 text-center p-8">
+                <Calculator className="w-9 h-9 text-slate-300 mb-2" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Selecione um item na aba &ldquo;Informações&rdquo; para ver o Cálculo SPA detalhado
+                </p>
+                <p className="text-[13px] mt-1">
+                  Abra um fornecedor na aba Informações e clique em qualquer linha (ou no saldo SDE) para abrir o Raio-X aqui.
+                </p>
               </div>
             ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                    <th className="py-2.5 px-2.5 w-8 text-center" title="Linha sinalizada com sugestão de acerto">
-                      ●
-                    </th>
-                    <th className="py-2.5 px-2.5">Ctr</th>
-                    <th className="py-2.5 px-2.5">Código / ISBN</th>
-                    <th className="py-2.5 px-2.5 min-w-[230px]">Título / Editora</th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SCF?.description}>
-                      SCF
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SGC?.description}>
-                      SGC
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SCC?.description}>
-                      SCC
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SCE?.description}>
-                      SCE
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SDE?.description}>
-                      SDE
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SEP?.description}>
-                      SEP
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.SPAG?.description}>
-                      SPAG
-                    </th>
-                    <th className="py-2.5 px-2 text-right text-emerald-700 dark:text-emerald-400" title={glossaryMap.SPA?.description}>
-                      SPA
-                    </th>
-                    <th className="py-2.5 px-2 text-right" title={glossaryMap.QV?.description}>
-                      QV
-                    </th>
-                    <th className="py-2.5 px-2.5 text-center bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200">
-                      Acertar
-                    </th>
-                    <th className="py-2.5 px-2.5 text-right">Vlr. Líq.</th>
-                    <th className="py-2.5 px-2.5 text-right">Total Acerto</th>
-                    <th className="py-2.5 px-2 text-center">Raio-X</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
-                  {filteredSupplierItems.map((it, idx) => {
-                    const rk = itemRowKey(it);
-                    const qtyVal = editedQtyMap[rk] ?? 0;
-                    const rowTotal = qtyVal * it.vlr_liquido;
-                    return (
-                      <tr
-                        key={rk}
-                        className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition ${
-                          it.spa > 0 ? 'bg-emerald-50/20 dark:bg-emerald-950/10' : ''
-                        }`}
-                      >
-                        <td className="py-2 px-2.5 text-center">
-                          <span
-                            className={`inline-block w-2.5 h-2.5 rounded-full ${
-                              it.spa > 0 ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
-                            }`}
-                            title={it.spa > 0 ? 'Item com sugestão de acerto (SPA > 0)' : 'Sem sugestão de acerto'}
-                          />
-                        </td>
-                        <td className="py-2 px-2.5 font-mono text-xs text-slate-500">#{it.cod_ctr}</td>
-                        <td className="py-2 px-2.5 font-mono text-xs">
-                          <p className="font-bold text-slate-800 dark:text-slate-100">{it.isbn || '—'}</p>
-                          <p className="text-slate-500">Cód. {it.cod_item}</p>
-                        </td>
-                        <td className="py-2 px-2.5">
-                          <p className="font-semibold text-slate-900 dark:text-white leading-snug line-clamp-2">
-                            {it.nom_item}
-                          </p>
-                          <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-                            {it.nom_editora && (
-                              <span className="text-xs text-slate-500">{it.nom_editora}</span>
-                            )}
-                            {it.has_pending_conference && (
-                              <span
-                                className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 text-xs font-semibold"
-                                title={it.alerts.join(' ')}
-                              >
-                                {it.pending_conference_qty} un. pend. faturar
-                              </span>
-                            )}
-                            {it.is_multi_supplier && (
-                              <span
-                                className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 text-xs font-semibold"
-                                title={it.alerts.join(' ')}
-                              >
-                                Multi-fornec.
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono font-bold text-slate-800 dark:text-slate-100">
-                          {fmtInt(it.scf)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(it.sgc)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(it.scc_clientes)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(it.sce_eventos)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono">
-                          <button
-                            type="button"
-                            onClick={() => openItemXRay(it)}
-                            className="font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
-                            title="Clique para ver o saldo por filial e local de estoque"
-                          >
-                            {fmtInt(it.sde)}
-                          </button>
-                          {Array.isArray(it.sde_by_location) && it.sde_by_location.length > 1 && (
-                            <p className="text-xs text-slate-500 leading-tight mt-0.5 whitespace-nowrap">
-                              {it.sde_by_location
-                                .slice(0, 2)
-                                .map((l) => `F${l.cod_filial}/L${l.cod_local}:${l.saldo}`)
-                                .join(' • ')}
-                              {it.sde_by_location.length > 2 ? ` +${it.sde_by_location.length - 2}` : ''}
-                            </p>
-                          )}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-500">
-                          {fmtInt(it.sep)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(it.spag)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                          {fmtInt(it.spa)}
-                        </td>
-                        <td className="py-2 px-2 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {fmtInt(it.qv)}
-                        </td>
-                        <td className="py-2 px-2.5 text-center bg-emerald-50/40 dark:bg-emerald-950/20">
-                          <input
-                            ref={(el) => {
-                              qtyInputRefs.current[rk] = el;
-                            }}
-                            type="text"
-                            inputMode="numeric"
-                            value={String(qtyVal)}
-                            onChange={(e) => handleQtyChange(it, e.target.value)}
-                            onKeyDown={(e) => handleQtyKeyDown(e, idx)}
-                            onFocus={(e) => e.target.select()}
-                            disabled={it.has_pending_conference || it.scf <= 0}
-                            title={
-                              it.has_pending_conference
-                                ? 'Bloqueado: existe conferência pendente de faturamento neste contrato'
-                                : `Máximo permitido: ${it.scf} un. (Enter/↓ avança)`
-                            }
-                            className={`w-16 text-center font-mono font-bold py-1 px-1.5 rounded-lg border text-[13px] focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
-                              qtyVal > 0
-                                ? 'bg-white dark:bg-slate-900 border-emerald-400 text-emerald-800 dark:text-emerald-300'
-                                : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                            } disabled:opacity-40`}
-                          />
-                        </td>
-                        <td className="py-2 px-2.5 text-right font-mono text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                          {fmtCurrency(it.vlr_liquido)}
-                        </td>
-                        <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
-                          {fmtCurrency(rowTotal)}
-                        </td>
-                        <td className="py-2 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() => openItemXRay(it)}
-                            className="p-1.5 rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 transition"
-                            title="Abrir Raio-X do Cálculo SPA e Saldo por Filiais/Locais"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
-                        </td>
+              <>
+                {/* Tabela Conceito de Cálculo (igual ao topo do print 1 do Horus) */}
+                <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
+                  <table className="w-full text-left border-collapse text-[13px]">
+                    <thead>
+                      <tr className="bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 border-b border-slate-200 dark:border-slate-700">
+                        <th className="py-2 px-3">Código</th>
+                        <th className="py-2 px-3">Descrição Item</th>
+                        <th className="py-2 px-3 text-right">SGC</th>
+                        <th className="py-2 px-3 text-right">SCC</th>
+                        <th className="py-2 px-3 text-right">SCE</th>
+                        <th className="py-2 px-3 text-right">SDE</th>
+                        <th className="py-2 px-3 text-right">SPAG</th>
+                        <th className="py-2 px-3 text-right">SCF</th>
+                        <th className="py-2 px-3 text-right bg-indigo-100/80 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200">
+                          SPA
+                        </th>
+                        <th className="py-2 px-3 text-right">SEP</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody>
+                      <tr className="bg-indigo-50/50 dark:bg-indigo-950/20 font-semibold">
+                        <td className="py-2.5 px-3 font-mono">{selectedCalcItem.cod_item}</td>
+                        <td className="py-2.5 px-3">
+                          {selectedCalcItem.nom_item}{' '}
+                          {selectedCalcItem.nom_editora ? `— ${selectedCalcItem.nom_editora}` : ''}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">{fmtInt(selectedCalcItem.sgc)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono">{fmtInt(selectedCalcItem.scc_clientes)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono">{fmtInt(selectedCalcItem.sce_eventos)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono text-indigo-700 dark:text-indigo-300">
+                          {fmtInt(selectedCalcItem.sde)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">{fmtInt(selectedCalcItem.spag)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono">{fmtInt(selectedCalcItem.scf)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-900 dark:text-indigo-200 bg-indigo-100/60 dark:bg-indigo-950/40">
+                          {fmtInt(selectedCalcItem.spa)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono">{fmtInt(selectedCalcItem.sep)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Memória de Cálculo Passo a Passo + Estoque Multi-Filial */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  <div className="lg:col-span-5 p-4 rounded-xl bg-amber-50/50 dark:bg-slate-800/60 border border-amber-200/80 dark:border-slate-700 space-y-2.5 font-mono text-[13px]">
+                    <p className="font-sans text-sm font-bold text-slate-900 dark:text-white">
+                      Cálculo dos Campos (Memória)
+                    </p>
+                    <div className="border-t border-amber-200/70 dark:border-slate-700 pt-2">
+                      <p className="font-bold">SGC = {fmtInt(selectedCalcItem.sgc)}</p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 font-sans">
+                        Somatório Geral de Consignação de Compra (independente de fornecedor/contrato)
+                      </p>
+                    </div>
+                    <div className="border-t border-amber-200/70 dark:border-slate-700 pt-2">
+                      <p className="font-bold">
+                        SCC + SCE = {fmtInt(selectedCalcItem.scc_clientes)} + {fmtInt(selectedCalcItem.sce_eventos)} ={' '}
+                        {fmtInt(selectedCalcItem.scc_total)}
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 font-sans">
+                        Consignação com Clientes + Eventos/Exposição
+                      </p>
+                    </div>
+                    <div className="border-t border-amber-200/70 dark:border-slate-700 pt-2">
+                      <p className="font-bold">SDE = {fmtInt(selectedCalcItem.sde)}</p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 font-sans">
+                        Saldo Disponível nos locais/filiais filtrados (sem descontar reservado)
+                      </p>
+                    </div>
+                    <div className="border-t border-amber-200/70 dark:border-slate-700 pt-2">
+                      <p className="font-bold">
+                        SPAG = ({selectedCalcItem.sgc} − {selectedCalcItem.scc_total} − {selectedCalcItem.sde}) ={' '}
+                        {selectedCalcItem.spag_raw} {selectedCalcItem.spag_raw < 0 ? '→ 0' : ''}
+                      </p>
+                    </div>
+                    <div className="border-t border-amber-200/70 dark:border-slate-700 pt-2">
+                      <p className="font-bold text-emerald-700 dark:text-emerald-400">
+                        SPA = MIN(SPAG={selectedCalcItem.spag}, SCF={selectedCalcItem.scf}) = {selectedCalcItem.spa} un.
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 font-sans">
+                        Nunca negativo e nunca acima do saldo do contrato ({selectedCalcItem.scf} un.).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-7 space-y-3">
+                    {loadingXray ? (
+                      <div className="p-8 flex justify-center">
+                        <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+                      </div>
+                    ) : xrayData ? (
+                      <>
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                          <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs font-bold">
+                            <span>Saldo por Filial e Local de Estoque</span>
+                            <span className="font-mono text-slate-500">
+                              SDE Filtrado: {fmtInt(xrayData.sde_selected)} • Total Geral: {fmtInt(xrayData.sde_all_branches)}
+                            </span>
+                          </div>
+                          <table className="w-full text-left border-collapse text-[13px]">
+                            <thead>
+                              <tr className="bg-slate-50/70 dark:bg-slate-800/50 text-xs text-slate-500 border-b border-slate-200 dark:border-slate-700">
+                                <th className="py-1.5 px-3">Filial</th>
+                                <th className="py-1.5 px-3">Local</th>
+                                <th className="py-1.5 px-3 text-right">Saldo</th>
+                                <th className="py-1.5 px-3 text-center">No SDE?</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                              {xrayData.stock_locations.map((loc, i) => (
+                                <tr key={i} className={loc.included_in_sde ? 'bg-emerald-50/30 dark:bg-emerald-950/15' : ''}>
+                                  <td className="py-1.5 px-3 font-medium">{loc.branch_name}</td>
+                                  <td className="py-1.5 px-3">
+                                    {loc.cod_local} — {loc.nom_local} ({loc.tipo_label})
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right font-mono font-bold">{fmtInt(loc.saldo)}</td>
+                                  <td className="py-1.5 px-3 text-center">
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
+                                        loc.included_in_sde ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'
+                                      }`}
+                                    >
+                                      {loc.included_in_sde ? 'Sim' : 'Fora'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {xrayData.supplier_contracts.length > 0 && (
+                          <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                            <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs font-bold">
+                              Contratos de Fornecedores Ativos ({xrayData.supplier_contracts.length})
+                            </div>
+                            <div className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
+                              {xrayData.supplier_contracts.map((c, i) => (
+                                <div key={i} className="px-3 py-2 flex items-center justify-between">
+                                  <span>
+                                    <strong>#{c.cod_ctr}</strong> — {c.nom_parceiro} ({c.branch_name})
+                                  </span>
+                                  <span className="font-mono font-bold">SCF: {fmtInt(c.saldo)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              </>
             )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* ── VISÃO 3: HISTÓRICO DE LOTES AUDITADOS ─────────────────────────── */}
-      {activeTab === 'BATCHES' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Histórico de Lotes de Acerto Validados
-              </h2>
-              <p className="text-[13px] text-slate-500">
-                Cada lote registra a validação real-time contra o Horus e permite baixar a planilha oficial de conferência.
-              </p>
-            </div>
-            <button
-              onClick={loadAuditBatches}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-[13px] font-semibold"
-            >
-              <RefreshCw className={`w-4 h-4 ${loadingBatches ? 'animate-spin' : ''}`} />
-              Atualizar
-            </button>
-          </div>
-          <div className="overflow-x-auto">
+        {/* ── CONTEÚDO DA ABA 4: LOTES AUDITADOS ─────────────────────────── */}
+        {activeTab === 'LOTES' && (
+          <div className="flex-1 overflow-auto">
             {loadingBatches ? (
               <div className="p-10 flex justify-center">
                 <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
               </div>
             ) : auditBatches.length === 0 ? (
-              <div className="p-10 text-center text-sm text-slate-500">
-                Nenhum lote de acerto gerado ainda.
-              </div>
+              <div className="p-10 text-center text-sm text-slate-500">Nenhum lote de acerto gerado ainda.</div>
             ) : (
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                    <th className="py-3 px-4">Lote</th>
-                    <th className="py-3 px-4">Data / Usuário</th>
-                    <th className="py-3 px-4">Fornecedor / Escopo</th>
-                    <th className="py-3 px-4 text-right">Itens Validados</th>
-                    <th className="py-3 px-4 text-right">Qtd. Total</th>
-                    <th className="py-3 px-4 text-right">Valor Líquido</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Planilha</th>
+              <table className="w-full text-left border-collapse text-[13px]">
+                <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
+                  <tr>
+                    <th className="py-2.5 px-3">Lote</th>
+                    <th className="py-2.5 px-3">Data / Usuário</th>
+                    <th className="py-2.5 px-3">Fornecedor / Escopo</th>
+                    <th className="py-2.5 px-3 text-right">Itens</th>
+                    <th className="py-2.5 px-3 text-right">Qtd.</th>
+                    <th className="py-2.5 px-3 text-right">Valor</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Ações</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {auditBatches.map((b) => (
                     <tr key={b.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4 font-mono font-bold">#{b.id}</td>
-                      <td className="py-3 px-4">
-                        <p className="font-medium text-slate-800 dark:text-slate-100">{fmtDateTimeBR(b.created_at)}</p>
+                      <td className="py-2.5 px-3 font-mono font-bold">#{b.id}</td>
+                      <td className="py-2.5 px-3">
+                        <p className="font-medium">{fmtDateTimeBR(b.created_at)}</p>
                         <p className="text-xs text-slate-500">{b.user_name || '—'}</p>
                       </td>
-                      <td className="py-3 px-4">
-                        <p className="font-semibold text-slate-900 dark:text-white">{b.nom_fornecedor || '—'}</p>
-                        {b.error_summary && (
-                          <p className="text-xs text-amber-700 dark:text-amber-400">{b.error_summary}</p>
-                        )}
+                      <td className="py-2.5 px-3">
+                        <p className="font-semibold">{b.nom_fornecedor || '—'}</p>
+                        {b.error_summary && <p className="text-xs text-amber-700">{b.error_summary}</p>}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono">{fmtInt(b.total_items)}</td>
-                      <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                        {fmtInt(b.total_qty_spa)}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold">{fmtCurrency(b.total_value_net)}</td>
-                      <td className="py-3 px-4">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-xs font-bold ${
-                              b.status === 'ROLLED_BACK'
-                                ? 'bg-slate-200 text-slate-700'
-                                : b.status === 'COMPLETED'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : b.status === 'PARTIAL' || b.status === 'PARTIAL_ROLLBACK'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {b.status === 'ROLLED_BACK'
-                              ? 'Estornado'
-                              : b.status === 'PARTIAL_ROLLBACK'
-                              ? 'Estorno Parcial'
+                      <td className="py-2.5 px-3 text-right font-mono">{fmtInt(b.total_items)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700">{fmtInt(b.total_qty_spa)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold">{fmtCurrency(b.total_value_net)}</td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                            b.status === 'ROLLED_BACK'
+                              ? 'bg-slate-200 text-slate-700'
                               : b.status === 'COMPLETED'
-                              ? b.mode?.startsWith('HORUS_COMMIT_')
-                                ? 'Gravado no Horus'
-                                : 'Validado'
-                              : b.status === 'PARTIAL'
-                              ? b.mode?.startsWith('HORUS_COMMIT_')
-                                ? 'Gravado (Parcial)'
-                                : 'Parcial'
-                              : 'Bloqueado'}
-                          </span>
-                        </div>
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : b.status === 'PARTIAL' || b.status === 'PARTIAL_ROLLBACK'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {b.status === 'ROLLED_BACK'
+                            ? 'Estornado'
+                            : b.status === 'COMPLETED'
+                            ? b.mode?.startsWith('HORUS_COMMIT_')
+                              ? 'Gravado no Horus'
+                              : 'Validado'
+                            : b.status === 'PARTIAL'
+                            ? 'Parcial'
+                            : 'Bloqueado'}
+                        </span>
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
                           {b.can_rollback && (
                             <button
-                              onClick={() => rollbackBatchInHorus(b)}
+                              onClick={() => rollbackBatch(b)}
                               disabled={rollingBackBatchId === b.id}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-bold transition disabled:opacity-50"
-                              title="Desfazer a conferência gravada no Horus (somente itens ainda não faturados)"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-bold"
                             >
                               {rollingBackBatchId === b.id ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2178,7 +2450,7 @@ export default function HorusConsignacaoFornecedoresPage() {
                           )}
                           <button
                             onClick={() => downloadBatchExcel(b.id)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 text-xs font-bold transition"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold"
                           >
                             <Download className="w-3.5 h-3.5" />
                             Excel
@@ -2191,285 +2463,178 @@ export default function HorusConsignacaoFornecedoresPage() {
               </table>
             )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* ── DRAWER LATERAL: RAIO-X DO CÁLCULO SPA (1 ITEM) ────────────────── */}
-      {xrayItem && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/40 backdrop-blur-[1px]">
-          <div className="w-full max-w-2xl bg-white dark:bg-slate-900 h-full overflow-y-auto shadow-2xl border-l border-slate-200 dark:border-slate-800 flex flex-col">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3 sticky top-0 bg-white dark:bg-slate-900 z-10">
-              <div>
-                <span className="text-xs font-bold uppercase text-indigo-600">Raio-X do Cálculo SPA</span>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">{xrayItem.nom_item}</h3>
-                <p className="text-xs font-mono text-slate-500 mt-0.5">
-                  ISBN: {xrayItem.isbn || '—'} • Cód. Horus: {xrayItem.cod_item} • Contrato #{xrayItem.cod_ctr}
-                </p>
-              </div>
+        {/* ── 3. BARRA INFERIOR FIXA ESTILO ACCESS MODERNO ────────────────── */}
+        <div className="px-3.5 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/95 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+          {/* Navegador de Registros + Resumo Compacto */}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-1.5 py-1">
               <button
-                onClick={() => setXrayItem(null)}
-                className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                type="button"
+                disabled={totalVisibleRows === 0 || clampedRowIndex <= 0}
+                onClick={() => setActiveRowIndex(0)}
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-30"
+                title="Primeiro registro"
               >
-                <X className="w-5 h-5" />
+                <ChevronsLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={totalVisibleRows === 0 || clampedRowIndex <= 0}
+                onClick={() => setActiveRowIndex(Math.max(0, clampedRowIndex - 1))}
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-30"
+                title="Registro anterior"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="px-2 text-xs font-mono font-semibold text-slate-700 dark:text-slate-200">
+                Registro {totalVisibleRows > 0 ? clampedRowIndex + 1 : 0} de {totalVisibleRows}
+              </span>
+              <button
+                type="button"
+                disabled={totalVisibleRows === 0 || clampedRowIndex >= totalVisibleRows - 1}
+                onClick={() => setActiveRowIndex(Math.min(totalVisibleRows - 1, clampedRowIndex + 1))}
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-30"
+                title="Próximo registro"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={totalVisibleRows === 0 || clampedRowIndex >= totalVisibleRows - 1}
+                onClick={() => setActiveRowIndex(Math.max(0, totalVisibleRows - 1))}
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-30"
+                title="Último registro"
+              >
+                <ChevronsRight className="w-3.5 h-3.5" />
               </button>
             </div>
 
-            <div className="p-4 space-y-5 flex-1">
-              {/* Decomposição Passo a Passo (Cálculo SPA) */}
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
-                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                  Passo a Passo da Fórmula
-                </h4>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
-                  <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <p className="text-xs font-bold text-slate-500">SGC (Compra)</p>
-                    <p className="text-lg font-mono font-bold text-slate-900 dark:text-white">{fmtInt(xrayItem.sgc)}</p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <p className="text-xs font-bold text-slate-500">SCC + SCE</p>
-                    <p className="text-lg font-mono font-bold text-slate-900 dark:text-white">
-                      {fmtInt(xrayItem.scc_total)}
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      Cli {xrayItem.scc_clientes} / Ev {xrayItem.sce_eventos}
-                    </p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <p className="text-xs font-bold text-slate-500">SDE (Locais)</p>
-                    <p className="text-lg font-mono font-bold text-indigo-600">{fmtInt(xrayItem.sde)}</p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700">
-                    <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">SPA Sugerido</p>
-                    <p className="text-lg font-mono font-bold text-emerald-700 dark:text-emerald-300">
-                      {fmtInt(xrayItem.spa)}
-                    </p>
-                  </div>
-                </div>
-                <div className="text-[13px] font-mono bg-white dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-700 space-y-1 text-slate-700 dark:text-slate-200">
-                  <p>
-                    <strong>SPAG</strong> = SGC ({xrayItem.sgc}) − SCC/SCE ({xrayItem.scc_total}) − SDE ({xrayItem.sde}) ={' '}
-                    <strong>{xrayItem.spag_raw}</strong> {xrayItem.spag_raw < 0 ? '→ travado em 0' : ''}
-                  </p>
-                  <p>
-                    <strong>SPA</strong> = MIN(SPAG={xrayItem.spag}, SCF={xrayItem.scf}) ={' '}
-                    <strong className="text-emerald-700 dark:text-emerald-400">{xrayItem.spa} un.</strong>
-                  </p>
-                  <p>
-                    <strong>SEP (Estoque Próprio)</strong> = MAX(0, ({xrayItem.sde} + {xrayItem.scc_total}) − {xrayItem.sgc}) ={' '}
-                    <strong>{xrayItem.sep} un.</strong>
-                  </p>
-                </div>
+            {surveySummary && (
+              <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600 dark:text-slate-300">
+                {infoViewMode === 'ITEMS' ? (
+                  <>
+                    <span>
+                      SCF: <strong>{fmtInt(detailTotals.totalScf)}</strong>
+                    </span>
+                    <span>
+                      SPA: <strong className="text-indigo-700 dark:text-indigo-300">{fmtInt(detailTotals.totalSpa)}</strong>
+                    </span>
+                    <span>
+                      Acertar: <strong className="text-emerald-700 dark:text-emerald-400">{fmtInt(detailTotals.totalQty)} un.</strong>
+                    </span>
+                    <span>
+                      Total: <strong className="text-slate-900 dark:text-white">{fmtCurrency(detailTotals.totalNet)}</strong>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      Fornec. c/ SPA: <strong>{fmtInt(surveySummary.suppliers_with_spa)}</strong>
+                    </span>
+                    <span>
+                      SPA Geral: <strong className="text-indigo-700 dark:text-indigo-300">{fmtInt(surveySummary.total_spa)}</strong>
+                    </span>
+                    <span>
+                      Estimado: <strong className="text-slate-900 dark:text-white">{fmtCurrency(surveySummary.total_value_spa)}</strong>
+                    </span>
+                  </>
+                )}
               </div>
+            )}
+          </div>
 
-              {loadingXray ? (
-                <div className="py-8 flex justify-center">
-                  <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
-                </div>
-              ) : xrayData ? (
-                <>
-                  {/* Saldo Físico em Todas as Filiais e Locais */}
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 mb-2 flex items-center justify-between">
-                      <span>Estoque em Todas as Filiais e Locais</span>
-                      <span className="text-xs font-mono text-slate-500">
-                        No SDE: {fmtInt(xrayData.sde_selected)} • Todas filiais: {fmtInt(xrayData.sde_all_branches)}
-                      </span>
-                    </h4>
-                    <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
-                      <table className="w-full text-left border-collapse text-[13px]">
-                        <thead>
-                          <tr className="bg-slate-50 dark:bg-slate-800 text-xs font-bold uppercase text-slate-500">
-                            <th className="py-2 px-3">Filial</th>
-                            <th className="py-2 px-3">Local</th>
-                            <th className="py-2 px-3">Tipo</th>
-                            <th className="py-2 px-3 text-right">Saldo</th>
-                            <th className="py-2 px-3 text-center">No SDE?</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                          {xrayData.stock_locations.length === 0 ? (
-                            <tr>
-                              <td colSpan={5} className="py-4 text-center text-xs text-slate-500">
-                                Sem saldo físico registrado nas filiais configuradas.
-                              </td>
-                            </tr>
-                          ) : (
-                            xrayData.stock_locations.map((loc, i) => (
-                              <tr key={i} className={loc.included_in_sde ? 'bg-emerald-50/30 dark:bg-emerald-950/15' : ''}>
-                                <td className="py-2 px-3 font-medium">{loc.branch_name}</td>
-                                <td className="py-2 px-3">
-                                  {loc.cod_local} — {loc.nom_local}
-                                </td>
-                                <td className="py-2 px-3 text-xs">{loc.tipo_label}</td>
-                                <td className="py-2 px-3 text-right font-mono font-bold">{fmtInt(loc.saldo)}</td>
-                                <td className="py-2 px-3 text-center">
-                                  {loc.included_in_sde ? (
-                                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
-                                      Sim
-                                    </span>
-                                  ) : (
-                                    <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-xs font-semibold">
-                                      Fora do filtro
-                                    </span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+          {/* Botões de Ação do Rodapé (Exportar | Gerar Acerto) */}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              disabled={exportingExcel || !surveySummary}
+              className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-45 text-[13px] font-semibold text-slate-700 dark:text-slate-100 inline-flex items-center gap-1.5 transition"
+            >
+              {exportingExcel ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              Exportar
+            </button>
 
-                  {/* Contratos de Fornecedores (SGC) */}
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 mb-2">
-                      Contratos de Fornecedores Ativos ({xrayData.supplier_contracts.length})
-                    </h4>
-                    <div className="space-y-1.5">
-                      {xrayData.supplier_contracts.map((c, i) => (
-                        <div
-                          key={i}
-                          className={`p-2.5 rounded-xl border flex items-center justify-between text-[13px] ${
-                            c.is_current_contract
-                              ? 'bg-indigo-50/60 dark:bg-indigo-950/30 border-indigo-300 dark:border-indigo-700'
-                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          <div>
-                            <p className="font-bold text-slate-800 dark:text-slate-100">
-                              #{c.cod_ctr} — {c.nom_parceiro}
-                              {c.is_current_contract && (
-                                <span className="ml-2 text-xs font-bold text-indigo-700">(Contrato Atual)</span>
-                              )}
-                            </p>
-                            <p className="text-xs text-slate-500">
-                              {c.branch_name} • Data: {fmtDateBR(c.dat_ctr)}
-                            </p>
-                          </div>
-                          <span className="font-mono font-bold text-slate-900 dark:text-white">
-                            SCF: {fmtInt(c.saldo)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Clientes e Eventos */}
-                  {(xrayData.client_contracts.length > 0 || xrayData.event_contracts.length > 0) && (
-                    <div>
-                      <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 mb-2">
-                        Consignação com Clientes ({xrayData.client_contracts.length}) & Eventos ({xrayData.event_contracts.length})
-                      </h4>
-                      <div className="space-y-1.5">
-                        {xrayData.client_contracts.map((c, i) => (
-                          <div
-                            key={`cli-${i}`}
-                            className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-between text-[13px]"
-                          >
-                            <span>
-                              <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-xs font-bold mr-2">
-                                Cliente
-                              </span>
-                              #{c.cod_ctr} — {c.nom_parceiro} ({c.branch_name})
-                            </span>
-                            <span className="font-mono font-bold">{fmtInt(c.saldo)}</span>
-                          </div>
-                        ))}
-                        {xrayData.event_contracts.map((c, i) => (
-                          <div
-                            key={`ev-${i}`}
-                            className="p-2.5 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/40 dark:bg-amber-950/20 flex items-center justify-between text-[13px]"
-                          >
-                            <span>
-                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-xs font-bold mr-2">
-                                Evento
-                              </span>
-                              #{c.cod_ctr} — {c.nom_parceiro} ({c.branch_name})
-                            </span>
-                            <span className="font-mono font-bold">{fmtInt(c.saldo)}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </>
-              ) : null}
-            </div>
+            <button
+              type="button"
+              onClick={handleOpenGenerateModal}
+              disabled={!surveySummary || totalVisibleRows === 0}
+              className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-[13px] font-bold inline-flex items-center gap-1.5 shadow-xs transition"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              {infoViewMode === 'ITEMS'
+                ? 'Gerar Acerto'
+                : selectedSupplierKeys.size > 0
+                ? `Gerar Acerto (${selectedSupplierKeys.size})`
+                : 'Gerar Acerto Geral'}
+            </button>
           </div>
         </div>
-      )}
+      </div>
 
-      {/* ── MODAL DE CONFIRMAÇÃO ANTES DE GERAR ACERTO ────────────────────── */}
+      {/* ── MODAL DE CONFIRMAÇÃO (VALIDAR PLANILHA OU GRAVAR NO HORUS) ────── */}
       {confirmModalPayload && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[1px]">
           <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
-            <div className="p-5 border-b border-slate-200 dark:border-slate-800">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-emerald-600" />
                 {confirmModalPayload.title}
               </h3>
-              <p className="text-[13px] text-slate-500 mt-1">{confirmModalPayload.subtitle}</p>
+              <p className="text-[13px] text-slate-500 mt-0.5">{confirmModalPayload.subtitle}</p>
             </div>
-            <div className="p-5 space-y-3 text-[13px] text-slate-700 dark:text-slate-200">
+            <div className="p-4 space-y-3 text-[13px]">
               <div className="grid grid-cols-2 gap-3">
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800">
-                  <p className="text-xs font-bold uppercase text-slate-500">Total de Exemplares</p>
-                  <p className="text-xl font-mono font-bold text-emerald-600 mt-0.5">
+                  <p className="text-xs font-bold text-slate-500">Total Exemplares</p>
+                  <p className="text-lg font-mono font-bold text-emerald-600">
                     {fmtInt(confirmModalPayload.items.reduce((acc, it) => acc + it.qtd_acertar, 0))} un.
                   </p>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800">
-                  <p className="text-xs font-bold uppercase text-slate-500">Valor Líquido Estimado</p>
-                  <p className="text-xl font-mono font-bold text-slate-900 dark:text-white mt-0.5">
-                    {fmtCurrency(
-                      confirmModalPayload.items.reduce((acc, it) => acc + it.qtd_acertar * it.vlr_liquido, 0)
-                    )}
+                  <p className="text-xs font-bold text-slate-500">Valor Líquido Estimado</p>
+                  <p className="text-lg font-mono font-bold text-slate-900 dark:text-white">
+                    {fmtCurrency(confirmModalPayload.items.reduce((acc, it) => acc + it.qtd_acertar * it.vlr_liquido, 0))}
                   </p>
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <p className="text-xs font-bold uppercase text-slate-500">Modo de Execução</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setExecutionMode('VALIDATE_ONLY')}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      executionMode === 'VALIDATE_ONLY'
-                        ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-500 ring-1 ring-indigo-500'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-300'
-                    }`}
-                  >
-                    <p className="text-[13px] font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
-                      Validar & Planilha
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      Revalida ao vivo no Horus e gera a planilha conferida sem alterar o contrato no ERP.
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExecutionMode('COMMIT_HORUS')}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      executionMode === 'COMMIT_HORUS'
-                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-600 ring-1 ring-emerald-600'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-300'
-                    }`}
-                  >
-                    <p className="text-[13px] font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <Send className="w-4 h-4 text-emerald-600" />
-                      Gravar Conferência no Horus
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      Grava atomicamente em ITENS_CONTRATO (com estorno reversível antes do faturamento).
-                    </p>
-                  </button>
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExecutionMode('VALIDATE_ONLY')}
+                  className={`p-3 rounded-xl border text-left transition ${
+                    executionMode === 'VALIDATE_ONLY'
+                      ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-500 ring-1 ring-indigo-500'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <p className="text-[13px] font-bold flex items-center gap-1.5">
+                    <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                    Validar & Planilha
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">Revalida ao vivo e gera Excel sem gravar no ERP.</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExecutionMode('COMMIT_HORUS')}
+                  className={`p-3 rounded-xl border text-left transition ${
+                    executionMode === 'COMMIT_HORUS'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-600 ring-1 ring-emerald-600'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <p className="text-[13px] font-bold flex items-center gap-1.5">
+                    <Send className="w-4 h-4 text-emerald-600" />
+                    Gravar no Horus
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">Grava conferência com UPDLOCK e estorno reversível.</p>
+                </button>
               </div>
 
-              <label className="flex items-start gap-2 cursor-pointer text-xs text-slate-700 dark:text-slate-300 pt-1">
+              <label className="flex items-start gap-2 cursor-pointer text-xs text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={autoCapToMax}
@@ -2477,47 +2642,30 @@ export default function HorusConsignacaoFornecedoresPage() {
                   className="w-4 h-4 rounded text-emerald-600 mt-0.5"
                 />
                 <span>
-                  <strong>Proteção Anti-Negativação (Recomendado):</strong> se o saldo real do contrato tiver diminuído no Horus, ajustar automaticamente para o máximo disponível.
+                  <strong>Proteção Anti-Negativação:</strong> ajustar automaticamente ao teto disponível no contrato caso o saldo tenha mudado.
                 </span>
               </label>
-
-              <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200 space-y-1">
-                <p className="font-bold">Regras de Segurança Aplicadas Automaticamente:</p>
-                <p>• Trava de linha transacional (UPDLOCK) e revalidação ao vivo de cada contrato no Horus.</p>
-                <p>• Bloqueio automático de contratos encerrados ou com conferência pendente de faturamento.</p>
-                <p>• Auditoria completa antes/depois gravada no Cronuz com opção de estorno seguro.</p>
-              </div>
             </div>
-            <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmModalPayload(null)}
                 disabled={submittingSettlement}
-                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold text-slate-700 dark:text-slate-200"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] font-semibold"
               >
                 Cancelar
               </button>
               <button
                 type="button"
-                onClick={executeSettlementValidation}
+                onClick={executeSettlement}
                 disabled={submittingSettlement}
-                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl disabled:opacity-60 text-white text-[13px] font-bold ${
-                  executionMode === 'COMMIT_HORUS'
-                    ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-indigo-600 hover:bg-indigo-700'
+                className={`px-4 py-2 rounded-lg text-white text-[13px] font-bold inline-flex items-center gap-2 disabled:opacity-60 ${
+                  executionMode === 'COMMIT_HORUS' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-indigo-600 hover:bg-indigo-700'
                 }`}
               >
-                {submittingSettlement ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : executionMode === 'COMMIT_HORUS' ? (
-                  <Send className="w-4 h-4" />
-                ) : (
-                  <CheckCircle2 className="w-4 h-4" />
-                )}
+                {submittingSettlement ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
                 {submittingSettlement
-                  ? executionMode === 'COMMIT_HORUS'
-                    ? 'Gravando no Horus...'
-                    : 'Validando no Horus...'
+                  ? 'Processando...'
                   : executionMode === 'COMMIT_HORUS'
                   ? 'Confirmar e Gravar no Horus'
                   : 'Confirmar e Validar Lote'}
@@ -2527,113 +2675,110 @@ export default function HorusConsignacaoFornecedoresPage() {
         </div>
       )}
 
-      {/* ── MODAL DE RESULTADO DO LOTE (LINGUAGEM DO USUÁRIO + EXCEL) ────── */}
+      {/* ── MODAL DE RESULTADO DO LOTE ────────────────────────────────────── */}
       {batchResultModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[1px]">
-          <div className="w-full max-w-4xl max-h-[88vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden">
-            <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+          <div className="w-full max-w-4xl max-h-[86vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
-                  Resultado da Validação — Lote #{batchResultModal.batch_id}
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Resultado do Lote #{batchResultModal.batch_id}
                 </h3>
-                <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1">{batchResultModal.message}</p>
+                <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-0.5">{batchResultModal.message}</p>
               </div>
               <button
                 onClick={() => setBatchResultModal(null)}
-                className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 border-b border-slate-100 dark:border-slate-800">
-              <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30">
-                <p className="text-xs font-bold text-emerald-700">Validados</p>
-                <p className="text-xl font-mono font-bold text-emerald-800 dark:text-emerald-300">
+            <div className="p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5 border-b border-slate-100 dark:border-slate-800">
+              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30">
+                <p className="text-xs font-bold text-emerald-700">Aprovados</p>
+                <p className="text-lg font-mono font-bold text-emerald-800 dark:text-emerald-300">
                   {fmtInt(batchResultModal.summary.approved_count)}
                 </p>
               </div>
-              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30">
-                <p className="text-xs font-bold text-amber-700">Ajustados ao Teto</p>
-                <p className="text-xl font-mono font-bold text-amber-800 dark:text-amber-300">
+              <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30">
+                <p className="text-xs font-bold text-amber-700">Ajustados</p>
+                <p className="text-lg font-mono font-bold text-amber-800 dark:text-amber-300">
                   {fmtInt(batchResultModal.summary.adjusted_count)}
                 </p>
               </div>
-              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30">
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30">
                 <p className="text-xs font-bold text-rose-700">Bloqueados</p>
-                <p className="text-xl font-mono font-bold text-rose-800 dark:text-rose-300">
+                <p className="text-lg font-mono font-bold text-rose-800 dark:text-rose-300">
                   {fmtInt(batchResultModal.summary.blocked_count)}
                 </p>
               </div>
-              <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800">
+              <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800">
                 <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Valor Confirmado</p>
-                <p className="text-lg font-mono font-bold text-slate-900 dark:text-white">
+                <p className="text-base font-mono font-bold text-slate-900 dark:text-white">
                   {fmtCurrency(batchResultModal.summary.total_value_approved)}
                 </p>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4">
-              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
-                <table className="w-full text-left border-collapse text-[13px]">
-                  <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-800 text-xs font-bold uppercase text-slate-500">
-                      <th className="py-2 px-3">Status</th>
-                      <th className="py-2 px-3">Fornecedor / Ctr</th>
-                      <th className="py-2 px-3">Item / ISBN</th>
-                      <th className="py-2 px-3 text-right">Confirmado</th>
-                      <th className="py-2 px-3">Retorno</th>
+            <div className="flex-1 overflow-y-auto p-3.5">
+              <table className="w-full text-left border-collapse text-[13px] border border-slate-200 dark:border-slate-700">
+                <thead className="bg-slate-50 dark:bg-slate-800 text-xs font-bold text-slate-600">
+                  <tr>
+                    <th className="py-2 px-2.5">Status</th>
+                    <th className="py-2 px-2.5">Fornecedor / Ctr</th>
+                    <th className="py-2 px-2.5">Item</th>
+                    <th className="py-2 px-2.5 text-right">Qtd.</th>
+                    <th className="py-2 px-2.5">Retorno</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {batchResultModal.results.map((r, i) => (
+                    <tr key={i}>
+                      <td className="py-2 px-2.5 whitespace-nowrap">
+                        {r.status === 'VALIDATED' ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> OK
+                          </span>
+                        ) : r.status === 'ADJUSTED_TO_MAX' ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-700">
+                            <AlertTriangle className="w-3.5 h-3.5" /> Ajustado
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-rose-700">
+                            <XCircle className="w-3.5 h-3.5" /> Bloqueado
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2.5">
+                        <p className="font-semibold">{r.nom_fornecedor}</p>
+                        <p className="text-xs font-mono text-slate-500">Ctr #{r.cod_ctr}</p>
+                      </td>
+                      <td className="py-2 px-2.5">
+                        <p className="font-medium">{r.nom_item}</p>
+                        <p className="text-xs font-mono text-slate-500">{r.isbn || `Cód. ${r.cod_item}`}</p>
+                      </td>
+                      <td className="py-2 px-2.5 text-right font-mono font-bold">
+                        {fmtInt(r.qtd_confirmada)} / {fmtInt(r.qtd_solicitada)}
+                      </td>
+                      <td className="py-2 px-2.5 text-xs text-slate-600 dark:text-slate-300">{r.mensagem}</td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {batchResultModal.results.map((r, i) => (
-                      <tr key={i}>
-                        <td className="py-2 px-3 whitespace-nowrap">
-                          {r.status === 'VALIDATED' ? (
-                            <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> OK
-                            </span>
-                          ) : r.status === 'ADJUSTED_TO_MAX' ? (
-                            <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-700">
-                              <AlertTriangle className="w-3.5 h-3.5" /> Ajustado
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-xs font-bold text-rose-700">
-                              <XCircle className="w-3.5 h-3.5" /> Bloqueado
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2 px-3">
-                          <p className="font-semibold text-slate-800 dark:text-slate-100">{r.nom_fornecedor}</p>
-                          <p className="text-xs font-mono text-slate-500">Contrato #{r.cod_ctr}</p>
-                        </td>
-                        <td className="py-2 px-3">
-                          <p className="font-medium text-slate-800 dark:text-slate-100">{r.nom_item}</p>
-                          <p className="text-xs font-mono text-slate-500">{r.isbn || `Cód. ${r.cod_item}`}</p>
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold">
-                          {fmtInt(r.qtd_confirmada)} / {fmtInt(r.qtd_solicitada)}
-                        </td>
-                        <td className="py-2 px-3 text-xs text-slate-600 dark:text-slate-300">{r.mensagem}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                  ))}
+                </tbody>
+              </table>
             </div>
 
-            <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <button
                 onClick={() => downloadBatchExcel(batchResultModal.batch_id)}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold"
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold inline-flex items-center gap-2"
               >
                 <Download className="w-4 h-4" />
-                Baixar Planilha Validada (.xlsx)
+                Baixar Planilha (.xlsx)
               </button>
               <button
                 onClick={() => setBatchResultModal(null)}
-                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] font-semibold"
               >
                 Fechar
               </button>
