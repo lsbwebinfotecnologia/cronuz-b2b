@@ -2,6 +2,7 @@ import base64
 import copy
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -121,6 +122,41 @@ def resolve_public_urls(request: Optional[Request] = None) -> Tuple[str, str]:
     )
 
 
+_PORTAL_LINK_PLACEHOLDER_RE = re.compile(
+    r"(?:\[[^\]]+\]\(\s*\{portal_link\}\s*\)|\{portal_link\})",
+    flags=re.IGNORECASE,
+)
+
+
+def build_trackable_billing_email_plain(
+    raw_body_text: str,
+    portal_url: str,
+    reference_label: str = "",
+    total_formatted: str = "",
+) -> str:
+    """
+    Constrói a versão text/plain fiel ao corpo HTML, substituindo {portal_link}
+    inline (ou anexando ao final se o template não contiver a tag).
+    Garante paridade MIME entre text/plain e text/html para evitar bloqueios SPFBL/SpamAssassin.
+    """
+    base = (raw_body_text or "").strip()
+    cta_plain = (
+        f"ACESSAR SUA FATURA E NOTA FISCAL:\n"
+        f"{portal_url}"
+    )
+    if _PORTAL_LINK_PLACEHOLDER_RE.search(base):
+        return _PORTAL_LINK_PLACEHOLDER_RE.sub(cta_plain, base)
+
+    footer_meta = f"{reference_label} - Valor: {total_formatted}\n" if (reference_label or total_formatted) else ""
+    return (
+        f"{base}\n\n"
+        f"---\n"
+        f"{footer_meta}"
+        f"Acesse sua fatura, Nota Fiscal (NFS-e) e Boleto Bancário no portal oficial:\n"
+        f"{portal_url}"
+    )
+
+
 def build_trackable_billing_email_html(
     raw_body_text: str,
     portal_url: str,
@@ -132,43 +168,68 @@ def build_trackable_billing_email_html(
     """
     Envolve o texto do e-mail em um layout HTML transacional limpo (aprovado por filtros SPFBL/SpamAssassin)
     com botão de acesso direto ao Portal da Fatura (Nota Fiscal + Boleto) e pixel de confirmação de leitura.
+    Se o corpo contiver a variável {portal_link}, o bloco seguro com botão + link é inserido exatamente
+    nessa posição; caso contrário, é anexado ao final para garantir que o cliente sempre receba o link.
     """
-    body_html = (raw_body_text or "").replace("\n", "<br>")
+    safe_company = html.escape(company_name or "Financeiro")
+    safe_ref = html.escape(reference_label or "Fatura")
+    safe_total = html.escape(total_formatted or "")
+    safe_url = html.escape(portal_url or "", quote=True)
+    safe_pixel = html.escape(pixel_url or "", quote=True)
+
+    cta_block_html = f"""
+      <div style="margin:20px 0;padding:20px;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;text-align:center;">
+        <div style="font-size:12px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">
+          {safe_ref} &bull; Valor: <span style="color:#0f172a;">{safe_total}</span>
+        </div>
+        <div style="margin-top:14px;">
+          <a href="{safe_url}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background-color:#4f46e5;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:13px 24px;border-radius:10px;">
+            CLIQUE AQUI PARA ACESSAR SUA FATURA E NOTA FISCAL
+          </a>
+        </div>
+        <div style="margin-top:12px;font-size:12px;color:#64748b;line-height:1.45;">
+          Ambiente oficial criptografado (HTTPS). Se preferir, copie e acesse o link direto:<br>
+          <a href="{safe_url}" target="_blank" rel="noopener noreferrer" style="color:#4f46e5;word-break:break-all;">{safe_url}</a>
+        </div>
+      </div>
+    """
+
+    placeholder_marker = "__CRONUZ_PORTAL_LINK_BLOCK__"
+    has_placeholder = bool(_PORTAL_LINK_PLACEHOLDER_RE.search(raw_body_text or ""))
+    prepared_text = _PORTAL_LINK_PLACEHOLDER_RE.sub(placeholder_marker, raw_body_text or "")
+    escaped_body = html.escape(prepared_text).replace("\n", "<br>")
+
+    if has_placeholder:
+        # Remove <br> imediatamente adjacentes ao bloco CTA para evitar espaços vazios excessivos
+        body_html = re.sub(
+            rf"(?:<br>\s*)*{re.escape(placeholder_marker)}(?:\s*<br>)*",
+            cta_block_html,
+            escaped_body,
+        )
+    else:
+        body_html = f"{escaped_body}{cta_block_html}"
+
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{reference_label} - {company_name}</title>
+<title>{safe_ref} - {safe_company}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1e293b;">
   <div style="max-width:620px;margin:24px auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
     <div style="background-color:#0f172a;padding:20px 24px;color:#ffffff;">
       <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#94a3b8;font-weight:700;">Comunicado de Faturamento</div>
-      <div style="font-size:18px;font-weight:800;margin-top:4px;">{company_name}</div>
+      <div style="font-size:18px;font-weight:800;margin-top:4px;">{safe_company}</div>
     </div>
     <div style="padding:24px;font-size:14px;line-height:1.65;color:#334155;">
       {body_html}
-      <div style="margin-top:24px;padding:20px;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;text-align:center;">
-        <div style="font-size:12px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">
-          {reference_label} &bull; Valor: <span style="color:#0f172a;">{total_formatted}</span>
-        </div>
-        <div style="margin-top:14px;">
-          <a href="{portal_url}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background-color:#4f46e5;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:12px 24px;border-radius:10px;">
-            Acessar Fatura, NFS-e e Boleto Online
-          </a>
-        </div>
-        <div style="margin-top:12px;font-size:12px;color:#64748b;line-height:1.45;">
-          Caso seu provedor de e-mail bloqueie anexos PDF, clique no botão acima ou acesse diretamente:<br>
-          <a href="{portal_url}" target="_blank" rel="noopener noreferrer" style="color:#4f46e5;word-break:break-all;">{portal_url}</a>
-        </div>
-      </div>
     </div>
     <div style="padding:14px 24px;background-color:#f1f5f9;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;text-align:center;">
-      Mensagem transacional enviada por <strong>{company_name}</strong>.
+      Mensagem transacional oficial enviada por <strong>{safe_company}</strong>.
     </div>
   </div>
-  <img src="{pixel_url}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />
+  <img src="{safe_pixel}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />
 </body>
 </html>"""
 

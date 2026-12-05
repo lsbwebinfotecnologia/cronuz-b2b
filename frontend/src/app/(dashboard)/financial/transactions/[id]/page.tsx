@@ -44,8 +44,8 @@ export default function FinancialTransactionDetailsPage({ params }: { params: an
     const [templates, setTemplates] = useState<any[]>([]);
     const [selectedTemplateType, setSelectedTemplateType] = useState('FINANCIAL_INVOICE');
     const [toEmails, setToEmails] = useState('');
-    const [attachInvoice, setAttachInvoice] = useState(true);
-    const [attachBoletos, setAttachBoletos] = useState(true);
+    const [attachInvoice, setAttachInvoice] = useState(false);
+    const [attachBoletos, setAttachBoletos] = useState(false);
     const [sendingEmail, setSendingEmail] = useState(false);
 
     const fetchSettings = async (companyId: number) => {
@@ -121,7 +121,10 @@ export default function FinancialTransactionDetailsPage({ params }: { params: an
         const tpl = tpls.find(t => t.type === type);
         if (!tpl) return;
         
-        const currentMonth = new Intl.DateTimeFormat('pt-BR', { month: 'long' }).format(new Date());
+        const now = new Date();
+        const rawMonth = new Intl.DateTimeFormat('pt-BR', { month: 'long' }).format(now);
+        const currentMonth = rawMonth.charAt(0).toUpperCase() + rawMonth.slice(1);
+        const currentYear = String(now.getFullYear());
         const cname = getUser()?.company_name || 'Nossa Empresa';
         const c_customer = transaction.customer ? transaction.customer.name : 'Cliente';
         const totalAmt = new Intl.NumberFormat('pt-BR', {style: 'currency', currency: 'BRL'}).format(transaction.total_amount || 0);
@@ -135,6 +138,7 @@ export default function FinancialTransactionDetailsPage({ params }: { params: an
         
         const replacements: Record<string, string> = {
             '{month}': currentMonth,
+            '{year}': currentYear,
             '{description}': transaction.description || 'Faturamento',
             '{company_name}': cname,
             '{customer_name}': c_customer,
@@ -727,11 +731,15 @@ export default function FinancialTransactionDetailsPage({ params }: { params: an
                             </div>
                             <div>
                                 <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Mensagem</label>
-                                <textarea value={emailBody} onChange={e=>setEmailBody(e.target.value)} rows={4} className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-indigo-600/20" placeholder="Olá, segue em anexo o faturamento referente aos serviços prestados..." />
+                                <textarea value={emailBody} onChange={e=>setEmailBody(e.target.value)} rows={8} className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-[13px] leading-relaxed rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-indigo-600/20" placeholder="Escreva a mensagem do faturamento..." />
+                                <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-1.5 font-medium">
+                                    O link seguro criptografado do Portal da Fatura (NFS-e + Boleto) será inserido automaticamente no lugar de <code className="font-mono font-bold">{'{portal_link}'}</code> (ou ao final do e-mail) no momento do disparo.
+                                </p>
                             </div>
                             
                             <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-                                <p className="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-3">Anexos Automáticos</p>
+                                <p className="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">Anexos PDF Opcionais</p>
+                                <p className="text-xs text-slate-500 mb-3">Desmarcados por padrão no novo formato seguro via portal (melhora a entregabilidade e evita bloqueio anti-spam).</p>
                                 <div className="space-y-3">
                                     <label className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
                                         <input type="checkbox" checked={attachInvoice} onChange={e=>setAttachInvoice(e.target.checked)} className="w-5 h-5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600" />

@@ -1552,6 +1552,7 @@ async def send_service_order_email(
         create_billing_token,
         resolve_public_urls,
         build_trackable_billing_email_html,
+        build_trackable_billing_email_plain,
     )
     from app.models.company import Company
 
@@ -1575,11 +1576,11 @@ async def send_service_order_email(
         reference_label=ref_label,
         total_formatted=val_fmt,
     )
-    plain_body = (
-        f"{payload.body.strip()}\n\n"
-        f"---\n"
-        f"Acesse sua fatura, Nota Fiscal (NFS-e) e Boleto Bancário online:\n"
-        f"{portal_url}"
+    plain_body = build_trackable_billing_email_plain(
+        raw_body_text=payload.body,
+        portal_url=portal_url,
+        reference_label=ref_label,
+        total_formatted=val_fmt,
     )
     brevo_custom_header = json.dumps({
         "entity_type": "os",

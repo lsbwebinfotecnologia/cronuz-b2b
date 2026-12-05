@@ -134,8 +134,8 @@ export default function ServiceOrderDetailPage({ params }: { params: Promise<{ i
     const [templates, setTemplates] = useState<any[]>([]);
     const [selectedTemplateType, setSelectedTemplateType] = useState('SERVICE_ORDER');
     const [toEmails, setToEmails] = useState('');
-    const [attachInvoice, setAttachInvoice] = useState(true);
-    const [attachBoletos, setAttachBoletos] = useState(true);
+    const [attachInvoice, setAttachInvoice] = useState(false);
+    const [attachBoletos, setAttachBoletos] = useState(false);
     const [sendingEmail, setSendingEmail] = useState(false);
     const [uploadingPdf, setUploadingPdf] = useState(false);
     
@@ -213,17 +213,25 @@ export default function ServiceOrderDetailPage({ params }: { params: Promise<{ i
         const tpl = tpls.find(t => t.type === type);
         if (!tpl) return;
         
-        const currentMonth = new Intl.DateTimeFormat('pt-BR', { month: 'long' }).format(new Date());
+        const now = new Date();
+        const rawMonth = new Intl.DateTimeFormat('pt-BR', { month: 'long' }).format(now);
+        const currentMonth = rawMonth.charAt(0).toUpperCase() + rawMonth.slice(1);
+        const currentYear = String(now.getFullYear());
         const cname = getUser()?.company_name || 'Nossa Empresa';
         const c_customer = transaction.customer ? transaction.customer.name : 'Cliente';
         const totalAmt = new Intl.NumberFormat('pt-BR', {style: 'currency', currency: 'BRL'}).format(transaction.negotiated_value || 0);
+        const dueDate = transaction.execution_date
+            ? new Date(transaction.execution_date + "T12:00:00").toLocaleDateString('pt-BR')
+            : 'Vencimento';
         
         const replacements: Record<string, string> = {
             '{month}': currentMonth,
+            '{year}': currentYear,
             '{description}': transaction.custom_description || transaction.service?.name || 'Serviço',
             '{company_name}': cname,
             '{customer_name}': c_customer,
             '{total_amount}': totalAmt,
+            '{due_date}': dueDate,
             '{service_id}': transaction.id?.toString() || '',
             '{status}': transaction.status || ''
         };
@@ -804,11 +812,15 @@ export default function ServiceOrderDetailPage({ params }: { params: Promise<{ i
                             
                             <div>
                                 <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">Mensagem</label>
-                                <textarea value={emailBody} onChange={e => setEmailBody(e.target.value)} rows={5} className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none text-slate-700 dark:text-slate-300 text-sm resize-y" placeholder="Escreva a mensagem..."></textarea>
+                                <textarea value={emailBody} onChange={e => setEmailBody(e.target.value)} rows={8} className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none text-slate-700 dark:text-slate-300 text-[13px] leading-relaxed resize-y" placeholder="Escreva a mensagem..."></textarea>
+                                <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-1.5 font-medium">
+                                    O link seguro criptografado do Portal da Fatura (NFS-e + Boleto) será inserido automaticamente no lugar de <code className="font-mono font-bold">{'{portal_link}'}</code> (ou ao final do e-mail) no momento do disparo.
+                                </p>
                             </div>
                             
                             <div className="bg-slate-50 dark:bg-slate-800/50 p-4 rounded-xl border border-slate-200 dark:border-slate-700">
-                                <p className="text-xs font-bold text-slate-500 uppercase mb-3">Opções de Anexos</p>
+                                <p className="text-xs font-bold text-slate-500 uppercase mb-1">Anexos PDF Opcionais</p>
+                                <p className="text-xs text-slate-500 mb-3">Desmarcados por padrão no novo formato seguro via portal (melhora a entregabilidade).</p>
                                 <div className="space-y-3">
                                     <label className="flex items-center gap-3 cursor-pointer">
                                         <input type="checkbox" checked={attachInvoice} onChange={e => setAttachInvoice(e.target.checked)} disabled={!order.invoice_pdf_url} className="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500 disabled:opacity-50" />

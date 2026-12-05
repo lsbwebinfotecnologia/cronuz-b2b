@@ -14,16 +14,39 @@ DEFAULT_TEMPLATES = [
     {
         "type": "FINANCIAL_INVOICE",
         "name": "Faturamento Padrão",
-        "subject": "Faturamento [{month}] | {description}",
-        "body_template": "Olá,\n\nInformamos que o faturamento relativo aos serviços prestados referente ao mês de\n[{month}] já está disponível.\n\nAnexamos a este e-mail os seguintes documentos:\n\nNFS-e (Nota Fiscal de Serviços Eletrônica);\nBoleto Bancário para pagamento.\n\nAgradecemos a parceria de sempre.\n\nAtenciosamente,\nFinanceiro | {company_name}",
-        "variables_schema": ["{month}", "{description}", "{company_name}", "{total_amount}", "{due_date}", "{customer_name}"]
+        "subject": "Faturamento {month}/{year} – Novo formato de envio (Mais seguro) | {company_name}",
+        "body_template": (
+            "Prezados,\n\n"
+            "Visando maior segurança, praticidade e agilidade no nosso atendimento, modernizamos a forma de envio do nosso faturamento. "
+            "A partir deste mês, não enviaremos mais os arquivos em PDF anexados diretamente no corpo do e-mail.\n\n"
+            "O faturamento relativo aos serviços prestados em {month} já está disponível e agora você pode acessá-lo diretamente através do nosso portal exclusivo, onde estão reunidos:\n\n"
+            "• NFS-e (Nota Fiscal de Serviços Eletrônica);\n"
+            "• Boleto Bancário (ou opção de pagamento) atualizado.\n\n"
+            "{portal_link}\n\n"
+            "Por que mudamos?\n"
+            "Este novo ambiente é 100% seguro, criptografado e oficial da {company_name}. A mudança foi adotada especificamente para proteger a sua empresa contra fraudes e adulterações de boletos enviadas por e-mails falsos, garantindo que você sempre baixe o documento original diretamente da nossa base.\n\n"
+            "Nota: A partir de janeiro de 2027, este será o nosso padrão definitivo de envio.\n\n"
+            "Em caso de qualquer dúvida no primeiro acesso, nossa equipe financeira está à disposição.\n\n"
+            "Agradecemos a parceria de sempre.\n\n"
+            "Atenciosamente,\n"
+            "Financeiro | {company_name}"
+        ),
+        "variables_schema": ["{month}", "{year}", "{description}", "{company_name}", "{total_amount}", "{due_date}", "{customer_name}", "{portal_link}"]
     },
     {
         "type": "FINANCIAL_LATE",
         "name": "Cobrança de Atraso",
-        "subject": "Aviso de Atraso: Faturamento [{month}] | {description}",
-        "body_template": "Olá {customer_name},\n\nConsta em nosso sistema que o boleto referente ao mês de [{month}], no valor de {total_amount}, encontra-se em aberto após a data de vencimento ({due_date}).\n\nCaso o pagamento já tenha sido realizado, por favor desconsidere este aviso.\n\nAtenciosamente,\nFinanceiro | {company_name}",
-        "variables_schema": ["{month}", "{description}", "{company_name}", "{total_amount}", "{due_date}", "{customer_name}"]
+        "subject": "Aviso de Atraso: Faturamento {month}/{year} | {description}",
+        "body_template": (
+            "Olá {customer_name},\n\n"
+            "Consta em nosso sistema que o faturamento referente ao mês de {month}/{year}, no valor de {total_amount}, encontra-se em aberto após a data de vencimento ({due_date}).\n\n"
+            "Você pode consultar os documentos atualizados (NFS-e e Boleto) diretamente em nosso portal seguro:\n\n"
+            "{portal_link}\n\n"
+            "Caso o pagamento já tenha sido realizado, por favor desconsidere este aviso.\n\n"
+            "Atenciosamente,\n"
+            "Financeiro | {company_name}"
+        ),
+        "variables_schema": ["{month}", "{year}", "{description}", "{company_name}", "{total_amount}", "{due_date}", "{customer_name}", "{portal_link}"]
     },
     {
         "type": "SERVICE_ORDER",
@@ -50,11 +73,11 @@ DEFAULT_TEMPLATES = [
 
 def ensure_default_templates(db: Session, company_id: int):
     existing = db.query(SysEmailTemplate).filter(SysEmailTemplate.company_id == company_id).all()
-    existing_types = [t.type for t in existing]
+    existing_by_type = {t.type: t for t in existing}
     
-    added = False
+    changed = False
     for tpl in DEFAULT_TEMPLATES:
-        if tpl["type"] not in existing_types:
+        if tpl["type"] not in existing_by_type:
             new_tpl = SysEmailTemplate(
                 company_id=company_id,
                 type=tpl["type"],
@@ -66,9 +89,17 @@ def ensure_default_templates(db: Session, company_id: int):
                 is_active=True
             )
             db.add(new_tpl)
-            added = True
+            changed = True
+        else:
+            # Sincroniza novas variáveis suportadas sem sobrescrever o texto customizado do seller
+            current_tpl = existing_by_type[tpl["type"]]
+            cur_vars = list(current_tpl.variables_schema or [])
+            missing_vars = [v for v in tpl["variables_schema"] if v not in cur_vars]
+            if missing_vars:
+                current_tpl.variables_schema = cur_vars + missing_vars
+                changed = True
             
-    if added:
+    if changed:
         db.commit()
 
 @router.get("", response_model=List[SysEmailTemplateSchema])
@@ -135,6 +166,7 @@ def restore_email_template(
     if default_tpl:
         template.subject = default_tpl["subject"]
         template.body_template = default_tpl["body_template"]
+        template.variables_schema = list(default_tpl["variables_schema"])
         db.commit()
         db.refresh(template)
         

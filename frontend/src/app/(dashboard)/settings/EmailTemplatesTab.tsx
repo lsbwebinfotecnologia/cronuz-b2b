@@ -138,10 +138,10 @@ function TemplateEditor({ template, onSave, onRestore, saving }: any) {
           <div>
             <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">Corpo da Mensagem</label>
             <textarea 
-              rows={6} 
+              rows={12} 
               value={body} 
               onChange={e => setBody(e.target.value)} 
-              className="w-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-sm rounded-xl px-4 py-2.5 outline-none focus:ring-2 focus:ring-[var(--color-primary-base)]/20 font-mono text-[13px]" 
+              className="w-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-[var(--color-primary-base)]/20 font-mono text-[13px] leading-relaxed" 
             />
           </div>
           <div className="flex justify-end">
@@ -158,20 +158,40 @@ function TemplateEditor({ template, onSave, onRestore, saving }: any) {
         </div>
 
         {/* Variables Panel */}
-        <div className="bg-blue-50 dark:bg-blue-900/10 border border-blue-100 dark:border-blue-900/30 rounded-xl p-4">
-          <div className="flex items-center gap-2 text-blue-700 dark:text-blue-400 font-semibold mb-2 text-sm">
+        <div className="bg-blue-50 dark:bg-blue-900/10 border border-blue-100 dark:border-blue-900/30 rounded-xl p-4 space-y-3">
+          <div className="flex items-center gap-2 text-blue-700 dark:text-blue-400 font-semibold text-sm">
             <Info className="h-4 w-4" /> Variáveis Dinâmicas
           </div>
-          <p className="text-xs text-blue-600/80 dark:text-blue-400/80 mb-3">
-            Você pode colar essas tags no texto. Elas serão substituídas automaticamente:
+          <p className="text-xs text-blue-700/80 dark:text-blue-300/80 leading-relaxed">
+            Clique em qualquer tag abaixo para copiar e colar no assunto ou no corpo da mensagem:
           </p>
           <div className="flex flex-wrap gap-2">
-            {template.variables_schema.map((v: string) => (
-              <span key={v} className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 px-2 py-1 rounded text-[11px] font-mono border border-slate-200 dark:border-slate-700 shadow-sm cursor-copy select-all">
-                {v}
-              </span>
-            ))}
+            {(template.variables_schema || []).map((v: string) => {
+              const isPortalLink = v === '{portal_link}';
+              return (
+                <button
+                  type="button"
+                  key={v}
+                  onClick={() => {
+                    navigator.clipboard?.writeText(v).then(() => toast.success(`Tag ${v} copiada!`));
+                  }}
+                  title="Clique para copiar"
+                  className={`px-2.5 py-1 rounded-lg text-xs font-mono border shadow-sm cursor-pointer transition-colors ${
+                    isPortalLink
+                      ? 'bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700 font-semibold'
+                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                  }`}
+                >
+                  {v}
+                </button>
+              );
+            })}
           </div>
+          {(template.variables_schema || []).includes('{portal_link}') && (
+            <div className="pt-2 border-t border-blue-200/70 dark:border-blue-800/40 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              <strong className="text-indigo-700 dark:text-indigo-400 font-mono">{'{portal_link}'}</strong> gera automaticamente no disparo o <strong>botão oficial + link criptografado (HTTPS)</strong> exclusivo da fatura, onde o cliente baixa a NFS-e e o Boleto com segurança (sem anexos PDF sujeitos a bloqueio).
+            </div>
+          )}
         </div>
       </div>
     </div>
