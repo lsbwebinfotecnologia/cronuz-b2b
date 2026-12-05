@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, Boolean, JSON, Numeric
+from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, Boolean, JSON, Numeric
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.db.session import Base
@@ -35,7 +35,7 @@ class CompanySettings(Base):
     horus_use_stock_location_filter = Column(Boolean, default=False, nullable=False)
     horus_use_cronuz_discount = Column(Boolean, default=False, nullable=False)  # Se True (B2B_HORUS): ignora VLR_LIQ_CLI do Horus e aplica customer.discount sobre VLR_CAPA
     
-    bookinfo_api_key = Column(String(255), nullable=True)
+    bookinfo_api_key = Column(Text, nullable=True)
     bookinfo_sync_enabled = Column(Boolean, default=False, nullable=False) # Ligar/Desligar integracao automatica
     bookinfo_purchase_auto = Column(Boolean, default=False, nullable=False) # Automacao de pedidos de compra (job scheduler)
     bookinfo_purchase_interval_minutes = Column(Integer, default=15, nullable=False) # Intervalo do job de compras em minutos (default 15)

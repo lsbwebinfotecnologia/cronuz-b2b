@@ -142,41 +142,56 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
       const integMethod = integratorId ? 'PUT' : 'POST';
       const integEndpoint = integratorId ? `/integrators/${integratorId}` : `/integrators/`;
 
-      const [integRes, settingsRes] = await Promise.all([
-        fetch(`${apiBase}${integEndpoint}`, {
-          method: integMethod,
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify(integPayload),
-        }),
-        fetch(`${apiBase}/companies/${targetCompanyId}/settings`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            bookinfo_api_key: cleanToken,
-            bookinfo_sync_enabled: formData.bookinfo_sync_enabled,
-            bookinfo_purchase_auto: formData.bookinfo_purchase_auto,
-            bookinfo_purchase_interval_minutes: formData.bookinfo_purchase_interval_minutes || 15,
-            bookinfo_notify_processing_early: formData.bookinfo_notify_processing_early,
-            bookinfo_analysis_timing: formData.bookinfo_analysis_timing,
-            bookinfo_min_stock_buffer: formData.bookinfo_min_stock_buffer,
-            bookinfo_block_consign_low_stock: formData.bookinfo_block_consign_low_stock,
-            bookinfo_consign_low_stock_threshold: formData.bookinfo_consign_low_stock_threshold,
-            bookinfo_check_existing_consign_balance: formData.bookinfo_check_existing_consign_balance,
-            bookinfo_max_consign_client_units: formData.bookinfo_max_consign_client_units,
-            bookinfo_allow_partial_fulfill: formData.bookinfo_allow_partial_fulfill,
-          }),
-        }),
-      ]);
+      // Salva primeiro o Integrator (Ambiente + Token) para evitar race condition com o sync interno de /settings
+      const integRes = await fetch(`${apiBase}${integEndpoint}`, {
+        method: integMethod,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(integPayload),
+      });
 
-      if (!settingsRes.ok) throw new Error('Falha ao salvar configurações do Bookinfo');
-      if (integRes.ok) {
-        const savedInteg = await integRes.json();
-        if (!integratorId && savedInteg?.id) setIntegratorId(savedInteg.id);
+      if (!integRes.ok) {
+        const integErr = await integRes.json().catch(() => ({}));
+        throw new Error(
+          typeof integErr?.detail === 'string'
+            ? integErr.detail
+            : 'Falha ao salvar credenciais do integrador Bookinfo'
+        );
+      }
+
+      const savedInteg = await integRes.json();
+      if (!integratorId && savedInteg?.id) setIntegratorId(savedInteg.id);
+
+      const settingsRes = await fetch(`${apiBase}/companies/${targetCompanyId}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          bookinfo_api_key: cleanToken,
+          bookinfo_sync_enabled: formData.bookinfo_sync_enabled,
+          bookinfo_purchase_auto: formData.bookinfo_purchase_auto,
+          bookinfo_purchase_interval_minutes: formData.bookinfo_purchase_interval_minutes || 15,
+          bookinfo_notify_processing_early: formData.bookinfo_notify_processing_early,
+          bookinfo_analysis_timing: formData.bookinfo_analysis_timing,
+          bookinfo_min_stock_buffer: formData.bookinfo_min_stock_buffer,
+          bookinfo_block_consign_low_stock: formData.bookinfo_block_consign_low_stock,
+          bookinfo_consign_low_stock_threshold: formData.bookinfo_consign_low_stock_threshold,
+          bookinfo_check_existing_consign_balance: formData.bookinfo_check_existing_consign_balance,
+          bookinfo_max_consign_client_units: formData.bookinfo_max_consign_client_units,
+          bookinfo_allow_partial_fulfill: formData.bookinfo_allow_partial_fulfill,
+        }),
+      });
+
+      if (!settingsRes.ok) {
+        const settingsErr = await settingsRes.json().catch(() => ({}));
+        throw new Error(
+          typeof settingsErr?.detail === 'string'
+            ? settingsErr.detail
+            : 'Falha ao salvar configurações do Bookinfo'
+        );
       }
 
       toast.success('Configurações da Bookinfo atualizadas com sucesso!');
-    } catch {
-      toast.error('Erro ao salvar as configurações.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao salvar as configurações.');
     } finally {
       setSaving(false);
     }
