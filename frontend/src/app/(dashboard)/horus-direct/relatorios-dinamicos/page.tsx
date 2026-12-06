@@ -458,9 +458,9 @@ function CashflowChart({
   if (!points.length) return null;
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-4">
+    <div className="w-full min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-4">
       {/* Cabeçalho + Seletor de Visão do Gráfico */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 min-w-0">
         <div className="flex items-center gap-2.5">
           <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-900 flex items-center justify-center shrink-0">
             <BarChart3 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
@@ -546,7 +546,7 @@ function CashflowChart({
       </div>
 
       {/* Área do Gráfico com Eixo Y e Rolagem Horizontal Responsiva */}
-      <div className="flex items-stretch gap-2">
+      <div className="flex items-stretch gap-2 w-full min-w-0">
         {/* Eixo Y */}
         <div className="hidden sm:flex flex-col justify-between h-56 pb-7 text-right pr-2 shrink-0 w-20 text-xs font-mono text-slate-500 dark:text-slate-400 select-none">
           {yTicks.map((t) => (
@@ -555,10 +555,10 @@ function CashflowChart({
         </div>
 
         {/* Barras */}
-        <div className="flex-1 overflow-x-auto pb-1">
+        <div className="flex-1 min-w-0 overflow-x-auto pb-1">
           <div
-            className="relative h-56 flex items-end gap-2 px-2 pt-2"
-            style={{ minWidth: points.length > 10 ? `${points.length * 64}px` : '100%' }}
+            className="relative h-56 flex items-end gap-1.5 px-1.5 pt-2"
+            style={{ minWidth: points.length > 10 ? `${points.length * 46}px` : '100%' }}
           >
             {/* Linhas horizontais de referência */}
             <div className="pointer-events-none absolute inset-x-0 top-2 bottom-7 flex flex-col justify-between">
@@ -581,18 +581,18 @@ function CashflowChart({
                   onMouseEnter={() => setHoveredIdx(pt.idx)}
                   onMouseLeave={() => setHoveredIdx(null)}
                   onClick={() => onSelectRow(pt.idx)}
-                  className={`relative z-10 flex-1 min-w-[52px] h-full flex flex-col items-center justify-end rounded-xl px-1 pt-1 transition-colors cursor-pointer ${
+                  className={`relative z-10 flex-1 min-w-[40px] h-full flex flex-col items-center justify-end rounded-xl px-0.5 pt-1 transition-colors cursor-pointer ${
                     isSelected
                       ? 'bg-indigo-50/80 dark:bg-indigo-950/40 ring-1 ring-indigo-300 dark:ring-indigo-700'
                       : 'hover:bg-slate-50/90 dark:hover:bg-slate-800/40'
                   }`}
                   title={`${pt.fullLabel} • A Receber: ${formatMoney(pt.aReceber)} | Recebido: ${formatMoney(pt.recebido)} | A Pagar: ${formatMoney(pt.aPagar)} | Pago: ${formatMoney(pt.pago)}`}
                 >
-                  <div className="w-full flex-1 flex items-end justify-center gap-1.5 pb-1">
+                  <div className="w-full flex-1 flex items-end justify-center gap-1 pb-1">
                     {mode === 'ambos' && (
                       <>
                         {/* Coluna Entradas (Empilhada: A Receber no topo, Recebido na base) */}
-                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                        <div className="w-3 sm:w-3.5 h-full flex flex-col justify-end">
                           {pt.aReceber > 0 && (
                             <div
                               style={{ height: `${Math.max(pct(pt.aReceber), 2)}%` }}
@@ -611,7 +611,7 @@ function CashflowChart({
                           )}
                         </div>
                         {/* Coluna Saídas (Empilhada: A Pagar no topo, Pago na base) */}
-                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                        <div className="w-3 sm:w-3.5 h-full flex flex-col justify-end">
                           {pt.aPagar > 0 && (
                             <div
                               style={{ height: `${Math.max(pct(pt.aPagar), 2)}%` }}
@@ -632,7 +632,7 @@ function CashflowChart({
 
                     {mode === 'previsto' && (
                       <>
-                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                        <div className="w-3 sm:w-3.5 h-full flex flex-col justify-end">
                           {pt.aReceber > 0 && (
                             <div
                               style={{ height: `${Math.max(pct(pt.aReceber), 2)}%` }}
@@ -640,7 +640,7 @@ function CashflowChart({
                             />
                           )}
                         </div>
-                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                        <div className="w-3 sm:w-3.5 h-full flex flex-col justify-end">
                           {pt.aPagar > 0 && (
                             <div
                               style={{ height: `${Math.max(pct(pt.aPagar), 2)}%` }}
@@ -653,7 +653,7 @@ function CashflowChart({
 
                     {mode === 'realizado' && (
                       <>
-                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                        <div className="w-3 sm:w-3.5 h-full flex flex-col justify-end">
                           {pt.recebido > 0 && (
                             <div
                               style={{ height: `${Math.max(pct(pt.recebido), 2)}%` }}
@@ -661,7 +661,7 @@ function CashflowChart({
                             />
                           )}
                         </div>
-                        <div className="w-3.5 sm:w-4 h-full flex flex-col justify-end">
+                        <div className="w-3 sm:w-3.5 h-full flex flex-col justify-end">
                           {pt.pago > 0 && (
                             <div
                               style={{ height: `${Math.max(pct(pt.pago), 2)}%` }}
@@ -1578,9 +1578,9 @@ export default function HorusRelatoriosDinamicosPage() {
       : 0;
 
   return (
-    <div className="p-3 md:p-6 space-y-4 max-w-[1600px] mx-auto">
+    <div className="space-y-4 w-full min-w-0 max-w-full">
       {/* ── BARRA DE COMANDO ÚNICA (SEM BOTÕES DUPLICADOS) ─────────────────── */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm">
+      <div className="w-full min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-900 flex items-center justify-center shrink-0">
@@ -2679,7 +2679,7 @@ export default function HorusRelatoriosDinamicosPage() {
       {/* ETAPA 3 — PLANILHA RESULTADO                                        */}
       {/* ════════════════════════════════════════════════════════════════════ */}
       {activeTab === 3 && (
-        <div className="space-y-4">
+        <div className="space-y-4 w-full min-w-0 max-w-full">
           {executeError && (
             <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/30 p-4 flex items-start gap-3 text-[13px] text-rose-800 dark:text-rose-200">
               <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
@@ -2705,7 +2705,7 @@ export default function HorusRelatoriosDinamicosPage() {
           {result && (
             <>
               {/* KPIs Dinâmicos do Domínio */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 w-full min-w-0">
                 {result.kpi_cards.map((kpi, idx) => {
                   const isCashflow = result.spec.dataset_id === 'fluxo_caixa';
                   const valueColorClass = isCashflow
@@ -2724,10 +2724,10 @@ export default function HorusRelatoriosDinamicosPage() {
                   return (
                     <div
                       key={`${kpi.title}-${idx}`}
-                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4"
+                      className="min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4"
                     >
-                      <p className="text-xs font-semibold text-slate-500 uppercase">{kpi.title}</p>
-                      <p className={`text-lg font-bold font-mono mt-1 ${valueColorClass}`}>
+                      <p className="text-xs font-semibold text-slate-500 uppercase truncate">{kpi.title}</p>
+                      <p className={`text-base sm:text-lg font-bold font-mono mt-1 truncate ${valueColorClass}`}>
                         {formatMetric(kpi.value, kpi.type)}
                       </p>
                       {kpi.sub_label && (
@@ -2797,7 +2797,7 @@ export default function HorusRelatoriosDinamicosPage() {
               )}
 
               {/* Grade Estilo Excel */}
-              <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
+              <div className="w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
                 <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800">
                   <thead className="bg-slate-50 dark:bg-slate-950 sticky top-0 z-10">
                     <tr>
