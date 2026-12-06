@@ -698,69 +698,77 @@ export default function FinancialTransactionDetailsPage({ params }: { params: an
             )}
 
             {showEmailModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-                    <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-                        <div className="flex items-center justify-between p-5 border-b border-slate-100 dark:border-slate-800 bg-indigo-50/50 dark:bg-indigo-900/10">
-                            <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm">
+                    <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden border border-slate-200 dark:border-slate-800 animate-in fade-in zoom-in-95 duration-200">
+                        <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800 bg-indigo-50/50 dark:bg-indigo-900/10">
+                            <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                                 <Mail className="w-5 h-5 text-indigo-600 dark:text-indigo-400"/>
-                                Enviar para Cliente
+                                Enviar E-mail para Cliente
                             </h3>
-                            <button onClick={()=>setShowEmailModal(false)} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300">
+                            <button onClick={()=>setShowEmailModal(false)} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:text-slate-300 dark:hover:bg-slate-800 transition">
                                 <X className="w-5 h-5"/>
                             </button>
                         </div>
-                        <div className="p-5 space-y-4">
-                            <div>
-                                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Para (E-mails separados por vírgula)</label>
-                                <input type="text" value={toEmails} onChange={e=>setToEmails(e.target.value)} placeholder="cliente@email.com, financeiro@email.com" className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-indigo-600/20" />
+
+                        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                                <div className="md:col-span-7">
+                                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Para (E-mails separados por vírgula)</label>
+                                    <input type="text" value={toEmails} onChange={e=>setToEmails(e.target.value)} placeholder="cliente@email.com, financeiro@email.com" className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-[13px] rounded-xl px-3.5 py-2.5 outline-none focus:ring-2 focus:ring-indigo-600/20" />
+                                </div>
+                                <div className="md:col-span-5">
+                                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Modelo da Mensagem (Template)</label>
+                                    <select 
+                                        value={selectedTemplateType} 
+                                        onChange={e => applyTemplate(templates, e.target.value, trans)}
+                                        className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-[13px] rounded-xl px-3.5 py-2.5 outline-none focus:ring-2 focus:ring-indigo-600/20"
+                                    >
+                                        <option value="FINANCIAL_INVOICE">Faturamento Padrão</option>
+                                        <option value="FINANCIAL_LATE">Cobrança de Atraso</option>
+                                    </select>
+                                </div>
                             </div>
+
                             <div>
-                                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Modelo da Mensagem (Template)</label>
-                                <select 
-                                    value={selectedTemplateType} 
-                                    onChange={e => applyTemplate(templates, e.target.value, trans)}
-                                    className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-indigo-600/20 mb-3"
-                                >
-                                    <option value="FINANCIAL_INVOICE">Faturamento Padrão</option>
-                                    <option value="FINANCIAL_LATE">Cobrança de Atraso</option>
-                                </select>
+                                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Assunto</label>
+                                <input type="text" value={emailSubject} onChange={e=>setEmailSubject(e.target.value)} className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-[13px] rounded-xl px-3.5 py-2.5 outline-none focus:ring-2 focus:ring-indigo-600/20" />
                             </div>
+
                             <div>
-                                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Assunto</label>
-                                <input type="text" value={emailSubject} onChange={e=>setEmailSubject(e.target.value)} className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-indigo-600/20" />
-                            </div>
-                            <div>
-                                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Mensagem</label>
-                                <textarea value={emailBody} onChange={e=>setEmailBody(e.target.value)} rows={8} className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-[13px] leading-relaxed rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-indigo-600/20" placeholder="Escreva a mensagem do faturamento..." />
+                                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Mensagem</label>
+                                <textarea value={emailBody} onChange={e=>setEmailBody(e.target.value)} rows={7} className="w-full border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-[13px] leading-relaxed rounded-xl px-3.5 py-2.5 outline-none focus:ring-2 focus:ring-indigo-600/20 resize-y" placeholder="Escreva a mensagem do faturamento..." />
                                 <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-1.5 font-medium">
                                     O link seguro criptografado do Portal da Fatura (NFS-e + Boleto) será inserido automaticamente no lugar de <code className="font-mono font-bold">{'{portal_link}'}</code> (ou ao final do e-mail) no momento do disparo.
                                 </p>
                             </div>
                             
-                            <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-                                <p className="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">Anexos PDF Opcionais</p>
-                                <p className="text-xs text-slate-500 mb-3">Desmarcados por padrão no novo formato seguro via portal (melhora a entregabilidade e evita bloqueio anti-spam).</p>
-                                <div className="space-y-3">
-                                    <label className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
-                                        <input type="checkbox" checked={attachInvoice} onChange={e=>setAttachInvoice(e.target.checked)} className="w-5 h-5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600" />
+                            <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-2.5">
+                                    <p className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wide">Anexos PDF Opcionais</p>
+                                    <p className="text-xs text-slate-500">Desmarcados por padrão no novo formato seguro via portal.</p>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
+                                        <input type="checkbox" checked={attachInvoice} onChange={e=>setAttachInvoice(e.target.checked)} className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 shrink-0" />
                                         <div>
-                                            <p className="font-semibold text-slate-900 dark:text-white text-sm">Nota Fiscal de Serviço (NFS-e)</p>
-                                            <p className="text-xs text-slate-500">Se o PDF da NFS-e estiver anexado no sistema, será enviado.</p>
+                                            <p className="font-semibold text-slate-900 dark:text-white text-[13px] leading-tight">Nota Fiscal de Serviço (NFS-e)</p>
+                                            <p className="text-xs text-slate-500 mt-0.5">Anexa o PDF da NFS-e se disponível.</p>
                                         </div>
                                     </label>
-                                    <label className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
-                                        <input type="checkbox" checked={attachBoletos} onChange={e=>setAttachBoletos(e.target.checked)} className="w-5 h-5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600" />
+                                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
+                                        <input type="checkbox" checked={attachBoletos} onChange={e=>setAttachBoletos(e.target.checked)} className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 shrink-0" />
                                         <div>
-                                            <p className="font-semibold text-slate-900 dark:text-white text-sm">Boletos Bancários</p>
-                                            <p className="text-xs text-slate-500">Baixa e envia todos os PDFs dos boletos já emitidos pelo Inter.</p>
+                                            <p className="font-semibold text-slate-900 dark:text-white text-[13px] leading-tight">Boletos Bancários</p>
+                                            <p className="text-xs text-slate-500 mt-0.5">Anexa os PDFs dos boletos emitidos.</p>
                                         </div>
                                     </label>
                                 </div>
                             </div>
                         </div>
-                        <div className="p-5 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-3 bg-slate-50 dark:bg-slate-900/50">
-                            <button onClick={()=>setShowEmailModal(false)} className="px-5 py-2.5 rounded-xl font-bold text-sm text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 transition">Cancelar</button>
-                            <button onClick={handleSendEmail} disabled={sendingEmail || !toEmails} className="px-6 py-2.5 rounded-xl font-bold text-sm bg-indigo-600 text-white hover:bg-indigo-700 transition disabled:opacity-50 flex items-center gap-2">
+
+                        <div className="shrink-0 px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-3 bg-slate-50 dark:bg-slate-900/70">
+                            <button onClick={()=>setShowEmailModal(false)} className="px-5 py-2.5 rounded-xl font-semibold text-sm text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 transition">Cancelar</button>
+                            <button onClick={handleSendEmail} disabled={sendingEmail || !toEmails} className="px-6 py-2.5 rounded-xl font-bold text-sm bg-indigo-600 text-white hover:bg-indigo-700 transition disabled:opacity-50 flex items-center gap-2 shadow-sm">
                                 {sendingEmail ? <div className="w-4 h-4 rounded-full border-2 border-white border-b-transparent animate-spin"></div> : <Mail className="w-4 h-4"/>}
                                 {sendingEmail ? 'Enviando...' : 'Disparar E-mail'}
                             </button>
