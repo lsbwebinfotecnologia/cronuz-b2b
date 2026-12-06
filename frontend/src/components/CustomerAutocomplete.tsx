@@ -1,9 +1,10 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { Search, ChevronDown, Check, X, Loader2, RefreshCw } from 'lucide-react';
+import { Search, ChevronDown, Check, X, Loader2, RefreshCw, Plus, Pencil } from 'lucide-react';
 import { getToken } from '@/lib/auth';
 import { toast } from 'sonner';
+import QuickCustomerModal, { QuickCustomerRole, QuickCustomerRecord } from '@/components/QuickCustomerModal';
 
 interface Customer {
   id: number;
@@ -22,6 +23,9 @@ interface CustomerAutocompleteProps {
   placeholder?: string;
   compact?: boolean;
   enableHorusGuidSync?: boolean;
+  enableQuickCreate?: boolean;
+  enableQuickEdit?: boolean;
+  defaultQuickRole?: QuickCustomerRole;
   onCustomerUpdated?: (customer: Customer) => void;
 }
 
@@ -33,6 +37,9 @@ export default function CustomerAutocomplete({
   placeholder = "Buscar cliente...",
   compact = false,
   enableHorusGuidSync = false,
+  enableQuickCreate = false,
+  enableQuickEdit = false,
+  defaultQuickRole = 'cliente',
   onCustomerUpdated,
 }: CustomerAutocompleteProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -42,6 +49,9 @@ export default function CustomerAutocomplete({
   const [isLoading, setIsLoading] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [syncingCustomerId, setSyncingCustomerId] = useState<number | null>(null);
+  const [quickModalOpen, setQuickModalOpen] = useState(false);
+  const [quickModalMode, setQuickModalMode] = useState<'create' | 'edit'>('create');
+  const [quickInitialName, setQuickInitialName] = useState('');
   
   const wrapperRef = useRef<HTMLDivElement>(null);
 
@@ -184,42 +194,103 @@ export default function CustomerAutocomplete({
     }
   };
 
+  const handleOpenQuickCreate = (e: React.MouseEvent, prefill = '') => {
+    e.stopPropagation();
+    setQuickModalMode('create');
+    setQuickInitialName(prefill);
+    setIsOpen(false);
+    setQuickModalOpen(true);
+  };
+
+  const handleOpenQuickEdit = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!selectedCustomer?.id) return;
+    setQuickModalMode('edit');
+    setQuickInitialName('');
+    setIsOpen(false);
+    setQuickModalOpen(true);
+  };
+
+  const handleQuickSaved = (saved: QuickCustomerRecord) => {
+    const normalized: Customer = {
+      ...saved,
+      id: saved.id,
+      name: saved.name,
+      document: saved.document || undefined,
+      corporate_name: saved.corporate_name || undefined,
+    };
+    setSelectedCustomer(normalized);
+    setOptions((prev) => {
+      const exists = prev.some((opt) => opt.id === normalized.id);
+      return exists
+        ? prev.map((opt) => (opt.id === normalized.id ? normalized : opt))
+        : [normalized, ...prev];
+    });
+    setSearchTerm('');
+    onChange(normalized.id.toString(), normalized);
+    onCustomerUpdated?.(normalized);
+  };
+
   return (
     <div className={`relative ${className}`} ref={wrapperRef}>
       {/* Hidden input for HTML5 required validation */}
       <input type="text" required={required} value={value} onChange={() => {}} className="absolute opacity-0 w-0 h-0" tabIndex={-1} />
 
-      <div 
-        className={`w-full ${compact ? 'h-9 px-3 py-1.5 text-xs' : 'px-4 py-3 text-sm'} flex items-center justify-between cursor-pointer border rounded-xl transition-colors shadow-xs overflow-hidden
-          ${isOpen 
-            ? 'border-[var(--color-primary-base)] ring-2 ring-[var(--color-primary-base)]/20 bg-white dark:bg-slate-950' 
-            : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700'
-          }`}
-        onClick={() => setIsOpen(!isOpen)}
-      >
-        <div className="flex-1 min-w-0 truncate">
-          {selectedCustomer ? (
-            <span className="text-slate-900 dark:text-white font-medium truncate block">
-              {selectedCustomer.horus_cod_cli || selectedCustomer.horus_cod_fornecedor || selectedCustomer.id} - {selectedCustomer.name}
-              {selectedCustomer.corporate_name && selectedCustomer.corporate_name !== selectedCustomer.name && ` (${selectedCustomer.corporate_name})`}
-            </span>
-          ) : (
-            <span className="text-slate-500 dark:text-slate-400 truncate block">{placeholder}</span>
-          )}
+      <div className="flex items-center gap-1.5">
+        <div 
+          className={`flex-1 min-w-0 ${compact ? 'h-9 px-3 py-1.5 text-xs' : 'px-3.5 py-2.5 text-sm'} flex items-center justify-between cursor-pointer border rounded-xl transition-colors shadow-xs overflow-hidden
+            ${isOpen 
+              ? 'border-[var(--color-primary-base)] ring-2 ring-[var(--color-primary-base)]/20 bg-white dark:bg-slate-950' 
+              : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700'
+            }`}
+          onClick={() => setIsOpen(!isOpen)}
+        >
+          <div className="flex-1 min-w-0 truncate">
+            {selectedCustomer ? (
+              <span className="text-slate-900 dark:text-white font-medium truncate block">
+                {selectedCustomer.horus_cod_cli || selectedCustomer.horus_cod_fornecedor || selectedCustomer.id} - {selectedCustomer.name}
+                {selectedCustomer.corporate_name && selectedCustomer.corporate_name !== selectedCustomer.name && ` (${selectedCustomer.corporate_name})`}
+              </span>
+            ) : (
+              <span className="text-slate-500 dark:text-slate-400 truncate block">{placeholder}</span>
+            )}
+          </div>
+          
+          <div className="flex items-center gap-1 ml-2 shrink-0">
+            {enableQuickEdit && selectedCustomer && (
+              <button
+                type="button"
+                onClick={handleOpenQuickEdit}
+                title="Editar dados básicos da empresa"
+                className="p-1 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 rounded-lg transition-colors text-indigo-600 dark:text-indigo-400"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {selectedCustomer && (
+              <button 
+                type="button" 
+                onClick={handleClear}
+                title="Limpar seleção"
+                className="p-1 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+            <ChevronDown className={`w-4 h-4 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+          </div>
         </div>
-        
-        <div className="flex items-center gap-1.5 ml-2 shrink-0">
-          {selectedCustomer && (
-            <button 
-              type="button" 
-              onClick={handleClear}
-              className="p-1 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-full transition-colors text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-          <ChevronDown className={`w-4 h-4 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
-        </div>
+
+        {enableQuickCreate && (
+          <button
+            type="button"
+            onClick={(e) => handleOpenQuickCreate(e, searchTerm)}
+            title="Cadastro rápido de Cliente / Fornecedor"
+            className={`${compact ? 'h-9 px-2.5' : 'h-[42px] px-3'} shrink-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-[var(--color-primary-base)] hover:text-[var(--color-primary-base)] hover:bg-[var(--color-primary-base)]/5 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center shadow-xs`}
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {isOpen && (
@@ -302,12 +373,36 @@ export default function CustomerAutocomplete({
                 })}
               </ul>
             ) : (
-              <div className="p-4 text-center text-sm text-slate-500 dark:text-slate-400">
-                Nenhum cliente encontrado.
+              <div className="p-4 text-center space-y-2.5">
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  Nenhum cliente/fornecedor encontrado.
+                </p>
+                {enableQuickCreate && (
+                  <button
+                    type="button"
+                    onClick={(e) => handleOpenQuickCreate(e, searchTerm)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--color-primary-base)]/10 hover:bg-[var(--color-primary-base)] text-[var(--color-primary-base)] hover:text-white text-[13px] font-semibold transition-colors"
+                  >
+                    <Plus className="w-4 h-4" />
+                    {searchTerm.trim() ? `Cadastrar "${searchTerm.trim()}"` : 'Cadastrar novo Cliente / Fornecedor'}
+                  </button>
+                )}
               </div>
             )}
           </div>
         </div>
+      )}
+
+      {(enableQuickCreate || enableQuickEdit) && (
+        <QuickCustomerModal
+          isOpen={quickModalOpen}
+          mode={quickModalMode}
+          customerId={quickModalMode === 'edit' ? selectedCustomer?.id : null}
+          initialName={quickInitialName}
+          defaultRole={defaultQuickRole}
+          onClose={() => setQuickModalOpen(false)}
+          onSaved={handleQuickSaved}
+        />
       )}
     </div>
   );

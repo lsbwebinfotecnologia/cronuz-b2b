@@ -1266,6 +1266,10 @@ export default function FinancialPage() {
                                                     order_id: ''
                                                 });
                                             }}
+                                            placeholder="Buscar cliente ou fornecedor..."
+                                            enableQuickCreate
+                                            enableQuickEdit
+                                            defaultQuickRole={formData.type === 'PAYABLE' ? 'fornecedor' : 'cliente'}
                                             required
                                         />
                                     </div>

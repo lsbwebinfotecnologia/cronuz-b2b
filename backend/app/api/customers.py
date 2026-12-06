@@ -52,7 +52,9 @@ def create_customer(
 
     # Sanitize document input to digits only for uniqueness check
     import re
-    clean_doc = re.sub(r'\D', '', customer.document)
+    clean_doc = re.sub(r'\D', '', customer.document or '')
+    if not clean_doc:
+        raise HTTPException(status_code=400, detail="CPF/CNPJ é obrigatório.")
     
     # Check if document already exists for this company
     from sqlalchemy import func

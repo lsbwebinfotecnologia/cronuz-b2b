@@ -92,6 +92,8 @@ class CustomerBase(BaseModel):
     nfse_notes: Optional[str] = None
     billing_emails: Optional[str] = None
     default_group_id: Optional[int] = None
+    is_cliente: Optional[bool] = True
+    is_fornecedor: Optional[bool] = False
     horus_cod_cli: Optional[int] = None
     horus_cod_fornecedor: Optional[int] = None
 
@@ -120,6 +122,8 @@ class CustomerUpdate(BaseModel):
     nfse_notes: Optional[str] = None
     billing_emails: Optional[str] = None
     default_group_id: Optional[int] = None
+    is_cliente: Optional[bool] = None
+    is_fornecedor: Optional[bool] = None
     horus_cod_cli: Optional[int] = None
     horus_cod_fornecedor: Optional[int] = None
 
