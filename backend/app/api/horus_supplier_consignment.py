@@ -352,10 +352,13 @@ class MassiveSurveyRequest(BaseModel):
     date_to: Optional[str] = None
     # Filtros opcionais de busca (iguais ao Horus PRelAcertoConsgCompra)
     cod_fornecedor: Optional[int] = None
+    # Lista opcional de códigos de fornecedores para levantamento massivo em lotes (evita timeout e trava)
+    cod_fornecedores: Optional[List[int]] = None
     cod_editora: Optional[int] = None
     cod_ctr: Optional[int] = None
-    status_filter: str = "AB"  # 'B' (EM BALANÇO) | 'A' (ABERTO) | 'AB' (ATIVOS A+B)
+    status_filter: str = "B"  # 'B' (EM BALANÇO — padrão) | 'A' (ABERTO) | 'AB' (ATIVOS A+B)
     omit_completed_items: bool = True  # Omitir itens com acertos concluídos (SCF = 0)
+    include_qv: bool = True  # Calcular QV (vendas no período); pode ser desligado no massivo turbo para 5x mais velocidade
     search: Optional[str] = None
     only_with_spa: bool = True
     # Estratégia para itens compartilhados em 2+ fornecedores (SGC > SCF):
@@ -367,7 +370,7 @@ class MassiveSurveyRequest(BaseModel):
 class FilterOptionsRequest(BaseModel):
     company_id: Optional[int] = None
     contract_branches: List[Tuple[int, int]] = Field(default_factory=list)
-    status_filter: str = "AB"
+    status_filter: str = "B"  # Padrão: somente fornecedores com contratos EM BALANÇO ('B') com saldo em aberto
 
 
 class SupplierItemsRequest(MassiveSurveyRequest):
@@ -512,10 +515,12 @@ def _run_spa_engine(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     cod_fornecedor_filter: Optional[int] = None,
+    cod_fornecedores_filter: Optional[List[int]] = None,
     cod_editora_filter: Optional[int] = None,
     cod_ctr_filter: Optional[int] = None,
-    status_filter: str = "AB",
+    status_filter: str = "B",
     omit_completed_items: bool = True,
+    include_qv: bool = True,
     multi_supplier_strategy: str = "FIFO_OLDEST_CONTRACT",
     include_location_breakdown: bool = False,
 ) -> Dict[str, Any]:
@@ -535,6 +540,10 @@ def _run_spa_engine(
     if cod_fornecedor_filter:
         extra_filters.append("C.COD_FORNECEDOR = %s")
         q_params.append(int(cod_fornecedor_filter))
+    elif cod_fornecedores_filter:
+        clean_forns = sorted({int(x) for x in cod_fornecedores_filter if int(x) > 0})
+        if clean_forns:
+            extra_filters.append(f"C.COD_FORNECEDOR IN ({', '.join(str(x) for x in clean_forns)})")
     if cod_editora_filter:
         extra_filters.append("IE.COD_EDITORA = %s")
         q_params.append(int(cod_editora_filter))
@@ -542,7 +551,7 @@ def _run_spa_engine(
         extra_filters.append("C.COD_CTR = %s")
         q_params.append(int(cod_ctr_filter))
 
-    st_up = (status_filter or "AB").strip().upper()
+    st_up = (status_filter or "B").strip().upper()
     if st_up == "B":
         status_sql = "RTRIM(LTRIM(ISNULL(C.STA_CTR, ''))) = 'B'"
     elif st_up == "A":
@@ -876,7 +885,9 @@ def _run_spa_engine(
     qv_fixed_map: Dict[int, int] = {}
     qv_daily_map: Dict[int, List[Tuple[date, int]]] = {}
 
-    if mode_up in ("CUSTOM", "DAYS") and fixed_dt_from:
+    if not include_qv:
+        pass
+    elif mode_up in ("CUSTOM", "DAYS") and fixed_dt_from:
         dt_from_str = fixed_dt_from.strftime("%Y-%m-%d 00:00:00")
         dt_to_str = (fixed_dt_to + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
         for chunk in _chunked(item_ids, 800):
@@ -1254,8 +1265,8 @@ def get_consignment_filter_options(
     current_user: Any = Depends(get_current_user),
 ):
     """
-    Popula rapidamente os combos da tela (Fornecedores com contrato ativo, Contratos por fornecedor e Editoras)
-    para a(s) filial(is) selecionada(s).
+    Popula rapidamente os combos da tela (somente Fornecedores com contratos EM BALANÇO e saldo aberto,
+    seus respectivos Contratos e Editoras) para a(s) filial(is) selecionada(s).
     """
     cid, is_master = _resolve_company_id(current_user, payload.company_id)
     _assert_feature_access(db, cid, is_master)
@@ -1263,37 +1274,80 @@ def get_consignment_filter_options(
     contract_pairs, _ = _resolve_effective_scopes(db, cid, payload.contract_branches, [])
     where_pairs = _format_pair_where(contract_pairs, "C")
 
-    st_up = (payload.status_filter or "AB").strip().upper()
-    if st_up == "B":
-        status_sql = "RTRIM(LTRIM(ISNULL(C.STA_CTR, ''))) = 'B'"
-    elif st_up == "A":
+    st_up = (payload.status_filter or "B").strip().upper()
+    if st_up == "A":
         status_sql = "RTRIM(LTRIM(ISNULL(C.STA_CTR, ''))) = 'A'"
+    elif st_up == "AB":
+        status_sql = "RTRIM(LTRIM(ISNULL(C.STA_CTR, ''))) IN ('A', 'B')"
     else:
-        status_sql = "RTRIM(LTRIM(ISNULL(C.STA_CTR, ''))) <> 'E'"
+        # Padrão seguro e oficial: SOMENTE contratos EM BALANÇO ('B')
+        status_sql = "RTRIM(LTRIM(ISNULL(C.STA_CTR, ''))) = 'B'"
 
     try:
         sql_client = HorusSQLClient(db, cid)
         ctr_rows = sql_client.query(
             f"""
+            WITH CTR_OPEN AS (
+                SELECT
+                    C.COD_EMPRESA,
+                    C.COD_FILIAL,
+                    C.COD_CTR,
+                    RTRIM(LTRIM(ISNULL(C.STA_CTR, 'B'))) AS STA_CTR,
+                    C.DAT_CTR,
+                    C.COD_FORNECEDOR,
+                    C.COD_GRP_FORNECEDOR,
+                    COUNT(I.COD_ITEM) AS QTD_ITENS_ABERTOS,
+                    SUM(
+                        CASE
+                            WHEN (ISNULL(I.QTD_ATENDIDA, 0) - ISNULL(I.QTD_VENDIDA, 0) - ISNULL(I.QTD_DEVOLVIDA, 0)) > 0
+                            THEN (ISNULL(I.QTD_ATENDIDA, 0) - ISNULL(I.QTD_VENDIDA, 0) - ISNULL(I.QTD_DEVOLVIDA, 0))
+                            ELSE 0
+                        END
+                    ) AS SALDO_SCF_TOTAL
+                FROM CONTRATO C WITH (NOLOCK)
+                INNER JOIN ITENS_CONTRATO I WITH (NOLOCK)
+                    ON I.COD_EMPRESA = C.COD_EMPRESA
+                   AND I.COD_FILIAL = C.COD_FILIAL
+                   AND I.COD_CTR = C.COD_CTR
+                WHERE {where_pairs}
+                  AND C.STA_TIPO_CONTRATO = 'C'
+                  AND {status_sql}
+                  AND C.COD_FORNECEDOR IS NOT NULL
+                  AND (
+                      (ISNULL(I.QTD_ATENDIDA, 0) - ISNULL(I.QTD_VENDIDA, 0) - ISNULL(I.QTD_DEVOLVIDA, 0)) > 0
+                      OR ISNULL(I.QTD_GRAV_VENDA, 0) > 0
+                      OR ISNULL(I.QTD_VENDIDA, 0) <> ISNULL(I.qtd_faturada, 0)
+                  )
+                GROUP BY
+                    C.COD_EMPRESA,
+                    C.COD_FILIAL,
+                    C.COD_CTR,
+                    C.STA_CTR,
+                    C.DAT_CTR,
+                    C.COD_FORNECEDOR,
+                    C.COD_GRP_FORNECEDOR
+            )
             SELECT
-                C.COD_EMPRESA,
-                C.COD_FILIAL,
-                C.COD_CTR,
-                RTRIM(LTRIM(ISNULL(C.STA_CTR, 'B'))) AS STA_CTR,
-                C.DAT_CTR,
-                C.COD_FORNECEDOR,
-                CAST(RTRIM(LTRIM(ISNULL(F.NOM_FORNECEDOR, F.NOM_FANTASIA))) AS NVARCHAR(250)) AS NOM_FORNECEDOR
-            FROM CONTRATO C WITH (NOLOCK)
-            LEFT JOIN FORNECEDORES_GERAL F WITH (NOLOCK)
-                ON F.COD_EMPRESA = C.COD_EMPRESA
-               AND F.COD_FILIAL = C.COD_FILIAL
-               AND F.COD_FORNECEDOR = C.COD_FORNECEDOR
-               AND (C.COD_GRP_FORNECEDOR IS NULL OR F.COD_GRP_FORNECEDOR = C.COD_GRP_FORNECEDOR)
-            WHERE {where_pairs}
-              AND C.STA_TIPO_CONTRATO = 'C'
-              AND {status_sql}
-              AND C.COD_FORNECEDOR IS NOT NULL
-            ORDER BY NOM_FORNECEDOR ASC, C.COD_CTR DESC
+                O.COD_EMPRESA,
+                O.COD_FILIAL,
+                O.COD_CTR,
+                O.STA_CTR,
+                O.DAT_CTR,
+                O.COD_FORNECEDOR,
+                O.QTD_ITENS_ABERTOS,
+                O.SALDO_SCF_TOTAL,
+                F.NOM_FORNECEDOR
+            FROM CTR_OPEN O
+            OUTER APPLY (
+                SELECT TOP 1
+                    CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, FG.NOM_FANTASIA))) AS NVARCHAR(250)) AS NOM_FORNECEDOR
+                FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+                WHERE FG.COD_EMPRESA = O.COD_EMPRESA
+                  AND FG.COD_FILIAL = O.COD_FILIAL
+                  AND FG.COD_FORNECEDOR = O.COD_FORNECEDOR
+                  AND (O.COD_GRP_FORNECEDOR IS NULL OR FG.COD_GRP_FORNECEDOR = O.COD_GRP_FORNECEDOR)
+            ) F
+            ORDER BY F.NOM_FORNECEDOR ASC, O.COD_CTR DESC
             """,
             max_rows=5000,
         )
@@ -1331,6 +1385,8 @@ def get_consignment_filter_options(
         fil = _parse_int(r.get("COD_FILIAL"))
         ctr = _parse_int(r.get("COD_CTR"))
         forn = _parse_int(r.get("COD_FORNECEDOR"))
+        qtd_it = _parse_int(r.get("QTD_ITENS_ABERTOS"))
+        scf_tot = _parse_int(r.get("SALDO_SCF_TOTAL"))
         if forn <= 0 or (emp, fil, ctr) in seen_ctr:
             continue
         seen_ctr.add((emp, fil, ctr))
@@ -1339,8 +1395,13 @@ def get_consignment_filter_options(
             sup_map[forn] = {
                 "cod_fornecedor": forn,
                 "nom_fornecedor": nom,
+                "qtd_itens_abertos": 0,
+                "saldo_scf_total": 0,
+                "last_settlement_date": None,
                 "contracts": [],
             }
+        sup_map[forn]["qtd_itens_abertos"] += qtd_it
+        sup_map[forn]["saldo_scf_total"] += scf_tot
         dat = r.get("DAT_CTR")
         sup_map[forn]["contracts"].append({
             "cod_empresa": emp,
@@ -1348,7 +1409,76 @@ def get_consignment_filter_options(
             "cod_ctr": ctr,
             "sta_ctr": _clean_str(r.get("STA_CTR")) or "B",
             "dat_ctr": dat.isoformat()[:10] if isinstance(dat, (datetime, date)) else None,
+            "qtd_itens_abertos": qtd_it,
+            "saldo_scf_total": scf_tot,
         })
+
+    # Buscar data do último acerto por fornecedor (NF_ENTRADA ECOMPRA de acerto + PEDIDOS_COMPRA COMPRA_CONSIG IN ('P','F'))
+    forn_ids = sorted(sup_map.keys())
+    if forn_ids:
+        last_by_forn: Dict[int, date] = {}
+        where_n_pairs = _format_pair_where(contract_pairs, "N")
+        where_p_pairs = _format_pair_where(contract_pairs, "P")
+        for chunk in _chunked(forn_ids, 500):
+            forn_in = ", ".join(str(x) for x in chunk)
+            try:
+                nf_rows = sql_client.query(
+                    f"""
+                    SELECT
+                        N.COD_FORNECEDOR,
+                        MAX(COALESCE(N.DAT_RECEPCAO_NF, N.DAT_EMISSAO_NF)) AS LAST_DT
+                    FROM NF_ENTRADA N WITH (NOLOCK)
+                    INNER JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+                        ON PF.COD_EMPRESA = N.COD_EMPRESA
+                       AND PF.COD_FILIAL = N.COD_FILIAL
+                       AND PF.COD_PARAM_FISCAL = N.COD_PARAM_FISCAL
+                    LEFT JOIN TPO_MOVIMENTACAO TM WITH (NOLOCK)
+                        ON TM.COD_MOVTO = PF.COD_MOVTO
+                    WHERE {where_n_pairs}
+                      AND N.COD_FORNECEDOR IN ({forn_in})
+                      AND ISNULL(N.SIT_NF, '') = 'FE'
+                      AND RTRIM(LTRIM(ISNULL(PF.IDENTIFICADOR, ''))) = 'ECOMPRA'
+                      AND (ISNULL(N.COD_CTR, 0) > 0 OR ISNULL(TM.MOV_ESTOQUE, 'S') = 'N')
+                    GROUP BY N.COD_FORNECEDOR
+                    """,
+                    max_rows=5000,
+                )
+                for lr in nf_rows:
+                    f_id = _parse_int(lr.get("COD_FORNECEDOR"))
+                    dt = lr.get("LAST_DT")
+                    dt_d = dt.date() if isinstance(dt, datetime) else (dt if isinstance(dt, date) else None)
+                    if f_id > 0 and dt_d and (f_id not in last_by_forn or dt_d > last_by_forn[f_id]):
+                        last_by_forn[f_id] = dt_d
+            except Exception as e_nf:
+                log.warning("[HorusSupplierConsign] Aviso ao buscar ultimo acerto (NF_ENTRADA) no combo: %s", e_nf)
+
+            try:
+                pc_rows = sql_client.query(
+                    f"""
+                    SELECT
+                        P.COD_FORNECEDOR,
+                        MAX(P.DAT_PEDIDO) AS LAST_DT
+                    FROM PEDIDOS_COMPRA P WITH (NOLOCK)
+                    WHERE {where_p_pairs}
+                      AND P.COD_FORNECEDOR IN ({forn_in})
+                      AND P.COMPRA_CONSIG IN ('P', 'F')
+                      AND ISNULL(P.STATUS_PEDIDO_COMPRA, '') <> 'CA'
+                    GROUP BY P.COD_FORNECEDOR
+                    """,
+                    max_rows=5000,
+                )
+                for lr in pc_rows:
+                    f_id = _parse_int(lr.get("COD_FORNECEDOR"))
+                    dt = lr.get("LAST_DT")
+                    dt_d = dt.date() if isinstance(dt, datetime) else (dt if isinstance(dt, date) else None)
+                    if f_id > 0 and dt_d and (f_id not in last_by_forn or dt_d > last_by_forn[f_id]):
+                        last_by_forn[f_id] = dt_d
+            except Exception as e_pc:
+                log.warning("[HorusSupplierConsign] Aviso ao buscar ultimo acerto (PEDIDOS_COMPRA) no combo: %s", e_pc)
+
+        for f_id, dt_d in last_by_forn.items():
+            if f_id in sup_map:
+                sup_map[f_id]["last_settlement_date"] = dt_d.isoformat()
 
     suppliers_list = sorted(sup_map.values(), key=lambda x: x["nom_fornecedor"].lower())
     publishers_list = [
@@ -1356,7 +1486,13 @@ def get_consignment_filter_options(
         for r in ed_rows
         if _parse_int(r.get("COD_EDITORA")) > 0 and _clean_str(r.get("NOM_EDITORA"))
     ]
-    return {"suppliers": suppliers_list, "publishers": publishers_list}
+    return {
+        "status_filter": st_up,
+        "total_suppliers": len(suppliers_list),
+        "total_contracts": sum(len(s["contracts"]) for s in suppliers_list),
+        "suppliers": suppliers_list,
+        "publishers": publishers_list,
+    }
 
 
 @router.post("/massive-survey")
@@ -1366,8 +1502,8 @@ def run_massive_survey(
     current_user: Any = Depends(get_current_user),
 ):
     """
-    Levantamento Massivo de TODOS os fornecedores com saldo consignado ativo,
-    aplicando o Cálculo SPA multi-filial / multi-local e retornando o resumo por fornecedor.
+    Levantamento Massivo (em lotes seguros via cod_fornecedores ou fornecedor único) de fornecedores
+    com saldo consignado ativo, aplicando o Cálculo SPA multi-filial / multi-local.
     """
     cid, is_master = _resolve_company_id(current_user, payload.company_id)
     _assert_feature_access(db, cid, is_master)
@@ -1376,8 +1512,10 @@ def run_massive_survey(
         db, cid, payload.contract_branches, payload.stock_scopes
     )
 
+    is_batch_massive = bool(payload.cod_fornecedores and not payload.cod_fornecedor)
     try:
-        sql_client = HorusSQLClient(db, cid)
+        # Pool isolado no levantamento massivo para nunca competir com telas interativas do Horus Direct
+        sql_client = HorusSQLClient(db, cid, pool_slot="consign_massivo") if is_batch_massive else HorusSQLClient(db, cid)
         result = _run_spa_engine(
             sql_client=sql_client,
             contract_pairs=contract_pairs,
@@ -1389,10 +1527,12 @@ def run_massive_survey(
             date_from=payload.date_from,
             date_to=payload.date_to,
             cod_fornecedor_filter=payload.cod_fornecedor,
+            cod_fornecedores_filter=payload.cod_fornecedores,
             cod_editora_filter=payload.cod_editora,
             cod_ctr_filter=payload.cod_ctr,
             status_filter=payload.status_filter,
             omit_completed_items=payload.omit_completed_items,
+            include_qv=payload.include_qv,
             multi_supplier_strategy=payload.multi_supplier_strategy,
             include_location_breakdown=bool(payload.cod_fornecedor),
         )
@@ -1434,6 +1574,7 @@ def run_massive_survey(
 
     return {
         "write_mode": HORUS_WRITE_MODE,
+        "qv_calculated": payload.include_qv,
         "summary": result["summary"],
         "suppliers": suppliers,
         "items": direct_items,
@@ -1446,6 +1587,7 @@ def run_massive_survey(
             "days": payload.days,
             "date_from": payload.date_from,
             "date_to": payload.date_to,
+            "include_qv": payload.include_qv,
             "multi_supplier_strategy": payload.multi_supplier_strategy,
         },
     }
@@ -1483,6 +1625,7 @@ def get_supplier_items(
             cod_ctr_filter=payload.cod_ctr,
             status_filter=payload.status_filter,
             omit_completed_items=payload.omit_completed_items,
+            include_qv=True,
             multi_supplier_strategy=payload.multi_supplier_strategy,
             include_location_breakdown=True,
         )
@@ -2368,7 +2511,8 @@ def export_survey_excel(
     contract_pairs, eff_scopes = _resolve_effective_scopes(db, cid, contract_pairs, payload.stock_scopes)
 
     try:
-        sql_client = HorusSQLClient(db, cid)
+        is_mass_export = payload.export_scope != "SUPPLIER_DETAIL" and not payload.cod_fornecedor
+        sql_client = HorusSQLClient(db, cid, pool_slot="consign_massivo") if is_mass_export else HorusSQLClient(db, cid)
         result = _run_spa_engine(
             sql_client=sql_client,
             contract_pairs=contract_pairs,
@@ -2380,10 +2524,12 @@ def export_survey_excel(
             date_from=payload.date_from,
             date_to=payload.date_to,
             cod_fornecedor_filter=payload.cod_fornecedor,
+            cod_fornecedores_filter=payload.cod_fornecedores,
             cod_editora_filter=payload.cod_editora,
             cod_ctr_filter=payload.cod_ctr,
             status_filter=payload.status_filter,
             omit_completed_items=payload.omit_completed_items,
+            include_qv=payload.include_qv,
             multi_supplier_strategy=payload.multi_supplier_strategy,
             include_location_breakdown=False,
         )

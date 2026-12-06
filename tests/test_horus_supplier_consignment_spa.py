@@ -28,8 +28,10 @@ class _FakeHorusSQL:
         self.stock_rows = stock_rows
         self.last_nf_rows = last_nf_rows or []
         self.sales_rows = sales_rows or []
+        self.executed_sqls = []
 
     def query(self, sql, params=None, max_rows=5000):
+        self.executed_sqls.append(sql)
         s = sql.upper()
         if "FROM CONTRATO C" in s and "LEFT JOIN FORNECEDORES_GERAL" in s:
             return self.contract_rows
@@ -201,10 +203,47 @@ def test_settlement_safety_guards():
     assert len(u) <= 20 and u.startswith("CRZ:")
 
 
+def test_chunked_massive_batch_and_skip_qv():
+    # Valida fatiamento por lista de fornecedores (cod_fornecedores_filter) e modo turbo sem QV (include_qv=False)
+    fake = _FakeHorusSQL(
+        contract_rows=[{
+            "COD_EMPRESA": 1, "COD_FILIAL": 8, "COD_CTR": 500, "STA_CTR": "B",
+            "DAT_CTR": datetime(2026, 2, 1), "COD_FORNECEDOR": 49, "COD_GRP_FORNECEDOR": 1,
+            "NOM_FORNECEDOR": "EO EDITORA", "CNPJ_FORNECEDOR": "10401967000210",
+            "COD_ITEM": 777, "ISBN": "9786588280777", "NOM_ITEM": "Livro Massivo",
+            "NOM_EDITORA": "Olhares", "QTD_ATENDIDA": 10, "QTD_VENDIDA": 0,
+            "QTD_FATURADA": 0, "QTD_DEVOLVIDA": 0, "QTD_DEV_FAT": 0, "QTD_GRAV_VENDA": 0,
+            "STA_CONFERENCIA": "N", "VLR_PRECO": 80.0, "VLR_DESCONTO": 40.0, "VLR_LIQUIDO": 40.0,
+            "SALDO_CTR": 10,
+        }],
+        saldo_tipo_rows=[{"COD_ITEM": 777, "STA_TIPO_CONTRATO": "C", "SALDO_TIPO": 10}],
+        stock_rows=[{"COD_ITEM": 777, "SALDO_TOTAL": 6}],
+        sales_rows=[{"COD_ITEM": 777, "DT_VENDA": datetime(2026, 11, 10), "QTD_DIA": 99}],
+    )
+    res = _run_spa_engine(
+        fake,
+        [(1, 8)],
+        [StockScopeFilter(cod_empresa=1, cod_filial=8, cod_locais=[162])],
+        cod_fornecedores_filter=[49, 50, 49],
+        status_filter="B",
+        include_qv=False,
+    )
+    assert len(res["items"]) == 1
+    it = res["items"][0]
+    # SPA continua exato mesmo sem QV: 10 - 0 - 6 = 4
+    assert it["spa"] == 4
+    assert it["qv"] == 0
+    # Confirma que SQL filtrou IN (49, 50) e pulou 100% a consulta NF_ITENS
+    assert any("C.COD_FORNECEDOR IN (49, 50)" in sql for sql in fake.executed_sqls)
+    assert any("= 'B'" in sql for sql in fake.executed_sqls)
+    assert not any("FROM NF_ITENS" in sql.upper() for sql in fake.executed_sqls)
+
+
 if __name__ == "__main__":
     test_spa_print_example_and_never_negative()
     test_events_protection_and_own_stock_sep()
     test_multi_supplier_fifo_no_double_settlement()
     test_friendly_errors()
     test_settlement_safety_guards()
+    test_chunked_massive_batch_and_skip_qv()
     print("OK: Todos os testes do motor SPA e travas de segurança passaram 100%!")

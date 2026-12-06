@@ -25,9 +25,11 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Table2,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getToken, getUser } from '@/lib/auth';
@@ -65,13 +67,33 @@ interface GlossaryEntry {
 interface FilterSupplierOption {
   cod_fornecedor: number;
   nom_fornecedor: string;
+  qtd_itens_abertos?: number;
+  saldo_scf_total?: number;
+  last_settlement_date?: string | null;
   contracts: Array<{
     cod_empresa: number;
     cod_filial: number;
     cod_ctr: number;
     sta_ctr: string;
     dat_ctr: string | null;
+    qtd_itens_abertos?: number;
+    saldo_scf_total?: number;
   }>;
+}
+
+interface MassiveProgressState {
+  active: boolean;
+  aborted: boolean;
+  completed: boolean;
+  totalSuppliers: number;
+  processedSuppliers: number;
+  currentBatch: number;
+  totalBatches: number;
+  currentNames: string[];
+  failedBatches: number;
+  includeQv: boolean;
+  startedAt: number;
+  finishedAt?: number;
 }
 
 interface FilterPublisherOption {
@@ -304,6 +326,10 @@ function branchKey(emp: number, fil: number): string {
   return `${emp}-${fil}`;
 }
 
+function branchOptionId(b: Pick<BranchOption, 'id' | 'cod_empresa' | 'cod_filial'>): string {
+  return b.id > 0 ? String(b.id) : branchKey(b.cod_empresa, b.cod_filial);
+}
+
 function localKey(emp: number, fil: number, loc: number): string {
   return `${emp}-${fil}-${loc}`;
 }
@@ -334,7 +360,11 @@ function MultiSelectCombo({
   allLabel = '(TODOS)',
   searchable = true,
   disabled = false,
+  headerNote,
+  headerExtra,
   footerNote,
+  panelClassName,
+  selectedCountSuffix = 'selecionados',
 }: {
   items: ComboItem[];
   selected: string[];
@@ -343,7 +373,11 @@ function MultiSelectCombo({
   allLabel?: string;
   searchable?: boolean;
   disabled?: boolean;
+  headerNote?: string;
+  headerExtra?: React.ReactNode;
   footerNote?: string;
+  panelClassName?: string;
+  selectedCountSuffix?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
@@ -364,6 +398,7 @@ function MultiSelectCombo({
       (i) =>
         i.label.toLowerCase().includes(t) ||
         (i.sublabel || '').toLowerCase().includes(t) ||
+        (i.badge || '').toLowerCase().includes(t) ||
         (i.group || '').toLowerCase().includes(t)
     );
   }, [items, q]);
@@ -384,8 +419,8 @@ function MultiSelectCombo({
       return items.find((i) => i.value === selected[0])?.label || selected[0];
     }
     if (items.length > 0 && selected.length === items.length) return `${allLabel} (${items.length})`;
-    return `${selected.length} selecionados`;
-  }, [allLabel, items, selected]);
+    return `${selected.length} ${selectedCountSuffix}`;
+  }, [allLabel, items, selected, selectedCountSuffix]);
 
   const toggle = (val: string) => {
     if (selected.includes(val)) onChange(selected.filter((x) => x !== val));
@@ -405,7 +440,11 @@ function MultiSelectCombo({
       </button>
 
       {open && (
-        <div className="absolute left-0 right-0 mt-1 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden min-w-[260px]">
+        <div
+          className={`absolute left-0 mt-1 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden ${
+            panelClassName || 'right-0 min-w-[260px]'
+          }`}
+        >
           {searchable && (
             <div className="p-2 border-b border-slate-100 dark:border-slate-800">
               <div className="relative">
@@ -422,26 +461,36 @@ function MultiSelectCombo({
             </div>
           )}
 
-          <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/50">
+          {headerNote && (
+            <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <span className="truncate font-medium">{headerNote}</span>
+              {headerExtra && <div className="shrink-0">{headerExtra}</div>}
+            </div>
+          )}
+
+          <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/50">
             <button
               type="button"
               onClick={() => onChange([])}
-              className="text-xs font-semibold text-indigo-600 hover:underline"
+              className="text-xs font-semibold text-indigo-600 hover:underline truncate"
             >
-              {allLabel}
+              {selected.length > 0 ? `Limpar seleção (${selected.length})` : allLabel}
             </button>
-            {items.length > 1 && (
+            {filtered.length > 1 && (
               <button
                 type="button"
-                onClick={() => onChange(items.map((i) => i.value))}
-                className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:underline"
+                onClick={() => {
+                  const next = Array.from(new Set([...selected, ...filtered.map((i) => i.value)]));
+                  onChange(next);
+                }}
+                className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:underline shrink-0"
               >
-                Marcar Todos
+                {q.trim() ? `Marcar Filtrados (${filtered.length})` : 'Marcar Todos'}
               </button>
             )}
           </div>
 
-          <div className="max-h-56 overflow-y-auto p-1">
+          <div className="max-h-64 overflow-y-auto p-1">
             {grouped.length === 0 ? (
               <p className="p-3 text-xs text-slate-500 text-center">Nenhuma opção encontrada.</p>
             ) : (
@@ -477,11 +526,18 @@ function MultiSelectCombo({
                           </span>
                           <span className="truncate">{it.label}</span>
                         </span>
-                        {it.badge && (
-                          <span className="text-xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
-                            {it.badge}
-                          </span>
-                        )}
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          {it.sublabel && (
+                            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                              {it.sublabel}
+                            </span>
+                          )}
+                          {it.badge && (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                              {it.badge}
+                            </span>
+                          )}
+                        </span>
                       </button>
                     );
                   })}
@@ -510,6 +566,7 @@ function SearchableCombo({
   allLabel = '(TODOS)',
   placeholder = 'Selecionar...',
   disabled = false,
+  headerNote,
 }: {
   items: ComboItem[];
   value: string;
@@ -517,6 +574,7 @@ function SearchableCombo({
   allLabel?: string;
   placeholder?: string;
   disabled?: boolean;
+  headerNote?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
@@ -570,6 +628,12 @@ function SearchableCombo({
               />
             </div>
           </div>
+
+          {headerNote && (
+            <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-xs font-medium text-slate-600 dark:text-slate-300">
+              {headerNote}
+            </div>
+          )}
 
           <div className="max-h-60 overflow-y-auto p-1">
             <button
@@ -644,7 +708,8 @@ export default function HorusConsignacaoFornecedoresPage() {
   const [includeArmazenagemWhenAll, setIncludeArmazenagemWhenAll] = useState<boolean>(false);
 
   const [selectedPublisher, setSelectedPublisher] = useState<string>('');
-  const [selectedSupplier, setSelectedSupplier] = useState<string>('');
+  const [selectedSuppliers, setSelectedSuppliers] = useState<string[]>([]);
+  const [supplierSortMode, setSupplierSortMode] = useState<'NAME' | 'OLDEST_SETTLEMENT'>('NAME');
   const [statusFilter, setStatusFilter] = useState<'B' | 'A' | 'AB'>('B');
   const [selectedContract, setSelectedContract] = useState<string>('');
 
@@ -668,6 +733,20 @@ export default function HorusConsignacaoFornecedoresPage() {
   const [suppliers, setSuppliers] = useState<SupplierSummaryRow[]>([]);
   const [spaItemsBySupplier, setSpaItemsBySupplier] = useState<Record<string, SupplierItemRow[]>>({});
   const [selectedSupplierKeys, setSelectedSupplierKeys] = useState<Set<string>>(new Set());
+
+  // Controle de segurança & barra de progresso do Levantamento Massivo em Lotes
+  const [massiveConfirmOpen, setMassiveConfirmOpen] = useState(false);
+  const [massiveIncludeQv, setMassiveIncludeQv] = useState(false);
+  const [massiveProgress, setMassiveProgress] = useState<MassiveProgressState | null>(null);
+  const cancelMassiveRef = useRef<boolean>(false);
+  const massiveAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cancelMassiveRef.current = true;
+      massiveAbortRef.current?.abort();
+    };
+  }, []);
 
   const [focusedSupplier, setFocusedSupplier] = useState<SupplierSummaryRow | null>(null);
   const [supplierItems, setSupplierItems] = useState<SupplierItemRow[]>([]);
@@ -706,52 +785,111 @@ export default function HorusConsignacaoFornecedoresPage() {
     return m;
   }, [glossary]);
 
-  const branchNameMap = useMemo(() => {
-    const m: Record<string, string> = {};
-    for (const b of branches) m[branchKey(b.cod_empresa, b.cod_filial)] = b.nome;
-    return m;
+  // Detecta se existe mais de uma filial cadastrada com o mesmo par (Empresa, Filial)
+  const duplicatePairSet = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const b of branches) {
+      const k = branchKey(b.cod_empresa, b.cod_filial);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    return new Set(Object.entries(counts).filter(([, c]) => c > 1).map(([k]) => k));
   }, [branches]);
 
-  const effectiveContractBranchKeys = useMemo(() => {
-    if (selectedBranchKeys.length > 0) return selectedBranchKeys;
-    return branches.map((b) => branchKey(b.cod_empresa, b.cod_filial));
+  // Filiais selecionadas pelo ID único do cadastro (evita marcar outra filial mesmo se compartilharem E/F)
+  const effectiveContractBranches = useMemo(() => {
+    if (selectedBranchKeys.length > 0) {
+      return branches.filter((b) => selectedBranchKeys.includes(branchOptionId(b)));
+    }
+    return branches;
   }, [branches, selectedBranchKeys]);
 
+  const effectiveContractBranchKeys = useMemo(() => {
+    return Array.from(new Set(effectiveContractBranches.map((b) => branchKey(b.cod_empresa, b.cod_filial))));
+  }, [effectiveContractBranches]);
+
+  const effectiveSdeBranches = useMemo(() => {
+    const seen = new Set<string>();
+    const out: BranchOption[] = [];
+    for (const b of effectiveContractBranches) {
+      const id = branchOptionId(b);
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push(b);
+      }
+    }
+    for (const b of branches) {
+      const id = branchOptionId(b);
+      if (extraSdeBranchKeys.includes(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(b);
+      }
+    }
+    return out;
+  }, [branches, effectiveContractBranches, extraSdeBranchKeys]);
+
   const effectiveSdeBranchKeys = useMemo(() => {
-    return Array.from(new Set([...effectiveContractBranchKeys, ...extraSdeBranchKeys]));
-  }, [effectiveContractBranchKeys, extraSdeBranchKeys]);
+    return Array.from(new Set(effectiveSdeBranches.map((b) => branchKey(b.cod_empresa, b.cod_filial))));
+  }, [effectiveSdeBranches]);
+
+  const branchNameMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    // Primeiro preenche todas, depois dá prioridade às filiais selecionadas para desempatar pares E/F iguais
+    for (const b of branches) {
+      const k = branchKey(b.cod_empresa, b.cod_filial);
+      if (!m[k]) m[k] = b.nome;
+    }
+    for (const b of effectiveContractBranches) {
+      m[branchKey(b.cod_empresa, b.cod_filial)] = b.nome;
+    }
+    return m;
+  }, [branches, effectiveContractBranches]);
 
   const branchComboItems: ComboItem[] = useMemo(
     () =>
-      branches.map((b) => ({
-        value: branchKey(b.cod_empresa, b.cod_filial),
-        label: b.nome,
-        badge: `E${b.cod_empresa}/F${b.cod_filial}`,
-      })),
-    [branches]
-  );
-
-  const extraBranchComboItems: ComboItem[] = useMemo(
-    () =>
-      branches
-        .filter((b) => !effectiveContractBranchKeys.includes(branchKey(b.cod_empresa, b.cod_filial)))
-        .map((b) => ({
-          value: branchKey(b.cod_empresa, b.cod_filial),
+      branches.map((b) => {
+        const pair = branchKey(b.cod_empresa, b.cod_filial);
+        const locHint =
+          duplicatePairSet.has(pair) && b.configured_locais?.length > 0
+            ? ` • L${b.configured_locais[0]}`
+            : '';
+        return {
+          value: branchOptionId(b),
           label: b.nome,
-          badge: `E${b.cod_empresa}/F${b.cod_filial}`,
-        })),
-    [branches, effectiveContractBranchKeys]
+          badge: `E${b.cod_empresa}/F${b.cod_filial}${locHint}`,
+        };
+      }),
+    [branches, duplicatePairSet]
   );
 
-  // Locais disponíveis no combo = todos os locais das filiais ativas no SDE (principais + extras)
+  const extraBranchComboItems: ComboItem[] = useMemo(() => {
+    const selectedIds = new Set(effectiveContractBranches.map((b) => branchOptionId(b)));
+    return branches
+      .filter((b) => !selectedIds.has(branchOptionId(b)))
+      .map((b) => {
+        const pair = branchKey(b.cod_empresa, b.cod_filial);
+        const locHint =
+          duplicatePairSet.has(pair) && b.configured_locais?.length > 0
+            ? ` • L${b.configured_locais[0]}`
+            : '';
+        return {
+          value: branchOptionId(b),
+          label: b.nome,
+          badge: `E${b.cod_empresa}/F${b.cod_filial}${locHint}`,
+        };
+      });
+  }, [branches, duplicatePairSet, effectiveContractBranches]);
+
+  // Locais disponíveis no combo = todos os locais das filiais ativas no SDE (deduplicados por emp-fil-loc)
   const localComboItems: ComboItem[] = useMemo(() => {
     const list: ComboItem[] = [];
-    for (const b of branches) {
-      const bk = branchKey(b.cod_empresa, b.cod_filial);
-      if (!effectiveSdeBranchKeys.includes(bk)) continue;
+    const seenLocs = new Set<string>();
+    for (const b of effectiveSdeBranches) {
       for (const loc of b.horus_locals || []) {
+        const lk = localKey(b.cod_empresa, b.cod_filial, loc.cod_local);
+        if (seenLocs.has(lk)) continue;
+        seenLocs.add(lk);
         list.push({
-          value: localKey(b.cod_empresa, b.cod_filial, loc.cod_local),
+          value: lk,
           label: `${loc.cod_local} — ${loc.nom_local}`,
           group: `${b.nome} (E${b.cod_empresa}/F${b.cod_filial})`,
           badge: loc.is_vendavel ? 'Vend.' : 'Arm.',
@@ -759,17 +897,30 @@ export default function HorusConsignacaoFornecedoresPage() {
       }
     }
     return list;
-  }, [branches, effectiveSdeBranchKeys]);
+  }, [effectiveSdeBranches]);
 
-  const supplierComboItems: ComboItem[] = useMemo(
-    () =>
-      supplierOptions.map((s) => ({
-        value: String(s.cod_fornecedor),
-        label: `${s.cod_fornecedor} — ${s.nom_fornecedor}`,
-        sublabel: `${s.contracts.length} ctr`,
-      })),
-    [supplierOptions]
-  );
+  const supplierComboItems: ComboItem[] = useMemo(() => {
+    const ordered = [...supplierOptions].sort((a, b) => {
+      if (supplierSortMode === 'OLDEST_SETTLEMENT') {
+        // Sem acerto primeiro, depois data mais antiga primeiro
+        const da = a.last_settlement_date || '';
+        const db = b.last_settlement_date || '';
+        if (!da && db) return -1;
+        if (da && !db) return 1;
+        if (da !== db) return da.localeCompare(db);
+      }
+      return a.nom_fornecedor.localeCompare(b.nom_fornecedor);
+    });
+    return ordered.map((s) => ({
+      value: String(s.cod_fornecedor),
+      label: `${s.cod_fornecedor} — ${s.nom_fornecedor}`,
+      sublabel: s.last_settlement_date ? `Últ. ${fmtDateBR(s.last_settlement_date)}` : 'Sem acerto',
+      badge:
+        s.qtd_itens_abertos && s.qtd_itens_abertos > 0
+          ? `${s.contracts.length} ctr • ${fmtInt(s.qtd_itens_abertos)} it.`
+          : `${s.contracts.length} ctr`,
+    }));
+  }, [supplierOptions, supplierSortMode]);
 
   const publisherComboItems: ComboItem[] = useMemo(
     () =>
@@ -781,16 +932,34 @@ export default function HorusConsignacaoFornecedoresPage() {
     [publisherOptions]
   );
 
+  const singleSelectedSupplier = selectedSuppliers.length === 1 ? selectedSuppliers[0] : '';
+
   const contractComboItems: ComboItem[] = useMemo(() => {
-    if (!selectedSupplier) return [];
-    const sup = supplierOptions.find((s) => String(s.cod_fornecedor) === selectedSupplier);
+    if (!singleSelectedSupplier) return [];
+    const sup = supplierOptions.find((s) => String(s.cod_fornecedor) === singleSelectedSupplier);
     if (!sup) return [];
     return sup.contracts.map((c) => ({
       value: String(c.cod_ctr),
       label: `Contrato #${c.cod_ctr} (${c.sta_ctr === 'B' ? 'Em Balanço' : c.sta_ctr === 'A' ? 'Aberto' : c.sta_ctr})`,
-      sublabel: fmtDateBR(c.dat_ctr),
+      sublabel:
+        c.qtd_itens_abertos && c.qtd_itens_abertos > 0
+          ? `${fmtInt(c.qtd_itens_abertos)} it. • ${fmtDateBR(c.dat_ctr)}`
+          : fmtDateBR(c.dat_ctr),
     }));
-  }, [selectedSupplier, supplierOptions]);
+  }, [singleSelectedSupplier, supplierOptions]);
+
+  const selectedSupplierMeta = useMemo(() => {
+    if (!singleSelectedSupplier) return null;
+    return supplierOptions.find((s) => String(s.cod_fornecedor) === singleSelectedSupplier) || null;
+  }, [singleSelectedSupplier, supplierOptions]);
+
+  const targetMassiveSuppliers = useMemo(() => {
+    if (selectedSuppliers.length > 0) {
+      const selSet = new Set(selectedSuppliers);
+      return supplierOptions.filter((s) => selSet.has(String(s.cod_fornecedor)));
+    }
+    return supplierOptions;
+  }, [selectedSuppliers, supplierOptions]);
 
   // ── 1. Carregar Contexto Inicial ──────────────────────────────────────────
   const loadContext = useCallback(async () => {
@@ -814,8 +983,7 @@ export default function HorusConsignacaoFornecedoresPage() {
 
       if (loadedBranches.length > 0) {
         const first = loadedBranches[0];
-        const fk = branchKey(first.cod_empresa, first.cod_filial);
-        setSelectedBranchKeys([fk]);
+        setSelectedBranchKeys([branchOptionId(first)]);
         // Se a primeira filial tiver locais configurados no cadastro de filiais, pré-seleciona no combo de locais
         if (Array.isArray(first.configured_locais) && first.configured_locais.length > 0) {
           setSelectedLocalKeys(first.configured_locais.map((l) => localKey(first.cod_empresa, first.cod_filial, l)));
@@ -854,8 +1022,11 @@ export default function HorusConsignacaoFornecedoresPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setSupplierOptions(Array.isArray(data.suppliers) ? data.suppliers : []);
+        const nextSups: FilterSupplierOption[] = Array.isArray(data.suppliers) ? data.suppliers : [];
+        setSupplierOptions(nextSups);
         setPublisherOptions(Array.isArray(data.publishers) ? data.publishers : []);
+        const validSet = new Set(nextSups.map((s) => String(s.cod_fornecedor)));
+        setSelectedSuppliers((curr) => curr.filter((id) => validSet.has(id)));
       }
     } catch {
       // silencioso
@@ -868,10 +1039,10 @@ export default function HorusConsignacaoFornecedoresPage() {
     loadFilterOptions();
   }, [loadFilterOptions]);
 
-  // Limpa contrato quando troca de fornecedor
+  // Limpa contrato quando troca de fornecedor único
   useEffect(() => {
     setSelectedContract('');
-  }, [selectedSupplier]);
+  }, [singleSelectedSupplier]);
 
   // ── Helper de Payload de Filtros ──────────────────────────────────────────
   const buildFilterPayload = useCallback(() => {
@@ -913,9 +1084,9 @@ export default function HorusConsignacaoFornecedoresPage() {
       days: 30,
       date_from: useLastSettlementDate ? undefined : dateFrom,
       date_to: useLastSettlementDate ? undefined : dateTo,
-      cod_fornecedor: selectedSupplier ? Number(selectedSupplier) : undefined,
+      cod_fornecedor: singleSelectedSupplier ? Number(singleSelectedSupplier) : undefined,
       cod_editora: selectedPublisher ? Number(selectedPublisher) : undefined,
-      cod_ctr: selectedContract ? Number(selectedContract) : undefined,
+      cod_ctr: singleSelectedSupplier && selectedContract ? Number(selectedContract) : undefined,
       status_filter: statusFilter,
       omit_completed_items: omitCompletedItems,
       only_with_spa: onlyWithSpa,
@@ -934,21 +1105,27 @@ export default function HorusConsignacaoFornecedoresPage() {
     selectedContract,
     selectedLocalKeys,
     selectedPublisher,
-    selectedSupplier,
+    singleSelectedSupplier,
     statusFilter,
     useLastSettlementDate,
   ]);
 
-  // ── 3. Ação Principal: Buscar (Massivo ou Fornecedor Direto) ──────────────
-  const handleSearch = useCallback(async () => {
+  // ── 3. Ação Principal: Fornecedor Único (Rápido) ou Massivo Seguro em Lotes ─
+  const handleStopMassiveSurvey = useCallback(() => {
+    cancelMassiveRef.current = true;
+    massiveAbortRef.current?.abort();
+  }, []);
+
+  const runSingleSupplierSearch = useCallback(async () => {
     setLoadingSearch(true);
     setSearchError(null);
+    setMassiveProgress(null);
     setSelectedSupplierKeys(new Set());
     setActiveRowIndex(0);
     setActiveTab('INFO');
     try {
       const token = getToken();
-      const body = buildFilterPayload();
+      const body = { ...buildFilterPayload(), include_qv: true };
       const res = await fetch(`${API_URL}/horus-supplier-consignment/massive-survey`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -962,25 +1139,17 @@ export default function HorusConsignacaoFornecedoresPage() {
       setSuppliers(sups);
       setSpaItemsBySupplier(data.spa_items_by_supplier || {});
 
-      // Se o usuário filtrou 1 fornecedor específico no combo, abre direto na grade de Itens Excel!
-      if (body.cod_fornecedor) {
-        const loadedItems: SupplierItemRow[] = Array.isArray(data.items) ? data.items : [];
-        setSupplierItems(loadedItems);
-        setFocusedSupplier(sups[0] || null);
-        const initQty: Record<string, number> = {};
-        for (const it of loadedItems) initQty[itemRowKey(it)] = it.spa;
-        setEditedQtyMap(initQty);
-        setSelectedCalcItem(loadedItems[0] || null);
-        setInfoViewMode('ITEMS');
-        toast.success(`${loadedItems.length} item(ns) carregados para o fornecedor selecionado.`);
-      } else {
-        setFocusedSupplier(null);
-        setSupplierItems([]);
-        setInfoViewMode('SUPPLIERS');
-        toast.success(
-          `Levantamento concluído: ${data.summary?.suppliers_with_spa ?? 0} fornecedor(es) com acerto sugerido.`
-        );
-      }
+      const loadedItems: SupplierItemRow[] = Array.isArray(data.items) ? data.items : [];
+      setSupplierItems(loadedItems);
+      setFocusedSupplier(sups[0] || null);
+      const initQty: Record<string, number> = {};
+      for (const it of loadedItems) initQty[itemRowKey(it)] = it.spa;
+      setEditedQtyMap(initQty);
+      setSelectedCalcItem(loadedItems[0] || null);
+      setInfoViewMode('ITEMS');
+      toast.success(
+        `${loadedItems.length} item(ns) carregados para ${sups[0]?.nom_fornecedor || 'o fornecedor selecionado'}.`
+      );
     } catch (err: any) {
       const msg = err?.message || 'Erro ao buscar informações de consignação.';
       setSearchError(msg);
@@ -989,6 +1158,212 @@ export default function HorusConsignacaoFornecedoresPage() {
       setLoadingSearch(false);
     }
   }, [buildFilterPayload]);
+
+  const runChunkedMassiveSurvey = useCallback(
+    async (includeQvInMassive: boolean, explicitTargets?: FilterSupplierOption[]) => {
+      const targets = explicitTargets && explicitTargets.length > 0 ? explicitTargets : targetMassiveSuppliers;
+      if (targets.length === 0) {
+        toast.info('Nenhum fornecedor com contrato Em Balanço e saldo em aberto na(s) filial(is) selecionada(s).');
+        return;
+      }
+
+      const BATCH_SIZE = 4;
+      const chunks: FilterSupplierOption[][] = [];
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        chunks.push(targets.slice(i, i + BATCH_SIZE));
+      }
+
+      cancelMassiveRef.current = false;
+      setMassiveConfirmOpen(false);
+      setLoadingSearch(true);
+      setSearchError(null);
+      setSelectedSupplierKeys(new Set());
+      setFocusedSupplier(null);
+      setSupplierItems([]);
+      setInfoViewMode('SUPPLIERS');
+      setActiveTab('INFO');
+      setActiveRowIndex(0);
+      setSuppliers([]);
+      setSpaItemsBySupplier({});
+
+      const startedAt = Date.now();
+      const emptySummary: SurveySummary = {
+        total_suppliers: 0,
+        suppliers_with_spa: 0,
+        total_items: 0,
+        items_with_spa: 0,
+        total_scf: 0,
+        total_spa: 0,
+        total_value_spa: 0,
+        multi_supplier_items_count: 0,
+        pending_conference_items_count: 0,
+      };
+      setSurveySummary(emptySummary);
+      setMassiveProgress({
+        active: true,
+        aborted: false,
+        completed: false,
+        totalSuppliers: targets.length,
+        processedSuppliers: 0,
+        currentBatch: 1,
+        totalBatches: chunks.length,
+        currentNames: chunks[0].map((s) => s.nom_fornecedor),
+        failedBatches: 0,
+        includeQv: includeQvInMassive,
+        startedAt,
+      });
+
+      const token = getToken();
+      const basePayload = buildFilterPayload();
+
+      const accSuppliersMap = new Map<string, SupplierSummaryRow>();
+      const accSpaItems: Record<string, SupplierItemRow[]> = {};
+      const accSummary: SurveySummary = { ...emptySummary };
+      let processedCount = 0;
+      let failedBatches = 0;
+      let wasAborted = false;
+
+      try {
+        for (let idx = 0; idx < chunks.length; idx++) {
+          if (cancelMassiveRef.current) {
+            wasAborted = true;
+            break;
+          }
+          const chunk = chunks[idx];
+          const chunkIds = chunk.map((s) => s.cod_fornecedor);
+
+          setMassiveProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  currentBatch: idx + 1,
+                  currentNames: chunk.map((s) => s.nom_fornecedor),
+                }
+              : prev
+          );
+
+          const controller = new AbortController();
+          massiveAbortRef.current = controller;
+
+          try {
+            const res = await fetch(`${API_URL}/horus-supplier-consignment/massive-survey`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              body: JSON.stringify({
+                ...basePayload,
+                cod_fornecedor: undefined,
+                cod_fornecedores: chunkIds,
+                include_qv: includeQvInMassive,
+              }),
+              signal: controller.signal,
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              throw new Error(data.detail || `Erro no lote ${idx + 1}.`);
+            }
+
+            const batchSups: SupplierSummaryRow[] = Array.isArray(data.suppliers) ? data.suppliers : [];
+            for (const s of batchSups) {
+              accSuppliersMap.set(supplierKey(s.cod_empresa, s.cod_filial, s.cod_fornecedor), s);
+            }
+            const batchSpaMap: Record<string, SupplierItemRow[]> = data.spa_items_by_supplier || {};
+            for (const [k, list] of Object.entries(batchSpaMap)) {
+              accSpaItems[k] = list;
+            }
+            if (data.summary) {
+              accSummary.total_suppliers += Number(data.summary.total_suppliers || 0);
+              accSummary.suppliers_with_spa += Number(data.summary.suppliers_with_spa || 0);
+              accSummary.total_items += Number(data.summary.total_items || 0);
+              accSummary.items_with_spa += Number(data.summary.items_with_spa || 0);
+              accSummary.total_scf += Number(data.summary.total_scf || 0);
+              accSummary.total_spa += Number(data.summary.total_spa || 0);
+              accSummary.total_value_spa = Number(
+                (accSummary.total_value_spa + Number(data.summary.total_value_spa || 0)).toFixed(2)
+              );
+              accSummary.multi_supplier_items_count += Number(data.summary.multi_supplier_items_count || 0);
+              accSummary.pending_conference_items_count += Number(data.summary.pending_conference_items_count || 0);
+            }
+
+            const sortedSups = Array.from(accSuppliersMap.values()).sort(
+              (a, b) =>
+                b.total_value_spa - a.total_value_spa ||
+                b.total_spa - a.total_spa ||
+                a.nom_fornecedor.localeCompare(b.nom_fornecedor)
+            );
+            setSuppliers(sortedSups);
+            setSpaItemsBySupplier({ ...accSpaItems });
+            setSurveySummary({ ...accSummary });
+          } catch (batchErr: any) {
+            if (batchErr?.name === 'AbortError' || cancelMassiveRef.current) {
+              wasAborted = true;
+              break;
+            }
+            failedBatches += 1;
+            toast.warning(`Lote ${idx + 1} falhou e foi pulado: ${batchErr?.message || 'tempo excedido'}`);
+          } finally {
+            massiveAbortRef.current = null;
+          }
+
+          processedCount += chunk.length;
+          setMassiveProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  processedSuppliers: processedCount,
+                  failedBatches,
+                }
+              : prev
+          );
+        }
+
+        const finishedAt = Date.now();
+        setMassiveProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                active: false,
+                aborted: wasAborted,
+                completed: !wasAborted,
+                processedSuppliers: processedCount,
+                failedBatches,
+                finishedAt,
+              }
+            : prev
+        );
+
+        if (wasAborted) {
+          toast.info(
+            `Levantamento interrompido com segurança (${processedCount} de ${targets.length} fornecedores analisados). Os resultados já carregados foram mantidos.`
+          );
+        } else {
+          toast.success(
+            `Levantamento massivo concluído: ${accSummary.suppliers_with_spa} fornecedor(es) com sugestão de acerto.`
+          );
+        }
+      } finally {
+        setLoadingSearch(false);
+      }
+    },
+    [buildFilterPayload, targetMassiveSuppliers]
+  );
+
+  const handleSearch = useCallback(() => {
+    if (selectedSuppliers.length === 1) {
+      runSingleSupplierSearch();
+      return;
+    }
+    if (targetMassiveSuppliers.length === 0) {
+      toast.info('Nenhum fornecedor com contrato Em Balanço encontrado para a(s) filial(is) selecionada(s).');
+      return;
+    }
+    // Se o usuário marcou de 2 até 8 fornecedores específicos, executa direto em lotes rápidos (com QV)!
+    if (selectedSuppliers.length > 1 && selectedSuppliers.length <= 8) {
+      runChunkedMassiveSurvey(true, targetMassiveSuppliers);
+      return;
+    }
+    // Para mais de 8 fornecedores marcados ou TODOS (massivo), abre confirmação de segurança
+    setMassiveConfirmOpen(true);
+  }, [runChunkedMassiveSurvey, runSingleSupplierSearch, selectedSuppliers.length, targetMassiveSuppliers]);
 
   // ── 4. Abrir Itens de 1 Fornecedor a partir do Resumo Massivo ─────────────
   const openSupplierItems = useCallback(
@@ -1197,6 +1572,10 @@ export default function HorusConsignacaoFornecedoresPage() {
         body.cod_empresa = focusedSupplier.cod_empresa;
         body.cod_filial = focusedSupplier.cod_filial;
         body.cod_fornecedor = focusedSupplier.cod_fornecedor;
+        body.include_qv = true;
+      } else if (suppliers.length > 0) {
+        body.cod_fornecedores = Array.from(new Set(suppliers.map((s) => s.cod_fornecedor)));
+        body.include_qv = massiveProgress ? massiveProgress.includeQv : false;
       }
       const res = await fetch(`${API_URL}/horus-supplier-consignment/export-survey-excel`, {
         method: 'POST',
@@ -1321,7 +1700,7 @@ export default function HorusConsignacaoFornecedoresPage() {
       if (executionMode === 'COMMIT_HORUS' && (data.summary?.committed_count ?? 0) > 0) {
         toast.success(`Conferência gravada no Horus (Lote #${data.batch_id})!`);
         if (infoViewMode === 'ITEMS' && focusedSupplier) openSupplierItems(focusedSupplier);
-        else handleSearch();
+        else if (selectedSuppliers.length === 1) runSingleSupplierSearch();
       } else {
         toast.success(`Lote #${data.batch_id} validado e salvo no histórico!`);
       }
@@ -1499,17 +1878,40 @@ export default function HorusConsignacaoFornecedoresPage() {
                 </select>
               </div>
 
-              {/* Fornecedor */}
+              {/* Fornecedor(es) — Multi-seleção com data do último acerto */}
               <label className="sm:col-span-2 text-xs font-bold text-slate-600 dark:text-slate-300 sm:text-right">
-                Fornecedor:
+                Fornecedor(es):
               </label>
               <div className="sm:col-span-6">
-                <SearchableCombo
+                <MultiSelectCombo
                   items={supplierComboItems}
-                  value={selectedSupplier}
-                  onChange={setSelectedSupplier}
-                  allLabel="(TODOS — LEVANTAMENTO MASSIVO)"
-                  disabled={loadingOptions}
+                  selected={selectedSuppliers}
+                  onChange={setSelectedSuppliers}
+                  placeholder="Selecionar fornecedor(es)..."
+                  selectedCountSuffix="fornecedores"
+                  allLabel={
+                    loadingOptions
+                      ? 'Carregando fornecedores Em Balanço...'
+                      : `(TODOS — MASSIVO: ${supplierOptions.length} EM BALANÇO)`
+                  }
+                  headerNote={`Contratos ${
+                    statusFilter === 'B' ? 'EM BALANÇO' : statusFilter === 'A' ? 'ABERTOS' : 'ATIVOS'
+                  } c/ saldo (${supplierOptions.length})`}
+                  headerExtra={
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSupplierSortMode((m) => (m === 'NAME' ? 'OLDEST_SETTLEMENT' : 'NAME'))
+                      }
+                      className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 transition"
+                      title="Alternar ordenação da lista de fornecedores"
+                    >
+                      {supplierSortMode === 'NAME' ? 'Ordenar: Últ. acerto' : 'Ordenar: A–Z'}
+                    </button>
+                  }
+                  panelClassName="left-0 w-full sm:w-[480px] min-w-[320px]"
+                  footerNote="Marque 1 fornecedor (conferência detalhada), vários fornecedores específicos ou deixe vazio para todos."
+                  disabled={loadingOptions || Boolean(massiveProgress?.active)}
                 />
               </div>
 
@@ -1523,7 +1925,7 @@ export default function HorusConsignacaoFornecedoresPage() {
                   value={selectedContract}
                   onChange={setSelectedContract}
                   allLabel="(TODOS)"
-                  disabled={!selectedSupplier || contractComboItems.length === 0}
+                  disabled={!singleSelectedSupplier || contractComboItems.length === 0 || Boolean(massiveProgress?.active)}
                 />
               </div>
 
@@ -1645,27 +2047,78 @@ export default function HorusConsignacaoFornecedoresPage() {
                 </div>
               </div>
 
-              {/* Estratégia Multi-fornecedor + Botão Buscar */}
-              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
-                <select
-                  value={multiSupplierStrategy}
-                  onChange={(e) => setMultiSupplierStrategy(e.target.value as any)}
-                  title="Regra quando o mesmo ISBN existe em 2 ou mais fornecedores (SGC > SCF)"
-                  className="h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[205px]"
+              {/* Modo de Levantamento Ativo + Estratégia Multi-fornecedor + Botão Buscar */}
+              <div className="space-y-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                <div
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${
+                    selectedSuppliers.length === 1
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/60'
+                      : selectedSuppliers.length > 1
+                      ? 'bg-indigo-50 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/60'
+                      : 'bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/60'
+                  }`}
                 >
-                  <option value="FIFO_OLDEST_CONTRACT">Multi-Forn: FIFO (Mais antigo)</option>
-                  <option value="FLAG_MANUAL_REVIEW">Multi-Forn: Revisão manual</option>
-                </select>
+                  {selectedSuppliers.length === 1 ? (
+                    <>
+                      <Zap className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                      <span className="truncate">
+                        <strong>Modo Rápido (1 Fornecedor):</strong>{' '}
+                        {selectedSupplierMeta?.nom_fornecedor || `#${singleSelectedSupplier}`}
+                        {selectedContract ? ` • Ctr #${selectedContract}` : ''} (com QV completo)
+                      </span>
+                    </>
+                  ) : selectedSuppliers.length > 1 ? (
+                    <>
+                      <Zap className="w-3.5 h-3.5 shrink-0 text-indigo-600" />
+                      <span className="truncate">
+                        <strong>Modo Selecionados ({selectedSuppliers.length} fornecedores):</strong> levantamento focado em lotes de 4
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                      <span className="truncate">
+                        <strong>Modo Massivo Seguro:</strong> {supplierOptions.length} fornecedor(es) Em Balanço em lotes de 4
+                      </span>
+                    </>
+                  )}
+                </div>
 
-                <button
-                  type="button"
-                  onClick={handleSearch}
-                  disabled={loadingSearch}
-                  className="h-9 px-5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[13px] font-bold inline-flex items-center gap-2 shadow-xs transition shrink-0"
-                >
-                  {loadingSearch ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                  {loadingSearch ? 'Buscando...' : 'Buscar'}
-                </button>
+                <div className="flex items-center justify-between gap-2">
+                  <select
+                    value={multiSupplierStrategy}
+                    onChange={(e) => setMultiSupplierStrategy(e.target.value as any)}
+                    title="Regra quando o mesmo ISBN existe em 2 ou mais fornecedores (SGC > SCF)"
+                    className="h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[200px]"
+                  >
+                    <option value="FIFO_OLDEST_CONTRACT">Multi-Forn: FIFO (Mais antigo)</option>
+                    <option value="FLAG_MANUAL_REVIEW">Multi-Forn: Revisão manual</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={handleSearch}
+                    disabled={loadingSearch || loadingOptions || Boolean(massiveProgress?.active)}
+                    className="h-9 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[13px] font-bold inline-flex items-center gap-2 shadow-xs transition shrink-0"
+                  >
+                    {loadingSearch || massiveProgress?.active ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-4 h-4" />
+                    )}
+                    {massiveProgress?.active
+                      ? 'Processando Lotes...'
+                      : loadingSearch
+                      ? 'Buscando...'
+                      : selectedSuppliers.length === 1 && selectedContract
+                      ? 'Buscar Contrato'
+                      : selectedSuppliers.length === 1
+                      ? 'Buscar Fornecedor'
+                      : selectedSuppliers.length > 1
+                      ? `Buscar (${selectedSuppliers.length} Fornec.)`
+                      : 'Levantamento Massivo'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1706,7 +2159,7 @@ export default function HorusConsignacaoFornecedoresPage() {
           {/* Busca rápida na grade (quando na aba Informações) */}
           {activeTab === 'INFO' && (suppliers.length > 0 || supplierItems.length > 0) && (
             <div className="flex items-center gap-2 pb-1.5">
-              {infoViewMode === 'ITEMS' && !selectedSupplier && (
+              {infoViewMode === 'ITEMS' && selectedSuppliers.length !== 1 && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1774,6 +2227,98 @@ export default function HorusConsignacaoFornecedoresPage() {
               </div>
             )}
 
+            {/* ── BARRA DE PROGRESSO EM TEMPO REAL DO LEVANTAMENTO MASSIVO ─── */}
+            {massiveProgress && (
+              <div
+                className={`px-3.5 py-2.5 border-b flex flex-col gap-1.5 shrink-0 ${
+                  massiveProgress.active
+                    ? 'bg-indigo-50/80 dark:bg-indigo-950/35 border-indigo-200 dark:border-indigo-900'
+                    : massiveProgress.aborted
+                    ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900'
+                    : 'bg-emerald-50/75 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-900'
+                }`}
+              >
+                {(() => {
+                  const pct =
+                    massiveProgress.totalSuppliers > 0
+                      ? Math.min(100, Math.round((massiveProgress.processedSuppliers / massiveProgress.totalSuppliers) * 100))
+                      : 0;
+                  const elapsedSec = Math.max(
+                    1,
+                    Math.round(((massiveProgress.finishedAt || Date.now()) - massiveProgress.startedAt) / 1000)
+                  );
+                  return (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {massiveProgress.active ? (
+                            <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+                          ) : massiveProgress.aborted ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          )}
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            {massiveProgress.active
+                              ? `Levantamento Massivo em andamento — Lote ${massiveProgress.currentBatch} de ${massiveProgress.totalBatches} (${pct}%)`
+                              : massiveProgress.aborted
+                              ? `Levantamento interrompido em ${massiveProgress.processedSuppliers} de ${massiveProgress.totalSuppliers} fornecedores (${pct}%)`
+                              : `Levantamento Massivo concluído: ${massiveProgress.processedSuppliers} fornecedores analisados em ${elapsedSec}s`}
+                          </span>
+                          <span className="font-mono text-slate-600 dark:text-slate-300">
+                            • {massiveProgress.processedSuppliers}/{massiveProgress.totalSuppliers} fornec.
+                            {massiveProgress.failedBatches > 0 ? ` • ${massiveProgress.failedBatches} lote(s) pulado(s)` : ''}
+                            {!massiveProgress.includeQv ? ' • Modo Rápido (QV ao abrir fornecedor)' : ''}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {massiveProgress.active ? (
+                            <button
+                              type="button"
+                              onClick={handleStopMassiveSurvey}
+                              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1 shadow-xs transition"
+                            >
+                              <Square className="w-3 h-3 fill-current" />
+                              Parar Levantamento
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setMassiveProgress(null)}
+                              className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500"
+                              title="Fechar aviso"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="w-full h-2 rounded-full bg-slate-200/90 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            massiveProgress.active
+                              ? 'bg-indigo-600'
+                              : massiveProgress.aborted
+                              ? 'bg-amber-500'
+                              : 'bg-emerald-600'
+                          }`}
+                          style={{ width: `${massiveProgress.active ? Math.max(4, pct) : pct}%` }}
+                        />
+                      </div>
+
+                      {massiveProgress.active && massiveProgress.currentNames.length > 0 && (
+                        <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                          Analisando agora: <strong>{massiveProgress.currentNames.join(', ')}</strong>
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
             {infoViewMode === 'ITEMS' && focusedSupplier && (
               <div className="px-3.5 py-1.5 bg-indigo-50/60 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900/60 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-bold text-indigo-900 dark:text-indigo-200">
@@ -1787,28 +2332,66 @@ export default function HorusConsignacaoFornecedoresPage() {
             )}
 
             <div className="flex-1 overflow-auto">
-              {loadingSearch ? (
+              {loadingSearch && !massiveProgress?.active ? (
                 <div className="h-full flex flex-col items-center justify-center gap-2.5 text-slate-500 p-8">
                   <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
-                  <p className="text-sm font-medium">Consultando contratos, estoques por local e vendas no Horus...</p>
+                  <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                    {selectedSupplierMeta
+                      ? `Consultando ${selectedSupplierMeta.nom_fornecedor}${selectedContract ? ` (Contrato #${selectedContract})` : ''}...`
+                      : 'Consultando contratos, estoques por local e vendas no Horus...'}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Calculando SCF, SGC, SCC, SCE, SDE (locais selecionados), SPA e QV em tempo real.
+                  </p>
                 </div>
               ) : !surveySummary ? (
                 <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500">
-                  <Table2 className="w-10 h-10 text-slate-300 dark:text-slate-700 mb-2" />
-                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                    Selecione os filtros acima e clique em &ldquo;Buscar&rdquo;
+                  <Table2 className="w-10 h-10 text-slate-300 dark:text-slate-700 mb-3" />
+                  <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                    Pronto para o Levantamento de Consignação com Fornecedores
                   </p>
-                  <p className="text-[13px] mt-1 max-w-lg">
-                    Deixe Fornecedor em <strong>(TODOS — LEVANTAMENTO MASSIVO)</strong> para ver o resumo geral de todos os fornecedores com acerto, ou selecione um fornecedor específico para abrir direto os itens.
-                  </p>
+                  <div className="mt-3 max-w-2xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+                    <div className="p-3 rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/15">
+                      <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                        <Zap className="w-3.5 h-3.5" />
+                        1. Conferência Rápida (1 Contrato / Fornecedor)
+                      </p>
+                      <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1 leading-snug">
+                        Selecione um <strong>Fornecedor</strong> (somente contratos <em>Em Balanço</em>) e, se desejar, o <strong>Contrato</strong> acima, depois clique em <strong>Buscar Fornecedor</strong> (~1–2s com QV completo).
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/15">
+                      <p className="text-xs font-bold text-indigo-800 dark:text-indigo-300 flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        2. Levantamento Massivo Seguro (Todos)
+                      </p>
+                      <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1 leading-snug">
+                        Deixe Fornecedor em <strong>(TODOS)</strong> e clique em <strong>Levantamento Massivo</strong>. Processa em lotes de 4 fornecedores com barra de progresso ao vivo e botão <strong>Parar</strong> sem travar o Horus.
+                      </p>
+                    </div>
+                  </div>
                 </div>
               ) : infoViewMode === 'SUPPLIERS' ? (
                 visibleSuppliers.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center p-8 text-slate-500">
-                    <CheckCircle2 className="w-8 h-8 text-emerald-500 mb-2" />
-                    <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                      Nenhum fornecedor encontrado com os filtros informados.
-                    </p>
+                    {massiveProgress?.active ? (
+                      <>
+                        <Loader2 className="w-7 h-7 animate-spin text-indigo-600 mb-2" />
+                        <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                          Aguardando os primeiros fornecedores com sugestão SPA...
+                        </p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          Os resultados aparecem automaticamente aqui conforme cada lote é concluído.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-8 h-8 text-emerald-500 mb-2" />
+                        <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                          Nenhum fornecedor encontrado com os filtros informados.
+                        </p>
+                      </>
+                    )}
                   </div>
                 ) : (
                   <table className="w-full text-left border-collapse">
@@ -1933,7 +2516,11 @@ export default function HorusConsignacaoFornecedoresPage() {
                               {sup.contracts.map((c) => `#${c}`).join(', ')}
                             </td>
                             <td className="py-1.5 px-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
-                              {fmtDateBR(sup.last_settlement_date)}
+                              {sup.last_settlement_date ? (
+                                fmtDateBR(sup.last_settlement_date)
+                              ) : (
+                                <span className="text-slate-400 font-sans">Sem acerto</span>
+                              )}
                             </td>
                             <td className="py-1.5 px-2 text-right font-mono text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
                               {sup.items_with_spa}/{sup.total_items}
@@ -1953,8 +2540,15 @@ export default function HorusConsignacaoFornecedoresPage() {
                             <td className="py-1.5 px-2 text-right font-mono font-bold text-indigo-800 dark:text-indigo-200 bg-indigo-50/70 dark:bg-indigo-950/30 border-r border-slate-100 dark:border-slate-800">
                               {fmtInt(sup.total_spa)}
                             </td>
-                            <td className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800">
-                              {fmtInt(sup.total_qv)}
+                            <td
+                              className="py-1.5 px-2 text-right font-mono text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800"
+                              title={
+                                massiveProgress && !massiveProgress.includeQv && sup.total_qv === 0
+                                  ? 'QV desativado no modo massivo rápido. Clique no fornecedor para ver o QV completo.'
+                                  : undefined
+                              }
+                            >
+                              {massiveProgress && !massiveProgress.includeQv && sup.total_qv === 0 ? '—' : fmtInt(sup.total_qv)}
                             </td>
                             <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
                               {fmtCurrency(sup.total_value_spa)}
@@ -2550,7 +3144,7 @@ export default function HorusConsignacaoFornecedoresPage() {
             <button
               type="button"
               onClick={handleExportExcel}
-              disabled={exportingExcel || !surveySummary}
+              disabled={exportingExcel || !surveySummary || Boolean(massiveProgress?.active)}
               className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-45 text-[13px] font-semibold text-slate-700 dark:text-slate-100 inline-flex items-center gap-1.5 transition"
             >
               {exportingExcel ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
@@ -2560,7 +3154,7 @@ export default function HorusConsignacaoFornecedoresPage() {
             <button
               type="button"
               onClick={handleOpenGenerateModal}
-              disabled={!surveySummary || totalVisibleRows === 0}
+              disabled={!surveySummary || totalVisibleRows === 0 || Boolean(massiveProgress?.active)}
               className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-[13px] font-bold inline-flex items-center gap-1.5 shadow-xs transition"
             >
               <ShieldCheck className="w-4 h-4" />
@@ -2573,6 +3167,98 @@ export default function HorusConsignacaoFornecedoresPage() {
           </div>
         </div>
       </div>
+
+      {/* ── MODAL DE SEGURANÇA ANTES DO LEVANTAMENTO MASSIVO ─────────────── */}
+      {massiveConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[1px]">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-indigo-600" />
+                  Confirmar Levantamento Massivo Seguro
+                </h3>
+                <p className="text-[13px] text-slate-500 mt-0.5">
+                  Processamento progressivo em lotes pequenos para não travar o Horus ERP.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMassiveConfirmOpen(false)}
+                className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 text-[13px]">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800">
+                  <p className="text-xs font-bold text-slate-500">
+                    {selectedSuppliers.length > 0 ? 'Fornecedores Selecionados' : 'Fornecedores Em Balanço'}
+                  </p>
+                  <p className="text-lg font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                    {fmtInt(targetMassiveSuppliers.length)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800">
+                  <p className="text-xs font-bold text-slate-500">Lotes Seguros (4 por vez)</p>
+                  <p className="text-lg font-mono font-bold text-slate-900 dark:text-white">
+                    {Math.max(1, Math.ceil(targetMassiveSuppliers.length / 4))} lote(s)
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900/60 text-xs text-slate-700 dark:text-slate-200 space-y-1">
+                <p>
+                  • Usa <strong>conexão isolada somente leitura</strong> (não interfere em pedidos nem outras telas).
+                </p>
+                <p>
+                  • Os fornecedores aparecem <strong>ao vivo na planilha</strong> conforme cada lote termina.
+                </p>
+                <p>
+                  • Você pode clicar em <strong>Parar Levantamento</strong> a qualquer momento preservando o que já carregou.
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
+                <input
+                  type="checkbox"
+                  checked={massiveIncludeQv}
+                  onChange={(e) => setMassiveIncludeQv(e.target.checked)}
+                  className="w-4 h-4 rounded text-indigo-600 mt-0.5"
+                />
+                <div className="text-xs">
+                  <p className="font-bold text-slate-800 dark:text-slate-100">
+                    Calcular QV (vendas no período) durante o levantamento massivo
+                  </p>
+                  <p className="text-slate-500 mt-0.5">
+                    Desmarcado = <strong>Modo Turbo (até 5× mais rápido)</strong>. O cálculo do <strong>SPA</strong> continua 100% exato, e ao abrir qualquer fornecedor o <strong>QV</strong> é calculado automaticamente.
+                  </p>
+                </div>
+              </label>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMassiveConfirmOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] font-semibold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => runChunkedMassiveSurvey(massiveIncludeQv)}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold inline-flex items-center gap-2 shadow-xs transition"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Iniciar Levantamento Massivo
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── MODAL DE CONFIRMAÇÃO (VALIDAR PLANILHA OU GRAVAR NO HORUS) ────── */}
       {confirmModalPayload && (
