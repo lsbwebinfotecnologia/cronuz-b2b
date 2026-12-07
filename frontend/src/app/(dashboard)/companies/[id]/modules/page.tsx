@@ -83,6 +83,7 @@ export default function CompanyModulesPage() {
     compras?: boolean;
     relatorios_dinamicos?: boolean;
     consignacao_fornecedores?: boolean;
+    financeiro_dia?: boolean;
   }
   const [horusSQLData, setHorusSQLData] = useState<{
     sql_configured: boolean;
@@ -1377,6 +1378,28 @@ export default function CompanyModulesPage() {
                                     onClick={() => handleToggleHorusSQLFeature('consignacao_fornecedores')}
                                     disabled={togglingHorusFeature !== null}
                                     colorClass="bg-emerald-600"
+                                  />
+                                </div>
+
+                                <div className="p-4 flex items-center justify-between gap-3 bg-indigo-50/40 dark:bg-indigo-950/20 border-t border-slate-100 dark:border-slate-800">
+                                  <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-xs font-bold text-indigo-900 dark:text-indigo-300">
+                                        Horus Direct — Financeiro do Dia (Receber × Pagar)
+                                      </p>
+                                      <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-indigo-600 text-white">
+                                        MULTI-FILIAL
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                      Painel unificado em tela única com tudo o que há para receber e para pagar no dia (ou período), saldo líquido diário, alertas de vencidos anteriores, resumo por forma de pagamento/filial e exportação Excel.
+                                    </p>
+                                  </div>
+                                  <Switch
+                                    active={horusSQLData?.features.financeiro_dia ?? false}
+                                    onClick={() => handleToggleHorusSQLFeature('financeiro_dia')}
+                                    disabled={togglingHorusFeature !== null}
+                                    colorClass="bg-indigo-600"
                                   />
                                 </div>
                               </div>
