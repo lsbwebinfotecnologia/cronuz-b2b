@@ -22,11 +22,12 @@ if not _DATABASE_URL:
     logger.critical("[session] DATABASE_URL nao esta definida no ambiente. Encerrando.")
     sys.exit(1)
 
-# [PERF & TZ] Pool configurado para producao e sessao PostgreSQL travada em America/Sao_Paulo (Horario de Brasilia).
+# [PERF & TZ] Pool dimensionado para Droplet 2 vCPUs / 4GB (3 workers x 15 = 45 conexoes max < max_connections=100 do PG).
 engine = create_engine(
     _DATABASE_URL,
-    pool_size=20,           # conexoes mantidas no pool (padrao 5 era insuficiente)
-    max_overflow=10,        # extras alem do pool_size em pico de carga
+    pool_size=10,           # conexoes mantidas por worker
+    max_overflow=5,         # extras em pico de carga (max 15 por worker)
+    pool_timeout=30,        # evita espera infinita por conexao livre
     pool_pre_ping=True,     # detecta conexoes mortas antes de usar (evita "connection reset")
     pool_recycle=1800,      # recicla a cada 30min (evita timeout do PG apos idle longo)
     echo=False,             # desabilitado em producao — ativar somente para debug SQL

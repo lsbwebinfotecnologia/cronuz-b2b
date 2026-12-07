@@ -4292,7 +4292,12 @@ def _format_cnpj_display(doc: Optional[str]) -> str:
     return str(doc or "")
 
 
-def _build_b2c_appearance_config(company: Company, settings: Optional[CompanySettings], db: Session) -> Dict[str, Any]:
+def _build_b2c_appearance_config(
+    company: Company,
+    settings: Optional[CompanySettings],
+    db: Session,
+    include_showcase_stock: bool = True,
+) -> Dict[str, Any]:
     raw_cfg = getattr(settings, "b2c_showcases_config", None) if settings else None
     if not isinstance(raw_cfg, dict):
         raw_cfg = {}
@@ -4334,25 +4339,56 @@ def _build_b2c_appearance_config(company: Company, settings: Optional[CompanySet
     allow_zero_sale = _is_b2c_zero_balance_sale_enabled(settings)
     branding["allow_zero_balance_sale"] = allow_zero_sale
 
-    # Map real-time stock_quantity and horus_situacao_item from local Product table so showcases reflect real stock & FC/FE rule
+    # Map real-time stock_quantity and horus_situacao_item ONLY for items actually present in showcases
+    # (Never load the entire prd_product table — sellers like Paisagem have 280k+ SKUs and .all() causes OOM!)
     local_stock_map: Dict[str, tuple[int, Optional[str]]] = {}
-    try:
-        _ensure_horus_situacao_column(db)
-        local_prods = (
-            db.query(Product.id, Product.sku, Product.ean_gtin, Product.stock_quantity, Product.horus_situacao_item)
-            .filter(Product.company_id == company.id)
-            .all()
-        )
-        for lp in local_prods:
-            st_val = (max(0, int(lp.stock_quantity or 0)), lp.horus_situacao_item)
-            if lp.id:
-                local_stock_map[f"id:{lp.id}"] = st_val
-            if lp.sku:
-                local_stock_map[f"sku:{str(lp.sku).strip()}"] = st_val
-            if lp.ean_gtin:
-                local_stock_map[f"ean:{str(lp.ean_gtin).strip()}"] = st_val
-    except Exception:
-        pass
+    if include_showcase_stock and raw_showcases:
+        try:
+            needed_ids: set[int] = set()
+            needed_skus: set[str] = set()
+            needed_eans: set[str] = set()
+            for sc in raw_showcases:
+                if not isinstance(sc, dict):
+                    continue
+                sc_items = sc.get("items") if isinstance(sc.get("items"), list) else []
+                for raw_it in sc_items:
+                    if not isinstance(raw_it, dict):
+                        continue
+                    pid = raw_it.get("id") or raw_it.get("product_id")
+                    if pid is not None and str(pid).isdigit():
+                        needed_ids.add(int(pid))
+                    sku_k = str(raw_it.get("sku") or "").strip()
+                    if sku_k:
+                        needed_skus.add(sku_k)
+                    ean_k = str(raw_it.get("ean_gtin") or "").strip()
+                    if ean_k:
+                        needed_eans.add(ean_k)
+
+            filters = []
+            if needed_ids:
+                filters.append(Product.id.in_(list(needed_ids)))
+            if needed_skus:
+                filters.append(Product.sku.in_(list(needed_skus)))
+            if needed_eans:
+                filters.append(Product.ean_gtin.in_(list(needed_eans)))
+
+            if filters:
+                _ensure_horus_situacao_column(db)
+                local_prods = (
+                    db.query(Product.id, Product.sku, Product.ean_gtin, Product.stock_quantity, Product.horus_situacao_item)
+                    .filter(Product.company_id == company.id, or_(*filters))
+                    .all()
+                )
+                for lp in local_prods:
+                    st_val = (max(0, int(lp.stock_quantity or 0)), lp.horus_situacao_item)
+                    if lp.id:
+                        local_stock_map[f"id:{lp.id}"] = st_val
+                    if lp.sku:
+                        local_stock_map[f"sku:{str(lp.sku).strip()}"] = st_val
+                    if lp.ean_gtin:
+                        local_stock_map[f"ean:{str(lp.ean_gtin).strip()}"] = st_val
+        except Exception:
+            pass
 
     showcases = []
     for idx_sc, sc in enumerate(raw_showcases):
@@ -6811,18 +6847,38 @@ def list_b2c_customers_and_alerts(
         else []
     )
 
-    # Current stock lookup for alerted products
+    # Current stock lookup ONLY for alerted products (avoid loading 280k+ rows via .all())
     stock_by_sku: Dict[str, int] = {}
-    try:
-        prods = db.query(Product.sku, Product.ean_gtin, Product.stock_quantity).filter(Product.company_id == cid).all()
-        for p in prods:
-            st = max(0, int(p.stock_quantity or 0))
-            if p.sku:
-                stock_by_sku[str(p.sku).strip().upper()] = st
-            if p.ean_gtin:
-                stock_by_sku[str(p.ean_gtin).strip().upper()] = st
-    except Exception:
-        pass
+    if notifications:
+        try:
+            alert_codes: set[str] = set()
+            for n in notifications:
+                if not isinstance(n, dict):
+                    continue
+                s_k = str(n.get("sku") or "").strip()
+                e_k = str(n.get("ean_gtin") or "").strip()
+                if s_k:
+                    alert_codes.add(s_k)
+                if e_k:
+                    alert_codes.add(e_k)
+            if alert_codes:
+                code_list = list(alert_codes)
+                prods = (
+                    db.query(Product.sku, Product.ean_gtin, Product.stock_quantity)
+                    .filter(
+                        Product.company_id == cid,
+                        or_(Product.sku.in_(code_list), Product.ean_gtin.in_(code_list)),
+                    )
+                    .all()
+                )
+                for p in prods:
+                    st = max(0, int(p.stock_quantity or 0))
+                    if p.sku:
+                        stock_by_sku[str(p.sku).strip().upper()] = st
+                    if p.ean_gtin:
+                        stock_by_sku[str(p.ean_gtin).strip().upper()] = st
+        except Exception:
+            pass
 
     alerts_by_email: Dict[str, List[Dict[str, Any]]] = {}
     enriched_notifications: List[Dict[str, Any]] = []
@@ -10273,6 +10329,13 @@ def _render_seo_template(tpl: str, mapping: Dict[str, str]) -> str:
     return out
 
 
+_BOT_SCANNER_PATH_RE = re.compile(
+    r"(?:\.(?:php|phtml|php\d|asp|aspx|jsp|cgi|env|git|sql|bak|old|swp|ini|log|yml|yaml|xml|map)$"
+    r"|^(?:wp-admin|wp-login|wp-content|wp-includes|phpmyadmin|pma|cpanel|webmail|_profiler|_environment|\.env|\.git|vendor|cgi-bin|xmlrpc)(?:/|$))",
+    flags=re.IGNORECASE,
+)
+
+
 @router.get("/public/seo-metadata")
 def get_public_b2c_seo_metadata(
     hostname: Optional[str] = Query(None),
@@ -10285,6 +10348,14 @@ def get_public_b2c_seo_metadata(
     Gera metadados de SEO dinâmicos para o Google Search (Title, Description, Canonical, OpenGraph e Schema.org JSON-LD)
     para a Home, Páginas de Produto (com ISBN/EAN, Autor, Editora, Preço e Estoque), Categorias e Vitrines.
     """
+    clean_path = str(path or "").strip("/")
+    if clean_path and _BOT_SCANNER_PATH_RE.search(clean_path):
+        return {
+            "title": "Loja Virtual Oficial",
+            "description": "Catálogo completo de livros com envio para todo o Brasil.",
+            "json_ld": None,
+        }
+
     company = _resolve_b2c_company_by_host_or_slug(db, hostname=hostname, slug=slug, company_id=company_id)
     if not company:
         return {
@@ -10294,7 +10365,13 @@ def get_public_b2c_seo_metadata(
         }
 
     settings = db.query(CompanySettings).filter(CompanySettings.company_id == company.id).first()
-    cfg = _build_b2c_appearance_config(company, settings, db)
+
+    seo_cache_key = f"seo_meta:{clean_path[:120]}"
+    cached_seo = _b2c_cache_get(company.id, seo_cache_key, settings)
+    if cached_seo is not None:
+        return cached_seo
+
+    cfg = _build_b2c_appearance_config(company, settings, db, include_showcase_stock=False)
     seo_cfg = cfg.get("seo_config") or {}
     branding = cfg.get("branding") or {}
     store_name = company.name
@@ -10305,7 +10382,6 @@ def get_public_b2c_seo_metadata(
         else f"https://app.horusb2b.com.br/loja/{branding.get('store_slug') or company.id}"
     )
 
-    clean_path = str(path or "").strip("/")
     segments = [s for s in clean_path.split("/") if s]
     first = segments[0].lower() if len(segments) >= 1 else ""
     second = segments[1] if len(segments) >= 2 else ""
@@ -10441,7 +10517,7 @@ def get_public_b2c_seo_metadata(
             mapping,
         )
 
-    return {
+    result = {
         "company_id": company.id,
         "store_name": store_name,
         "title": title,
@@ -10451,6 +10527,8 @@ def get_public_b2c_seo_metadata(
         "google_site_verification": seo_cfg.get("google_site_verification") or "",
         "json_ld": json_ld if seo_cfg.get("auto_json_ld", True) else None,
     }
+    _b2c_cache_set(company.id, seo_cache_key, result, settings, label=f"SEO {clean_path or 'home'}")
+    return result
 
 
 def undefined_or_none(val: Any) -> Optional[Any]:
