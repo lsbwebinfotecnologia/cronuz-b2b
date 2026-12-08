@@ -604,6 +604,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
     const hasRestricted = user?.type === 'SELLER' && Array.isArray(user?.allowed_modules) && user.allowed_modules.length > 0;
     const canHorusSql = !hasRestricted || user?.allowed_modules?.includes('horus_sql') || user?.allowed_modules?.includes('logistics');
     const canAnaliseItens = !hasRestricted || user?.allowed_modules?.includes('horus_analise_itens') || user?.allowed_modules?.includes('horus_sql') || user?.allowed_modules?.includes('logistics');
+    const canFinanceiroDia = !hasRestricted || user?.allowed_modules?.includes('horus_financeiro_dia') || user?.allowed_modules?.includes('horus_financeiro_dia_baixar') || user?.allowed_modules?.includes('horus_financeiro_dia_editar') || user?.allowed_modules?.includes('horus_sql');
     const canDbm = !hasRestricted || user?.allowed_modules?.includes('dbm') || user?.allowed_modules?.includes('horus_sql');
     const subItems: { name: string; href: string; icon?: any }[] = [];
     if (horusSqlPedidos && canHorusSql) {
@@ -628,7 +629,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
     if (horusSqlConsignacaoFornecedores && canHorusSql) {
       subItems.push({ name: 'Acertos Consignação', href: '/horus-direct/consignacao-fornecedores', icon: ClipboardList });
     }
-    if (horusSqlFinanceiroDia && canHorusSql) {
+    if (horusSqlFinanceiroDia && canFinanceiroDia) {
       subItems.push({ name: 'Financeiro do Dia', href: '/horus-direct/financeiro-dia', icon: Wallet });
     }
     if (horusSqlDbm && canDbm) {
@@ -838,7 +839,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
         if (nav.name === 'Propostas' || nav.href === '/proposals') return userAllowedModules.includes('proposals');
         if (nav.name === 'Configurações' || nav.href === '/settings') return userAllowedModules.includes('settings');
         if (nav.name === 'Dropship' || nav.href.startsWith('/orders/dropship')) return userAllowedModules.includes('dropship');
-        if (nav.name === 'Horus Direct' || nav.href.startsWith('/horus-direct') || nav.name === 'DBM' || nav.href.startsWith('/dbm')) return userAllowedModules.includes('horus_analise_itens') || userAllowedModules.includes('horus_sql') || userAllowedModules.includes('dbm') || userAllowedModules.includes('logistics');
+        if (nav.name === 'Horus Direct' || nav.href.startsWith('/horus-direct') || nav.name === 'DBM' || nav.href.startsWith('/dbm')) return userAllowedModules.includes('horus_analise_itens') || userAllowedModules.includes('horus_financeiro_dia') || userAllowedModules.includes('horus_financeiro_dia_baixar') || userAllowedModules.includes('horus_financeiro_dia_editar') || userAllowedModules.includes('horus_sql') || userAllowedModules.includes('dbm') || userAllowedModules.includes('logistics');
         if (nav.name === 'Assinaturas' || nav.href === '/subscriptions') return userAllowedModules.includes('subscriptions');
         if (nav.name === 'Notificações' || nav.href === '/notifications') return userAllowedModules.includes('notifications');
         if (nav.name === 'Autores' || nav.href === '/authors') return userAllowedModules.includes('authors') || userAllowedModules.includes('products');

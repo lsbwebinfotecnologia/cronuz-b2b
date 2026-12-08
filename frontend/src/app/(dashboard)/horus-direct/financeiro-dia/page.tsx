@@ -14,14 +14,17 @@ import {
   Columns2,
   Copy,
   FileSpreadsheet,
+  History,
   Landmark,
   Layers,
   List,
   Loader2,
+  Pencil,
   PieChart,
   RefreshCw,
   Scale,
   Search,
+  ShieldCheck,
   Sparkles,
   Wallet,
   X,
@@ -44,6 +47,12 @@ interface BranchOption {
   technical_label: string;
 }
 
+interface UserPermissions {
+  can_view: boolean;
+  can_settle: boolean;
+  can_edit: boolean;
+}
+
 interface ContextResponse {
   company_id: number;
   today: string;
@@ -51,6 +60,8 @@ interface ContextResponse {
   sql_configured: boolean;
   horus_legacy_pagination: boolean;
   branches: BranchOption[];
+  permissions?: UserPermissions;
+  operator_name?: string;
 }
 
 interface BankAccountOption {
@@ -83,12 +94,51 @@ interface ExpenseOption {
   nom_despesa: string;
 }
 
+interface DepartmentOption {
+  cod_departamento: number;
+  nom_departamento: string;
+}
+
+interface CostCenterOption {
+  cod_departamento: number;
+  cod_centro_custo: number;
+  nom_centro_custo: string;
+}
+
 interface OptionsResponse {
   bank_accounts: BankAccountOption[];
   payment_forms: PaymentFormOption[];
   expense_groups: ExpenseGroupOption[];
   expenses: ExpenseOption[];
+  departments?: DepartmentOption[];
+  cost_centers?: CostCenterOption[];
   warnings?: string[];
+}
+
+interface AuditChangeItem {
+  field: string;
+  label: string;
+  from: any;
+  to: any;
+}
+
+interface AuditEntry {
+  id: number;
+  action: 'EDIT' | 'SETTLE';
+  tipo: 'PAGAR' | 'RECEBER';
+  cod_empresa: number;
+  cod_filial: number;
+  nro_lancamento: number;
+  cod_parcela: number;
+  parceiro_nome: string;
+  nro_documento: string;
+  user_id: number | null;
+  user_name: string;
+  user_email: string;
+  reason: string | null;
+  changes: AuditChangeItem[];
+  created_at: string | null;
+  created_at_br: string;
 }
 
 interface ReceivableRow {
@@ -142,7 +192,9 @@ interface PayableRow {
   parceiro_nome: string;
   parceiro_documento: string;
   departamento: string;
+  cod_departamento?: number;
   centro_custo: string;
+  cod_centro_custo?: number;
   grupo_despesa: string;
   cod_grup_desp: number;
   despesa: string;
@@ -275,7 +327,7 @@ interface OverviewResponse {
   };
 }
 
-type ViewMode = 'split' | 'payables' | 'receivables' | 'unified' | 'summary';
+type ViewMode = 'split' | 'payables' | 'receivables' | 'unified' | 'summary' | 'audit';
 type SortField = 'vencimento' | 'documento' | 'lancamento' | 'valor';
 type FooterTab = 'pagamento' | 'observacoes' | 'distribuicao';
 
@@ -409,7 +461,40 @@ export default function HorusDailyFinancialPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [settling, setSettling] = useState(false);
 
+  // Modal de Edição Direta de Lançamento + Histórico de Auditoria
+  const [editingRow, setEditingRow] = useState<FinancialRow | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editTitleHistory, setEditTitleHistory] = useState<AuditEntry[]>([]);
+  const [editForm, setEditForm] = useState({
+    data_vencimento: '',
+    valor_liquido: 0,
+    vlr_desp_cartorio: 0,
+    cod_forma: 0,
+    cod_banco: 0,
+    cod_agencia: 0,
+    cod_contac: 0,
+    nro_carteira: '',
+    nro_documento: '',
+    cod_departamento: 0,
+    cod_centro_custo: 0,
+    cod_grup_desp: 0,
+    cod_despesa: 0,
+    observacao: '',
+    linha_digitavel: '',
+    reason: '',
+  });
+
+  // Aba Histórico de Alterações & Baixas
+  const [auditItems, setAuditItems] = useState<AuditEntry[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditTypeFilter, setAuditTypeFilter] = useState<'ALL' | 'PAGAR' | 'RECEBER'>('ALL');
+  const [auditActionFilter, setAuditActionFilter] = useState<'ALL' | 'EDIT' | 'SETTLE'>('ALL');
+  const [auditSearch, setAuditSearch] = useState('');
+
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const canSettle = Boolean(context?.permissions ? context.permissions.can_settle : true);
+  const canEdit = Boolean(context?.permissions ? context.permissions.can_edit : true);
 
   // ── Catálogos Derivados de Bancos / Agências / Contas ──
   const uniqueBanks = useMemo(() => {
@@ -914,6 +999,8 @@ export default function HorusDailyFinancialPage() {
           cod_filial: row.cod_filial,
           nro_lancamento: row.nro_lancamento,
           cod_parcela: row.tipo === 'RECEBER' ? row.cod_parcela : 1,
+          parceiro_nome: row.parceiro_nome,
+          nro_documento: row.nro_documento,
           cod_empresa_pagto: d.cod_empresa_pagto || row.cod_empresa,
           cod_filial_pagto: d.cod_filial_pagto || row.cod_filial,
           cod_banco: d.cod_banco,
@@ -1008,13 +1095,163 @@ export default function HorusDailyFinancialPage() {
     }
   };
 
+  // ── 4B. Histórico de Alterações & Edição Direta de Lançamento ──
+  const fetchAudit = useCallback(async () => {
+    setAuditLoading(true);
+    try {
+      const token = getToken();
+      const params = new URLSearchParams();
+      if (auditTypeFilter !== 'ALL') params.set('tipo', auditTypeFilter);
+      if (auditActionFilter !== 'ALL') params.set('action', auditActionFilter);
+      if (auditSearch.trim()) params.set('search', auditSearch.trim());
+      params.set('limit', '200');
+      const res = await fetch(`${API_URL}/horus-direct/daily-financial/audit?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.detail || `Erro HTTP ${res.status} ao carregar histórico.`);
+      }
+      const body = await res.json();
+      setAuditItems(Array.isArray(body.items) ? body.items : []);
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao carregar histórico de alterações.');
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [auditTypeFilter, auditActionFilter, auditSearch]);
+
+  useEffect(() => {
+    if (viewMode === 'audit' && context) {
+      fetchAudit();
+    }
+  }, [viewMode, context, fetchAudit]);
+
+  const openEditModal = useCallback(async (row: FinancialRow) => {
+    if (!canEdit) {
+      toast.error('Seu usuário não possui privilégio para alterar lançamentos no Horus.');
+      return;
+    }
+    if (!isRowOpen(row)) {
+      toast.warning('Somente títulos em aberto podem ser alterados.');
+      return;
+    }
+    setEditingRow(row);
+    setEditTitleHistory([]);
+    setEditForm({
+      data_vencimento: row.data_vencimento || dateFrom,
+      valor_liquido: row.valor_liquido,
+      vlr_desp_cartorio: row.tipo === 'PAGAR' ? row.vlr_desp_cartorio || 0 : 0,
+      cod_forma: row.cod_forma || 0,
+      cod_banco: row.cod_banco || 0,
+      cod_agencia: row.cod_agencia || 0,
+      cod_contac: row.cod_contac || 0,
+      nro_carteira: row.tipo === 'RECEBER' ? row.nro_carteira || '' : '',
+      nro_documento: row.nro_documento || '',
+      cod_departamento: row.tipo === 'PAGAR' ? row.cod_departamento || 0 : 0,
+      cod_centro_custo: row.tipo === 'PAGAR' ? row.cod_centro_custo || 0 : 0,
+      cod_grup_desp: row.tipo === 'PAGAR' ? row.cod_grup_desp || 0 : 0,
+      cod_despesa: row.tipo === 'PAGAR' ? row.cod_despesa || 0 : 0,
+      observacao: row.observacao || '',
+      linha_digitavel: row.tipo === 'PAGAR' ? row.linha_digitavel || '' : '',
+      reason: '',
+    });
+
+    try {
+      const token = getToken();
+      const res = await fetch(
+        `${API_URL}/horus-direct/daily-financial/audit?tipo=${row.tipo}&nro_lancamento=${row.nro_lancamento}&limit=20`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) {
+        const body = await res.json();
+        setEditTitleHistory(Array.isArray(body.items) ? body.items : []);
+      }
+    } catch {
+      // silencioso no mini-histórico do modal
+    }
+  }, [canEdit, dateFrom]);
+
+  const handleSaveEdit = async () => {
+    if (!editingRow) return;
+    if (editForm.valor_liquido <= 0) {
+      toast.error('O valor do lançamento deve ser maior que zero.');
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      const token = getToken();
+      const payload: Record<string, any> = {
+        tipo: editingRow.tipo,
+        cod_empresa: editingRow.cod_empresa,
+        cod_filial: editingRow.cod_filial,
+        nro_lancamento: editingRow.nro_lancamento,
+        cod_parcela: editingRow.tipo === 'RECEBER' ? editingRow.cod_parcela : 1,
+        parceiro_nome: editingRow.parceiro_nome,
+        data_vencimento: editForm.data_vencimento,
+        valor_liquido: editForm.valor_liquido,
+        cod_forma: editForm.cod_forma,
+        cod_banco: editForm.cod_banco,
+        observacao: editForm.observacao,
+        reason: editForm.reason.trim() || null,
+      };
+      if (editingRow.tipo === 'PAGAR') {
+        payload.nro_documento = editForm.nro_documento;
+        payload.vlr_desp_cartorio = editForm.vlr_desp_cartorio;
+        payload.cod_departamento = editForm.cod_departamento;
+        payload.cod_centro_custo = editForm.cod_centro_custo;
+        payload.cod_grup_desp = editForm.cod_grup_desp;
+        payload.cod_despesa = editForm.cod_despesa;
+        payload.linha_digitavel = editForm.linha_digitavel;
+      } else {
+        payload.cod_agencia = editForm.cod_agencia;
+        payload.cod_contac = editForm.cod_contac;
+        payload.nro_carteira = editForm.nro_carteira;
+        payload.nro_documento = editingRow.nro_documento;
+      }
+
+      const res = await fetch(`${API_URL}/horus-direct/daily-financial/title`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body?.detail || `Erro HTTP ${res.status} ao alterar lançamento.`);
+      }
+      if (!body.changed) {
+        toast.info('Nenhuma alteração detectada neste lançamento.');
+      } else {
+        toast.success(
+          `Lançamento #${editingRow.nro_lancamento} alterado no Horus (${(body.changes || []).length} campo(s)) e registrado no histórico!`
+        );
+      }
+      setEditingRow(null);
+      await fetchOverview();
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao salvar alteração no Horus.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   // ── Atalhos de Teclado (Excel / Access Moderno) ──
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && confirmOpen) {
-        setConfirmOpen(false);
-        e.preventDefault();
-        return;
+      if (e.key === 'Escape') {
+        if (editingRow && !savingEdit) {
+          setEditingRow(null);
+          e.preventDefault();
+          return;
+        }
+        if (confirmOpen && !settling) {
+          setConfirmOpen(false);
+          e.preventDefault();
+          return;
+        }
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -1027,11 +1264,12 @@ export default function HorusDailyFinancialPage() {
         else if (e.key === '3') { setViewMode('receivables'); e.preventDefault(); }
         else if (e.key === '4') { setViewMode('unified'); e.preventDefault(); }
         else if (e.key === '5') { setViewMode('summary'); e.preventDefault(); }
+        else if (e.key === '6') { setViewMode('audit'); e.preventDefault(); }
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmOpen]);
+  }, [confirmOpen, settling, editingRow, savingEdit]);
 
   const handleShiftDay = (delta: number) => {
     if (!dateFrom) return;
@@ -1062,10 +1300,14 @@ export default function HorusDailyFinancialPage() {
                 <input
                   type="checkbox"
                   checked={allOpenSelected}
-                  disabled={openRows.length === 0}
+                  disabled={!canSettle || openRows.length === 0}
                   onChange={() => toggleSelectAllInList(rows)}
-                  title="Selecionar todos os títulos em aberto desta grade"
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                  title={
+                    canSettle
+                      ? 'Selecionar todos os títulos em aberto desta grade'
+                      : 'Sem privilégio para baixar títulos'
+                  }
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-30"
                 />
               </th>
               {tableType === 'UNIFIED' && (
@@ -1091,12 +1333,15 @@ export default function HorusDailyFinancialPage() {
                 </>
               )}
               <th className="px-2.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 text-center">Status</th>
+              {canEdit && (
+                <th className="px-2 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 text-center w-12">Edit.</th>
+              )}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[13px]">
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={compact ? 10 : 14} className="px-4 py-10 text-center text-slate-400">
+                <td colSpan={compact ? 11 : 15} className="px-4 py-10 text-center text-slate-400">
                   Nenhum lançamento encontrado para os filtros informados.
                 </td>
               </tr>
@@ -1127,7 +1372,7 @@ export default function HorusDailyFinancialPage() {
                     <td className="px-2.5 py-2 text-center" onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
-                        disabled={!open}
+                        disabled={!canSettle || !open}
                         checked={checked}
                         onChange={() => toggleSelectRow(row)}
                         className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-30"
@@ -1344,6 +1589,24 @@ export default function HorusDailyFinancialPage() {
                         {row.status}
                       </span>
                     </td>
+
+                    {/* Editar Direto (se usuário tiver privilégio) */}
+                    {canEdit && (
+                      <td className="px-2 py-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        {open ? (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(row)}
+                            title={`Alterar lançamento #${row.nro_lancamento} direto no Horus`}
+                            className="inline-flex items-center justify-center p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-700 dark:hover:bg-indigo-950/50 text-slate-600 dark:text-slate-300 transition"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-300 dark:text-slate-700">—</span>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 );
               })
@@ -1409,6 +1672,16 @@ export default function HorusDailyFinancialPage() {
               <h1 className="text-base md:text-lg font-bold text-slate-900 dark:text-white tracking-tight">
                 Financeiro do Dia — Receber &amp; Pagar (Horus Direct)
               </h1>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {canSettle && canEdit
+                  ? 'Baixa + Edição'
+                  : canSettle
+                  ? 'Somente Baixa'
+                  : canEdit
+                  ? 'Somente Edição'
+                  : 'Somente Leitura'}
+              </span>
               {data?.meta?.elapsed_ms !== undefined && (
                 <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
                   {data.meta.elapsed_ms}ms
@@ -1830,6 +2103,7 @@ export default function HorusDailyFinancialPage() {
                 ['receivables', `Baixa Contas a Receber (${filteredTotals.recCount})`, ArrowDownCircle, 'Alt+3'],
                 ['unified', `Extrato Unificado (${filteredTotals.recCount + filteredTotals.pagCount})`, List, 'Alt+4'],
                 ['summary', 'Resumos Gerenciais', PieChart, 'Alt+5'],
+                ['audit', 'Histórico de Alterações', History, 'Alt+6'],
               ] as const
             ).map(([id, label, Icon, hotkey]) => {
               const active = viewMode === id;
@@ -1907,6 +2181,137 @@ export default function HorusDailyFinancialPage() {
           renderOperationalTable(filteredReceivables, 'RECEBER', false)
         ) : viewMode === 'unified' ? (
           renderOperationalTable(unifiedRows, 'UNIFIED', false)
+        ) : viewMode === 'audit' ? (
+          /* ABA HISTÓRICO DE ALTERAÇÕES & BAIXAS (AUDITORIA POSTGRESQL) */
+          <div className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={auditTypeFilter}
+                  onChange={(e) => setAuditTypeFilter(e.target.value as any)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-[13px] font-medium"
+                >
+                  <option value="ALL">Tipo: Todos (CR + CP)</option>
+                  <option value="PAGAR">Contas a Pagar</option>
+                  <option value="RECEBER">Contas a Receber</option>
+                </select>
+                <select
+                  value={auditActionFilter}
+                  onChange={(e) => setAuditActionFilter(e.target.value as any)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-[13px] font-medium"
+                >
+                  <option value="ALL">Ação: Todas</option>
+                  <option value="EDIT">Somente Alterações</option>
+                  <option value="SETTLE">Somente Baixas</option>
+                </select>
+                <div className="relative">
+                  <Search className="h-4 w-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={auditSearch}
+                    onChange={(e) => setAuditSearch(e.target.value)}
+                    placeholder="Operador, parceiro, doc ou motivo..."
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-8 pr-3 py-1.5 text-[13px] w-64"
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={fetchAudit}
+                disabled={auditLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-[13px] font-semibold"
+              >
+                <RefreshCw className={`h-4 w-4 ${auditLoading ? 'animate-spin' : ''}`} />
+                Atualizar Histórico
+              </button>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-left border-collapse text-[13px]">
+                <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs">
+                  <tr>
+                    <th className="px-3 py-2.5">Data / Hora (BRT)</th>
+                    <th className="px-3 py-2.5">Operador</th>
+                    <th className="px-3 py-2.5 text-center">Ação</th>
+                    <th className="px-3 py-2.5">Título / Parceiro</th>
+                    <th className="px-3 py-2.5">Alterações (De → Para)</th>
+                    <th className="px-3 py-2.5">Motivo / Obs.</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {auditLoading ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
+                        <Loader2 className="h-5 w-5 animate-spin inline mr-2 text-indigo-600" />
+                        Carregando histórico de auditoria...
+                      </td>
+                    </tr>
+                  ) : auditItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
+                        Nenhuma alteração ou baixa registrada ainda para os filtros selecionados.
+                      </td>
+                    </tr>
+                  ) : (
+                    auditItems.map((entry) => (
+                      <tr key={entry.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 align-top">
+                        <td className="px-3 py-2.5 font-mono text-xs whitespace-nowrap text-slate-600 dark:text-slate-300">
+                          {entry.created_at_br}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">{entry.user_name}</div>
+                          {entry.user_email && <div className="text-xs text-slate-400">{entry.user_email}</div>}
+                        </td>
+                        <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                          <span
+                            className={`inline-flex px-2 py-0.5 rounded-full text-xs font-bold border ${
+                              entry.action === 'SETTLE'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                : 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300'
+                            }`}
+                          >
+                            {entry.action === 'SETTLE' ? 'BAIXA' : 'ALTERAÇÃO'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                            {entry.tipo === 'PAGAR' ? 'CP' : 'CR'} #{entry.nro_lancamento}
+                            {entry.tipo === 'RECEBER' ? `/${entry.cod_parcela}` : ''}
+                            {entry.nro_documento ? ` • Doc ${entry.nro_documento}` : ''}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
+                            {entry.parceiro_nome || '—'}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex flex-wrap gap-1.5">
+                            {(entry.changes || []).map((c, idx) => (
+                              <span
+                                key={idx}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700"
+                              >
+                                <strong className="text-slate-900 dark:text-white">{c.label}:</strong>
+                                <span className="line-through text-slate-400 font-mono">
+                                  {c.from === null || c.from === '' ? '—' : String(c.from)}
+                                </span>
+                                <span>→</span>
+                                <span className="font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                                  {c.to === null || c.to === '' ? '—' : String(c.to)}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300 max-w-[220px] break-words">
+                          {entry.reason || '—'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         ) : (
           /* RESUMOS */
           data && (
@@ -2004,7 +2409,7 @@ export default function HorusDailyFinancialPage() {
       </div>
 
       {/* ── Painel Inferior Estilo Access Moderno ("Informações de Pagamento / Baixa") ── */}
-      {viewMode !== 'summary' && (
+      {viewMode !== 'summary' && viewMode !== 'audit' && (
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
           <div className="px-4 pt-2 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1">
@@ -2031,14 +2436,33 @@ export default function HorusDailyFinancialPage() {
             </div>
 
             {activeRow && (
-              <span className="pb-1.5 text-xs text-slate-500 dark:text-slate-400 truncate max-w-md">
-                Foco: <strong className="text-slate-800 dark:text-slate-200">#{activeRow.nro_lancamento} — {activeRow.parceiro_nome}</strong>
-              </span>
+              <div className="pb-1.5 flex items-center gap-2">
+                <span className="text-xs text-slate-500 dark:text-slate-400 truncate max-w-sm">
+                  Foco: <strong className="text-slate-800 dark:text-slate-200">#{activeRow.nro_lancamento} — {activeRow.parceiro_nome}</strong>
+                </span>
+                {canEdit && isRowOpen(activeRow) && (
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(activeRow)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-xs font-semibold transition"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    Alterar Lançamento
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
           <div className="p-4">
-            {footerTab === 'pagamento' && (
+            {footerTab === 'pagamento' && !canSettle ? (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-[13px] text-amber-800 dark:text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  Seu usuário está em modo <strong>consulta</strong> para baixas. Para executar baixas no Horus, solicite ao administrador o privilégio <strong>Financeiro do Dia — Baixar Títulos</strong> em <em>Empresas → Usuários</em>.
+                </span>
+              </div>
+            ) : footerTab === 'pagamento' && (
               <div className="space-y-3.5">
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                   {/* Data Pagto + Forma Pagto */}
@@ -2367,6 +2791,374 @@ export default function HorusDailyFinancialPage() {
                   {settling ? 'Gravando no Horus...' : 'Executar Baixa Agora'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Modal de Alteração Direta de Lançamento no Horus (+ Histórico do Título) ── */}
+      {editingRow && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !savingEdit && setEditingRow(null)}
+        >
+          <div
+            className="w-full max-w-3xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-indigo-50/70 dark:bg-indigo-950/40 border-b border-indigo-200/70 dark:border-indigo-900 flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                      editingRow.tipo === 'PAGAR' ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {editingRow.tipo === 'PAGAR' ? 'CONTA A PAGAR' : 'CONTA A RECEBER'}
+                  </span>
+                  <span className="text-xs font-mono font-bold text-slate-600 dark:text-slate-300">
+                    #{editingRow.nro_lancamento}
+                    {editingRow.tipo === 'RECEBER' ? `/${editingRow.cod_parcela}` : ''} • {editingRow.filial_nome}
+                  </span>
+                </div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">
+                  Alterar Lançamento — {editingRow.parceiro_nome}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => setEditingRow(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-white/70 dark:hover:bg-slate-800"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 flex-1 text-[13px]">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                    Data de Vencimento
+                  </label>
+                  <input
+                    type="date"
+                    value={editForm.data_vencimento}
+                    onChange={(e) => setEditForm((f) => ({ ...f, data_vencimento: e.target.value }))}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-mono font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                    Valor Líquido (R$)
+                  </label>
+                  <CurrencyInput
+                    value={editForm.valor_liquido}
+                    onChangeValue={(v) => setEditForm((f) => ({ ...f, valor_liquido: v }))}
+                    prefixStr="R$ "
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-mono font-bold text-right"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                    Forma de Pagamento
+                  </label>
+                  <select
+                    value={editForm.cod_forma}
+                    onChange={(e) => setEditForm((f) => ({ ...f, cod_forma: Number(e.target.value) }))}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-medium"
+                  >
+                    <option value={0}>(Sem forma)</option>
+                    {options.payment_forms.map((fp) => (
+                      <option key={fp.cod_forma} value={fp.cod_forma}>
+                        {fp.nom_forma}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Campos Bancários */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                    Banco
+                  </label>
+                  <select
+                    value={editForm.cod_banco}
+                    onChange={(e) => {
+                      const b = Number(e.target.value);
+                      const ags = getAgenciesForBank(b);
+                      const firstAg = ags.length > 0 ? ags[0].cod_agencia : 0;
+                      const ccs = firstAg ? getAccountsForBankAgency(b, firstAg) : [];
+                      setEditForm((f) => ({
+                        ...f,
+                        cod_banco: b,
+                        cod_agencia: firstAg,
+                        cod_contac: ccs.length > 0 ? ccs[0].cod_contac : 0,
+                        nro_carteira: ccs.length > 0 ? ccs[0].nro_carteira : '',
+                      }));
+                    }}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-medium"
+                  >
+                    <option value={0}>(Sem banco)</option>
+                    {uniqueBanks.map((b) => (
+                      <option key={b.cod_banco} value={b.cod_banco}>
+                        {b.cod_banco} - {b.nome_banco}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {editingRow.tipo === 'RECEBER' ? (
+                  <>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Agência
+                      </label>
+                      <select
+                        value={editForm.cod_agencia}
+                        disabled={!editForm.cod_banco}
+                        onChange={(e) => {
+                          const ag = Number(e.target.value);
+                          const ccs = ag ? getAccountsForBankAgency(editForm.cod_banco, ag) : [];
+                          setEditForm((f) => ({
+                            ...f,
+                            cod_agencia: ag,
+                            cod_contac: ccs.length > 0 ? ccs[0].cod_contac : 0,
+                            nro_carteira: ccs.length > 0 ? ccs[0].nro_carteira : '',
+                          }));
+                        }}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-medium disabled:opacity-45"
+                      >
+                        <option value={0}>(Sem agência)</option>
+                        {getAgenciesForBank(editForm.cod_banco).map((a) => (
+                          <option key={a.cod_agencia} value={a.cod_agencia}>
+                            {a.cod_agencia} - {a.nome_agencia}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Conta Corrente
+                      </label>
+                      <select
+                        value={editForm.cod_contac}
+                        disabled={!editForm.cod_agencia}
+                        onChange={(e) => {
+                          const cc = Number(e.target.value);
+                          const acc = findBankAccount(editForm.cod_banco, editForm.cod_agencia, cc);
+                          setEditForm((f) => ({
+                            ...f,
+                            cod_contac: cc,
+                            nro_carteira: acc ? acc.nro_carteira : f.nro_carteira,
+                          }));
+                        }}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-medium disabled:opacity-45"
+                      >
+                        <option value={0}>(Sem conta)</option>
+                        {getAccountsForBankAgency(editForm.cod_banco, editForm.cod_agencia).map((cc) => (
+                          <option key={cc.cod_contac} value={cc.cod_contac}>
+                            {cc.num_cc} {cc.nome_contac ? `— ${cc.nome_contac}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Nº Duplicata
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={12}
+                        value={editForm.nro_documento}
+                        onChange={(e) => setEditForm((f) => ({ ...f, nro_documento: e.target.value.toUpperCase() }))}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-mono uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Desp. Cartório (R$)
+                      </label>
+                      <CurrencyInput
+                        value={editForm.vlr_desp_cartorio}
+                        onChangeValue={(v) => setEditForm((f) => ({ ...f, vlr_desp_cartorio: v }))}
+                        prefixStr="R$ "
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-mono text-right"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Classificação Contas a Pagar */}
+              {editingRow.tipo === 'PAGAR' && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Grupo de Despesa
+                      </label>
+                      <select
+                        value={editForm.cod_grup_desp}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, cod_grup_desp: Number(e.target.value), cod_despesa: 0 }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2"
+                      >
+                        <option value={0}>(Sem grupo)</option>
+                        {options.expense_groups.map((g) => (
+                          <option key={g.cod_grup_desp} value={g.cod_grup_desp}>
+                            {g.nom_grup_desp}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Despesa
+                      </label>
+                      <select
+                        value={editForm.cod_despesa}
+                        onChange={(e) => setEditForm((f) => ({ ...f, cod_despesa: Number(e.target.value) }))}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2"
+                      >
+                        <option value={0}>(Sem despesa)</option>
+                        {options.expenses
+                          .filter((d) => !editForm.cod_grup_desp || d.cod_grup_desp === editForm.cod_grup_desp)
+                          .map((d) => (
+                            <option key={d.cod_despesa} value={d.cod_despesa}>
+                              {d.nom_despesa}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Departamento
+                      </label>
+                      <select
+                        value={editForm.cod_departamento}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, cod_departamento: Number(e.target.value), cod_centro_custo: 0 }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2"
+                      >
+                        <option value={0}>(Sem departamento)</option>
+                        {(options.departments || []).map((dep) => (
+                          <option key={dep.cod_departamento} value={dep.cod_departamento}>
+                            {dep.nom_departamento}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Centro de Custo
+                      </label>
+                      <select
+                        value={editForm.cod_centro_custo}
+                        onChange={(e) => setEditForm((f) => ({ ...f, cod_centro_custo: Number(e.target.value) }))}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2"
+                      >
+                        <option value={0}>(Sem centro de custo)</option>
+                        {(options.cost_centers || [])
+                          .filter((cc) => !editForm.cod_departamento || cc.cod_departamento === editForm.cod_departamento)
+                          .map((cc) => (
+                            <option key={`${cc.cod_departamento}-${cc.cod_centro_custo}`} value={cc.cod_centro_custo}>
+                              {cc.nom_centro_custo}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      Linha Digitável
+                    </label>
+                    <input
+                      type="text"
+                      value={editForm.linha_digitavel}
+                      onChange={(e) => setEditForm((f) => ({ ...f, linha_digitavel: e.target.value }))}
+                      placeholder="Código de barras / linha digitável do boleto"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  Observação do Título no Horus (gravada em CAIXA ALTA)
+                </label>
+                <textarea
+                  rows={2}
+                  value={editForm.observacao}
+                  onChange={(e) => setEditForm((f) => ({ ...f, observacao: e.target.value }))}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 uppercase"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-indigo-700 dark:text-indigo-300 mb-1">
+                  Motivo da Alteração (gravado no Histórico de Auditoria Cronuz)
+                </label>
+                <input
+                  type="text"
+                  value={editForm.reason}
+                  onChange={(e) => setEditForm((f) => ({ ...f, reason: e.target.value }))}
+                  placeholder="Ex: Prorrogação negociada com fornecedor / Ajuste de vencimento"
+                  className="w-full rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/40 dark:bg-indigo-950/30 px-3 py-2"
+                />
+              </div>
+
+              {/* Mini-Histórico deste Lançamento */}
+              {editTitleHistory.length > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-2">
+                  <div className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <History className="h-3.5 w-3.5 text-indigo-600" />
+                    Histórico Anterior deste Lançamento ({editTitleHistory.length})
+                  </div>
+                  <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                    {editTitleHistory.map((h) => (
+                      <div key={h.id} className="text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-slate-400">{h.created_at_br}</span>
+                        <strong className="text-slate-800 dark:text-slate-100">{h.user_name}</strong>
+                        <span>({h.action === 'SETTLE' ? 'Baixa' : 'Alteração'}):</span>
+                        {(h.changes || []).map((c, i) => (
+                          <span key={i} className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono">
+                            {c.label}: {String(c.from ?? '—')} → {String(c.to ?? '—')}
+                          </span>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-700 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => setEditingRow(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-semibold"
+              >
+                Cancelar (Esc)
+              </button>
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={handleSaveEdit}
+                className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold shadow-sm transition disabled:opacity-50"
+              >
+                {savingEdit ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                {savingEdit ? 'Salvando no Horus...' : 'Salvar Alteração + Registrar Histórico'}
+              </button>
             </div>
           </div>
         </div>

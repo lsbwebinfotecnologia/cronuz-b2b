@@ -114,6 +114,7 @@ from app.api import horus_dynamic_reports as horus_dynamic_reports_api
 from app.api import horus_supplier_consignment as horus_supplier_consignment_api
 from app.models import horus_supplier_consignment as horus_supplier_consignment_models
 from app.api import horus_daily_financial as horus_daily_financial_api
+from app.models import horus_daily_financial_audit as horus_daily_financial_audit_models
 from app.api import cafeteria as cafeteria_api
 from app.api import bookinfo_metadata
 from app.api import backorders as backorders_api
@@ -205,6 +206,7 @@ horus_rec_template_models.Base.metadata.create_all(bind=engine)
 horus_purchase_models.Base.metadata.create_all(bind=engine)
 horus_dynamic_report_models.Base.metadata.create_all(bind=engine)
 horus_supplier_consignment_models.Base.metadata.create_all(bind=engine)
+horus_daily_financial_audit_models.Base.metadata.create_all(bind=engine)
 try:
     from sqlalchemy import text as _sql_text
     with engine.begin() as _conn:

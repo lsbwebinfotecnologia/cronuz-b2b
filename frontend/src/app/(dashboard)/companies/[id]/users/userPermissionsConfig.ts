@@ -31,7 +31,10 @@ import {
   Store,
   Send,
   BarChart3,
-  Ticket
+  Ticket,
+  Wallet,
+  CheckCircle2,
+  Pencil
 } from 'lucide-react';
 
 export interface InitialPageOption {
@@ -63,6 +66,7 @@ export const INITIAL_PAGE_OPTIONS: InitialPageOption[] = [
   { value: '/orders/dropship', label: 'Dropship (Erdos)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/analise-itens', label: 'Horus Direct — Análise de Itens & Reposição', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/consignacao-fornecedores', label: 'Horus Direct — Acertos de Consignação (Fornecedores)', group: 'Horus, Logística & Estoque' },
+  { value: '/horus-direct/financeiro-dia', label: 'Horus Direct — Financeiro do Dia (Receber × Pagar)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/pedidos', label: 'Horus Direct — Pedidos (SQL)', group: 'Horus, Logística & Estoque' },
   { value: '/dbm', label: 'DBM (Catálogo & Metadados)', group: 'Horus, Logística & Estoque' },
   { value: '/products', label: 'Catálogo de Produtos', group: 'CRM, Catálogo & Comercial' },
@@ -283,6 +287,30 @@ export const MODULE_PERMISSIONS_LIST: ModulePermissionItem[] = [
     category: 'horus_logistics',
     icon: BarChart3,
     companyCheck: (c) => Boolean(c?.horus_sql_feature_analise_itens || c?.module_horus_sql),
+  },
+  {
+    id: 'horus_financeiro_dia',
+    label: 'Horus Direct — Financeiro do Dia (Visualizar)',
+    description: 'Consulta e exportação Excel de Contas a Receber e a Pagar do dia no Horus (somente leitura)',
+    category: 'horus_logistics',
+    icon: Wallet,
+    companyCheck: (c) => Boolean(c?.horus_sql_feature_financeiro_dia || c?.module_horus_sql),
+  },
+  {
+    id: 'horus_financeiro_dia_baixar',
+    label: 'Horus Direct — Financeiro do Dia (Baixar Títulos)',
+    description: 'Privilégio para executar baixa individual ou em lote no Horus (CR/CP) com seleção de Banco, Agência e Conta',
+    category: 'horus_logistics',
+    icon: CheckCircle2,
+    companyCheck: (c) => Boolean(c?.horus_sql_feature_financeiro_dia || c?.module_horus_sql),
+  },
+  {
+    id: 'horus_financeiro_dia_editar',
+    label: 'Horus Direct — Financeiro do Dia (Alterar Lançamentos)',
+    description: 'Privilégio para alterar diretamente vencimento, valor, forma, banco, classificação e observação com auditoria',
+    category: 'horus_logistics',
+    icon: Pencil,
+    companyCheck: (c) => Boolean(c?.horus_sql_feature_financeiro_dia || c?.module_horus_sql),
   },
   {
     id: 'dbm',
