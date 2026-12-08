@@ -39,6 +39,7 @@ from app.core.dependencies import get_current_user
 from app.db.session import get_db
 from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
 from app.models.company_settings import CompanySettings
+from app.models.horus_daily_financial_audit import HorusDailyFinancialAudit
 from app.models.seller_branch import SellerBranch
 
 logger = logging.getLogger("cronuz.horus_daily_financial")
@@ -46,6 +47,62 @@ logger = logging.getLogger("cronuz.horus_daily_financial")
 router = APIRouter(prefix="/horus-direct/daily-financial", tags=["horus-daily-financial"])
 
 BRT_TZ = timezone(timedelta(hours=-3))
+
+# Cache em memória das colunas reais de bancos por seller (evita divergências DESC_BANCO vs NOM_BANCO entre versões do Horus)
+_BANK_SCHEMA_CACHE: Dict[int, Dict[str, Any]] = {}
+_BANK_SCHEMA_TTL_SECONDS = 1800
+
+
+def _resolve_bank_schema_cols(sql_client: HorusSQLClient, company_id: int) -> Dict[str, Optional[str]]:
+    """
+    Detecta automaticamente os nomes reais das colunas de `BBANCOS`, `BAGENCIAS` e `BCONTAC_GERAL`
+    no SQL Server do seller (ex.: `DESC_BANCO` vs `NOM_BANCO`, `DESC_AGENCIA` vs `NOM_AGENCIA`,
+    `NRO_CONTAC` vs `NUM_CONTAC`). Resultado fica em cache em memória por 30 minutos.
+    """
+    now = time.time()
+    cached = _BANK_SCHEMA_CACHE.get(company_id)
+    if cached and (now - cached["ts"]) < _BANK_SCHEMA_TTL_SECONDS:
+        return cached["cols"]
+
+    cols_by_table: Dict[str, set] = defaultdict(set)
+    try:
+        meta_rows = sql_client.query(
+            """
+            SELECT UPPER(TABLE_NAME) AS TBL, UPPER(COLUMN_NAME) AS COL
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE UPPER(TABLE_NAME) IN ('BBANCOS', 'BAGENCIAS', 'BCONTAC_GERAL')
+            """,
+            max_rows=500,
+        )
+        for r in meta_rows:
+            tbl = str(r.get("TBL") or "").strip().upper()
+            col = str(r.get("COL") or "").strip().upper()
+            if tbl and col:
+                cols_by_table[tbl].add(col)
+    except Exception as exc:
+        logger.warning("[DailyFinancial] Aviso ao inspecionar INFORMATION_SCHEMA para bancos company=%s: %s", company_id, exc)
+
+    def _pick(table: str, candidates: Tuple[str, ...]) -> Optional[str]:
+        avail = cols_by_table.get(table, set())
+        for c in candidates:
+            if c in avail:
+                return c
+        return None
+
+    resolved = {
+        "bank_name_col": _pick("BBANCOS", ("DESC_BANCO", "NOM_BANCO", "NOME_BANCO", "RAZAO_BANCO")),
+        "agency_name_col": _pick("BAGENCIAS", ("DESC_AGENCIA", "NOM_AGENCIA", "NOME_AGENCIA")),
+        "account_num_col": _pick("BCONTAC_GERAL", ("NRO_CONTAC", "NUM_CONTAC", "COD_CONTAC")),
+        "account_desc_col": _pick("BCONTAC_GERAL", ("DESC_CONTAC", "NOM_CONTAC", "NOME_CONTAC")),
+    }
+    _BANK_SCHEMA_CACHE[company_id] = {"ts": now, "cols": resolved}
+    return resolved
+
+
+def _sql_bank_name_expr(bank_name_col: Optional[str], alias: str = "BB") -> str:
+    if bank_name_col:
+        return f"CAST(RTRIM(LTRIM(ISNULL(NULLIF({alias}.{bank_name_col}, ''), N''))) AS NVARCHAR(160))"
+    return "CAST(N'' AS NVARCHAR(160))"
 
 
 # ── Helpers de Contexto, Datas e Filiais ─────────────────────────────────────
@@ -78,6 +135,108 @@ def _extract_user_info(current_user: Any) -> Tuple[Optional[int], bool, Optional
         user_id = getattr(current_user, "id", None)
         comp_id = getattr(current_user, "company_id", None)
     return (int(user_id) if user_id else None, is_master, int(comp_id) if comp_id else None)
+
+
+def _extract_user_profile(current_user: Any) -> Dict[str, Any]:
+    uid, is_master, cid = _extract_user_info(current_user)
+    if isinstance(current_user, dict):
+        name = str(current_user.get("name") or current_user.get("full_name") or "").strip()
+        email = str(current_user.get("email") or "").strip()
+        allowed = current_user.get("allowed_modules")
+    else:
+        name = str(getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or "").strip()
+        email = str(getattr(current_user, "email", None) or "").strip()
+        allowed = getattr(current_user, "allowed_modules", None)
+
+    allowed_set = set(str(x).strip() for x in allowed) if isinstance(allowed, list) else set()
+    has_restricted = (not is_master) and isinstance(allowed, list) and len(allowed) > 0
+
+    if is_master or not has_restricted:
+        can_view = True
+        can_settle = True
+        can_edit = True
+    else:
+        can_settle = "horus_financeiro_dia_baixar" in allowed_set
+        can_edit = "horus_financeiro_dia_editar" in allowed_set
+        can_view = (
+            "horus_financeiro_dia" in allowed_set
+            or "horus_sql" in allowed_set
+            or can_settle
+            or can_edit
+        )
+
+    return {
+        "user_id": uid,
+        "user_name": name or email or "Operador",
+        "user_email": email,
+        "is_master": is_master,
+        "company_id": cid,
+        "permissions": {
+            "can_view": can_view,
+            "can_settle": can_settle,
+            "can_edit": can_edit,
+        },
+    }
+
+
+def _assert_permission(profile: Dict[str, Any], required: Literal["view", "settle", "edit"]) -> None:
+    perms = profile.get("permissions") or {}
+    if required == "view" and not perms.get("can_view"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu usuário não possui privilégio para visualizar o Financeiro do Dia. Solicite ao administrador a permissão 'Financeiro do Dia — Visualizar'.",
+        )
+    if required == "settle" and not perms.get("can_settle"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu usuário não possui privilégio para baixar títulos no Horus. Solicite ao administrador a permissão 'Financeiro do Dia — Baixar Títulos'.",
+        )
+    if required == "edit" and not perms.get("can_edit"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu usuário não possui privilégio para alterar lançamentos no Horus. Solicite ao administrador a permissão 'Financeiro do Dia — Alterar Lançamentos'.",
+        )
+
+
+def _record_audit_log(
+    db: Session,
+    *,
+    company_id: int,
+    profile: Dict[str, Any],
+    action: Literal["SETTLE", "EDIT"],
+    tipo: Literal["PAGAR", "RECEBER"],
+    cod_empresa: int,
+    cod_filial: int,
+    nro_lancamento: int,
+    cod_parcela: int = 1,
+    parceiro_nome: str = "",
+    nro_documento: str = "",
+    reason: Optional[str] = None,
+    before_data: Optional[Dict[str, Any]] = None,
+    after_data: Optional[Dict[str, Any]] = None,
+    changes: Optional[List[Dict[str, Any]]] = None,
+) -> HorusDailyFinancialAudit:
+    entry = HorusDailyFinancialAudit(
+        company_id=int(company_id),
+        user_id=profile.get("user_id"),
+        user_name=str(profile.get("user_name") or "")[:200],
+        user_email=str(profile.get("user_email") or "")[:200],
+        action=action,
+        tipo=tipo,
+        cod_empresa=int(cod_empresa),
+        cod_filial=int(cod_filial),
+        nro_lancamento=int(nro_lancamento),
+        cod_parcela=int(cod_parcela or 1),
+        parceiro_nome=str(parceiro_nome or "")[:255],
+        nro_documento=str(nro_documento or "")[:80],
+        reason=(reason or "").strip()[:500] or None,
+        before_json=before_data,
+        after_json=after_data,
+        changes_json=changes or [],
+        created_at=datetime.now(BRT_TZ),
+    )
+    db.add(entry)
+    return entry
 
 
 def _resolve_company_id(current_user: Any, company_id: Optional[int] = None) -> int:
@@ -284,8 +443,10 @@ def _build_receivables_query(
     search: Optional[str],
     limit_rows: int,
     legacy_pagination: bool,
+    bank_name_col: Optional[str] = "DESC_BANCO",
 ) -> Tuple[str, Tuple[Any, ...], str]:
     cte_branches = _build_branches_cte(target_branches)
+    bank_name_expr = _sql_bank_name_expr(bank_name_col, "BB")
     dt_from = f"{date_from} 00:00:00"
     dt_to = f"{date_to} 23:59:59"
 
@@ -386,7 +547,7 @@ def _build_receivables_query(
             ISNULL(PA.COD_AGENCIA, 0) AS cod_agencia,
             ISNULL(PA.COD_CONTAC, 0) AS cod_contac,
             CAST(RTRIM(LTRIM(ISNULL(PA.NRO_CARTEIRA, ''))) AS NVARCHAR(30)) AS nro_carteira,
-            CAST(RTRIM(LTRIM(ISNULL(NULLIF(BB.NOM_BANCO, ''), N''))) AS NVARCHAR(160)) AS banco_nome,
+            {bank_name_expr} AS banco_nome,
             ISNULL(LR.COD_CLI, 0) AS cod_cli,
             CAST(RTRIM(LTRIM(ISNULL(C.NOM_CLI, N'(CLIENTE NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS parceiro_nome,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(C.CNPJ, ''), ISNULL(C.CPF, '')))) AS NVARCHAR(40)) AS parceiro_documento,
@@ -488,8 +649,10 @@ def _build_payables_query(
     search: Optional[str],
     limit_rows: int,
     legacy_pagination: bool,
+    bank_name_col: Optional[str] = "DESC_BANCO",
 ) -> Tuple[str, Tuple[Any, ...], str]:
     cte_branches = _build_branches_cte(target_branches)
+    bank_name_expr = _sql_bank_name_expr(bank_name_col, "BB")
     dt_from = f"{date_from} 00:00:00"
     dt_to = f"{date_to} 23:59:59"
 
@@ -589,7 +752,9 @@ def _build_payables_query(
             CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, N'(FORNECEDOR NÃO IDENTIFICADO)'))) AS NVARCHAR(255)) AS parceiro_nome,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.CNPF_CNPJ, ''), ISNULL(FG.CPF, '')))) AS NVARCHAR(40)) AS parceiro_documento,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(DEP.NOM_DEPARTAMENTO, ''), N''))) AS NVARCHAR(200)) AS departamento,
+            ISNULL(CP.COD_DEPARTAMENTO, 0) AS cod_departamento,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(CC.NOM_CENTRO_CUSTO, ''), N''))) AS NVARCHAR(200)) AS centro_custo,
+            ISNULL(CP.COD_CENTRO_CUSTO, 0) AS cod_centro_custo,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(DGG.NOM_GRUP_DESP, ''), N'(SEM GRUPO)'))) AS NVARCHAR(200)) AS grupo_despesa,
             ISNULL(CP.COD_GRUP_DESP, 0) AS cod_grup_desp,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(DG.NOM_DESPESA, ''), N''))) AS NVARCHAR(200)) AS despesa,
@@ -600,7 +765,7 @@ def _build_payables_query(
             ISNULL(CP.COD_AGENCIA_PAGTO, 0) AS cod_agencia,
             ISNULL(CP.COD_CONTAC_PAGTO, 0) AS cod_contac,
             CAST(ISNULL(CP.VLR_DESP_CARTORIO, 0) AS FLOAT) AS vlr_desp_cartorio,
-            CAST(RTRIM(LTRIM(ISNULL(NULLIF(BB.NOM_BANCO, ''), N''))) AS NVARCHAR(160)) AS banco_nome,
+            {bank_name_expr} AS banco_nome,
             CAST(RTRIM(LTRIM(ISNULL(CP.OBS_CPAGAR, ''))) AS NVARCHAR(400)) AS observacao,
             CAST(RTRIM(LTRIM(ISNULL(CP.LINHA_DIGITAVEL, ''))) AS NVARCHAR(120)) AS linha_digitavel,
             CASE
@@ -669,7 +834,7 @@ def _build_payables_query(
         "B.branch_id, B.filial_nome, B.cod_empresa, B.cod_filial, "
         "B.nro_lancamento, B.nro_duplicata, B.origem, B.is_projection, "
         "B.cod_fornecedor, B.parceiro_nome, B.parceiro_documento, "
-        "B.departamento, B.centro_custo, B.grupo_despesa, B.cod_grup_desp, B.despesa, B.cod_despesa, "
+        "B.departamento, B.cod_departamento, B.centro_custo, B.cod_centro_custo, B.grupo_despesa, B.cod_grup_desp, B.despesa, B.cod_despesa, "
         "B.forma_pagto, B.cod_forma, B.cod_banco, B.cod_agencia, B.cod_contac, B.vlr_desp_cartorio, "
         "B.banco_nome, B.observacao, B.linha_digitavel, "
         "B.status, B.data_emissao, B.data_vencimento, B.data_pagamento, "
@@ -791,7 +956,9 @@ def _serialize_payable(r: Dict[str, Any]) -> Dict[str, Any]:
         "parceiro_nome": str(r.get("parceiro_nome") or "").strip(),
         "parceiro_documento": str(r.get("parceiro_documento") or "").strip(),
         "departamento": str(r.get("departamento") or "").strip(),
+        "cod_departamento": int(r.get("cod_departamento") or 0),
         "centro_custo": str(r.get("centro_custo") or "").strip(),
+        "cod_centro_custo": int(r.get("cod_centro_custo") or 0),
         "grupo_despesa": str(r.get("grupo_despesa") or "(SEM GRUPO)").strip(),
         "cod_grup_desp": int(r.get("cod_grup_desp") or 0),
         "despesa": str(r.get("despesa") or "").strip(),
@@ -1089,6 +1256,9 @@ def _execute_daily_queries(
     except HorusSQLConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    bank_schema = _resolve_bank_schema_cols(sql_client, company_id)
+    bank_name_col = bank_schema.get("bank_name_col")
+
     rec_sql, rec_params, pag_mode = _build_receivables_query(
         target_branches=target_branches,
         date_from=date_from,
@@ -1100,6 +1270,7 @@ def _execute_daily_queries(
         search=search,
         limit_rows=limit_per_side,
         legacy_pagination=legacy_pagination,
+        bank_name_col=bank_name_col,
     )
     pag_sql, pag_params, _ = _build_payables_query(
         target_branches=target_branches,
@@ -1113,6 +1284,7 @@ def _execute_daily_queries(
         search=search,
         limit_rows=limit_per_side,
         legacy_pagination=legacy_pagination,
+        bank_name_col=bank_name_col,
     )
     ov_sql, ov_params = _build_overdue_summary_query(
         target_branches=target_branches,
@@ -1187,9 +1359,11 @@ def get_daily_financial_context(
     db: Session = Depends(get_db),
     current_user: Any = Depends(get_current_user),
 ):
-    _, is_master, _ = _extract_user_info(current_user)
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
     cid = _resolve_company_id(current_user, company_id)
     settings = _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "view")
     branches = _load_seller_branches(db, cid, settings, is_master=is_master)
     sql_configured = bool(
         settings.horus_sql_enabled
@@ -1205,6 +1379,8 @@ def get_daily_financial_context(
         "sql_configured": sql_configured,
         "horus_legacy_pagination": bool(getattr(settings, "horus_legacy_pagination", False)),
         "branches": branches,
+        "permissions": profile["permissions"],
+        "operator_name": profile["user_name"],
     }
 
 
@@ -1223,9 +1399,11 @@ def get_daily_financial_overview(
     db: Session = Depends(get_db),
     current_user: Any = Depends(get_current_user),
 ):
-    _, is_master, _ = _extract_user_info(current_user)
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
     cid = _resolve_company_id(current_user, company_id)
     settings = _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "view")
 
     today_iso = _today_brt_iso()
     d_from = _validate_iso_date(date_from, today_iso, "date_from")
@@ -1273,9 +1451,11 @@ def export_daily_financial_xlsx(
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    _, is_master, _ = _extract_user_info(current_user)
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
     cid = _resolve_company_id(current_user, company_id)
     settings = _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "view")
 
     today_iso = _today_brt_iso()
     d_from = _validate_iso_date(date_from, today_iso, "date_from")
@@ -1472,34 +1652,44 @@ def get_daily_financial_options(
       - Formas de pagamento (`FORMA_PAGTO`)
       - Grupos de despesa (`DESPESAGRP_GERAL`) e Despesas (`DESPESAS_GERAL`)
     """
-    _, is_master, _ = _extract_user_info(current_user)
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
     cid = _resolve_company_id(current_user, company_id)
     _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "view")
 
     try:
         sql = HorusSQLClient(db, cid)
     except HorusSQLConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    bank_schema = _resolve_bank_schema_cols(sql, cid)
+    b_name_sql = f"b.{bank_schema['bank_name_col']}" if bank_schema.get("bank_name_col") else "CAST(cg.COD_BANCO AS NVARCHAR(40))"
+    ag_name_sql = f"ag.{bank_schema['agency_name_col']}" if bank_schema.get("agency_name_col") else "CAST(cg.COD_AGENCIA AS NVARCHAR(40))"
+    cc_num_sql = f"cg.{bank_schema['account_num_col']}" if bank_schema.get("account_num_col") else "CAST(cg.COD_CONTAC AS NVARCHAR(40))"
+    cc_desc_sql = f"cg.{bank_schema['account_desc_col']}" if bank_schema.get("account_desc_col") else "N''"
+
     bank_accounts: List[Dict[str, Any]] = []
     payment_forms: List[Dict[str, Any]] = []
     expense_groups: List[Dict[str, Any]] = []
     expenses: List[Dict[str, Any]] = []
+    departments: List[Dict[str, Any]] = []
+    cost_centers: List[Dict[str, Any]] = []
     errors: List[str] = []
 
     try:
         rows_b = sql.query(
-            """
+            f"""
             SELECT
                 cg.COD_EMPRESA,
                 cg.COD_FILIAL,
                 cg.COD_BANCO,
-                b.NOM_BANCO AS NOME_BANCO,
+                {b_name_sql} AS NOME_BANCO,
                 cg.COD_AGENCIA,
-                ag.NOM_AGENCIA AS NOME_AGENCIA,
+                {ag_name_sql} AS NOME_AGENCIA,
                 cg.COD_CONTAC,
-                cg.NUM_CONTAC AS NUM_CC,
-                cg.DESC_CONTAC AS NOME_CONTAC,
+                {cc_num_sql} AS NUM_CC,
+                {cc_desc_sql} AS NOME_CONTAC,
                 cart.NRO_CARTEIRA
             FROM BCONTAC_GERAL cg WITH (NOLOCK)
             LEFT JOIN BBANCOS b WITH (NOLOCK) ON b.COD_BANCO = cg.COD_BANCO
@@ -1594,6 +1784,50 @@ def get_daily_financial_options(
     except Exception as exc:
         logger.warning("[DailyFinancial] Aviso ao ler DESPESAS_GERAL company=%s: %s", cid, exc)
 
+    try:
+        rows_dep = sql.query(
+            "SELECT DISTINCT COD_DEPARTAMENTO, NOM_DEPARTAMENTO FROM DEPARTAMENTOS_GERAL WITH (NOLOCK) "
+            "WHERE ISNULL(STA_ATIVO, 'S') = 'S' ORDER BY NOM_DEPARTAMENTO",
+            max_rows=500,
+        )
+        seen_dep = set()
+        for dp in rows_dep:
+            c_dep = _parse_int(dp.get("COD_DEPARTAMENTO"), 0)
+            if c_dep in seen_dep:
+                continue
+            seen_dep.add(c_dep)
+            departments.append(
+                {
+                    "cod_departamento": c_dep,
+                    "nom_departamento": str(dp.get("NOM_DEPARTAMENTO") or "").strip(),
+                }
+            )
+    except Exception as exc:
+        logger.warning("[DailyFinancial] Aviso ao ler DEPARTAMENTOS_GERAL company=%s: %s", cid, exc)
+
+    try:
+        rows_cc = sql.query(
+            "SELECT DISTINCT COD_DEPARTAMENTO, COD_CENTRO_CUSTO, NOM_CENTRO_CUSTO FROM CENTRO_CUSTOS_GERAL WITH (NOLOCK) "
+            "WHERE ISNULL(STA_ATIVO, 'S') = 'S' ORDER BY COD_DEPARTAMENTO, NOM_CENTRO_CUSTO",
+            max_rows=1000,
+        )
+        seen_cc = set()
+        for cc in rows_cc:
+            c_dep = _parse_int(cc.get("COD_DEPARTAMENTO"), 0)
+            c_cc = _parse_int(cc.get("COD_CENTRO_CUSTO"), 0)
+            if (c_dep, c_cc) in seen_cc:
+                continue
+            seen_cc.add((c_dep, c_cc))
+            cost_centers.append(
+                {
+                    "cod_departamento": c_dep,
+                    "cod_centro_custo": c_cc,
+                    "nom_centro_custo": str(cc.get("NOM_CENTRO_CUSTO") or "").strip(),
+                }
+            )
+    except Exception as exc:
+        logger.warning("[DailyFinancial] Aviso ao ler CENTRO_CUSTOS_GERAL company=%s: %s", cid, exc)
+
     if errors and not bank_accounts and not payment_forms:
         raise HTTPException(
             status_code=502,
@@ -1605,6 +1839,8 @@ def get_daily_financial_options(
         "payment_forms": payment_forms,
         "expense_groups": expense_groups,
         "expenses": expenses,
+        "departments": departments,
+        "cost_centers": cost_centers,
         "warnings": errors,
     }
 
@@ -1617,6 +1853,8 @@ class SettleTitleItem(BaseModel):
     cod_filial: int
     nro_lancamento: int
     cod_parcela: int = 1
+    parceiro_nome: Optional[str] = None
+    nro_documento: Optional[str] = None
     cod_empresa_pagto: Optional[int] = None
     cod_filial_pagto: Optional[int] = None
     cod_banco: int = Field(..., gt=0, description="Código do Banco (BBANCOS.COD_BANCO)")
@@ -1661,9 +1899,11 @@ def settle_daily_financial_titles(
     Aciona as triggers nativas do Horus (`TRG_IMP_LANCTO_CPAGAR` e `TRG_IMP_LANCTO_CRECEBER`)
     para gerar os lançamentos bancários em aberto (`BLANCTOS.STA_FECHADO = 'N'`).
     """
-    _, is_master, _ = _extract_user_info(current_user)
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
     cid = _resolve_company_id(current_user, company_id)
     _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "settle")
 
     try:
         sql = HorusSQLClient(db, cid)
@@ -1758,6 +1998,43 @@ def settle_daily_financial_titles(
                     ),
                 )
                 settled.append({**item_ref, "status": "PG", "data_pagamento": paid_date_iso})
+                _record_audit_log(
+                    db,
+                    company_id=cid,
+                    profile=profile,
+                    action="SETTLE",
+                    tipo="PAGAR",
+                    cod_empresa=item.cod_empresa,
+                    cod_filial=item.cod_filial,
+                    nro_lancamento=item.nro_lancamento,
+                    cod_parcela=1,
+                    parceiro_nome=item.parceiro_nome or "",
+                    nro_documento=item.nro_documento or "",
+                    reason=item.obs_append,
+                    before_data={
+                        "status": sta,
+                        "valor_total": _safe_float(cur.get("VLR_LANCTO_TOTAL") or cur.get("VLR_LANCTO_CPAGAR")),
+                        "observacao": str(cur.get("OBS_CPAGAR") or "").strip(),
+                    },
+                    after_data={
+                        "status": "PG",
+                        "data_pagamento": paid_date_iso,
+                        "valor_pago": float(paid_val),
+                        "desp_cartorio": float(desp_val),
+                        "cod_banco": int(item.cod_banco),
+                        "cod_agencia": int(item.cod_agencia),
+                        "cod_contac": int(item.cod_contac),
+                        "cod_forma": int(item.cod_forma),
+                        "observacao": new_obs,
+                    },
+                    changes=[
+                        {"field": "status", "label": "Status", "from": sta, "to": "PG"},
+                        {"field": "valor_pago", "label": "Valor Pago", "from": 0.0, "to": float(paid_val)},
+                        {"field": "data_pagamento", "label": "Data Pagamento", "from": None, "to": paid_date_iso},
+                        {"field": "conta_bancaria", "label": "Banco / Ag / Conta", "from": "—", "to": f"B:{item.cod_banco} Ag:{item.cod_agencia} CC:{item.cod_contac}"},
+                        {"field": "cod_forma", "label": "Cód. Forma Baixa", "from": "—", "to": int(item.cod_forma)},
+                    ],
+                )
 
             else:
                 # CONTAS A RECEBER (LANCTOS_CRECEBERA + cabeçalho LANCTOS_CRECEBER)
@@ -1888,6 +2165,42 @@ def settle_daily_financial_titles(
                         ),
                     )
                 settled.append({**item_ref, "status": "PG", "data_pagamento": paid_date_iso})
+                _record_audit_log(
+                    db,
+                    company_id=cid,
+                    profile=profile,
+                    action="SETTLE",
+                    tipo="RECEBER",
+                    cod_empresa=item.cod_empresa,
+                    cod_filial=item.cod_filial,
+                    nro_lancamento=item.nro_lancamento,
+                    cod_parcela=cod_parcela_real,
+                    parceiro_nome=item.parceiro_nome or "",
+                    nro_documento=item.nro_documento or "",
+                    reason=item.obs_append,
+                    before_data={
+                        "status": sta,
+                        "valor_total": float(orig_val),
+                        "observacao": str(target.get("OBS_CRECEBER") or "").strip(),
+                    },
+                    after_data={
+                        "status": "PG",
+                        "data_pagamento": paid_date_iso,
+                        "valor_pago": float(paid_val),
+                        "cod_banco": int(item.cod_banco),
+                        "cod_agencia": int(item.cod_agencia),
+                        "cod_contac": int(item.cod_contac),
+                        "cod_forma": int(item.cod_forma),
+                        "observacao": new_obs,
+                    },
+                    changes=[
+                        {"field": "status", "label": "Status", "from": sta, "to": "PG"},
+                        {"field": "valor_pago", "label": "Valor Recebido", "from": 0.0, "to": float(paid_val)},
+                        {"field": "data_pagamento", "label": "Data Recebimento", "from": None, "to": paid_date_iso},
+                        {"field": "conta_bancaria", "label": "Banco / Ag / Conta", "from": "—", "to": f"B:{item.cod_banco} Ag:{item.cod_agencia} CC:{item.cod_contac}"},
+                        {"field": "cod_forma", "label": "Cód. Forma Baixa", "from": "—", "to": int(item.cod_forma)},
+                    ],
+                )
 
         except Exception as exc:
             logger.exception(
@@ -1898,6 +2211,13 @@ def settle_daily_financial_titles(
             )
             errors.append({**item_ref, "reason": str(exc)})
 
+    if settled:
+        try:
+            db.commit()
+        except Exception as exc:
+            logger.exception("[DailyFinancial][Settle] Aviso ao gravar auditoria PostgreSQL company=%s", cid)
+            db.rollback()
+
     return {
         "success": len(errors) == 0,
         "settled_count": len(settled),
@@ -1907,3 +2227,511 @@ def settle_daily_financial_titles(
         "skipped": skipped,
         "errors": errors,
     }
+
+
+
+# ── Edição Direta de Lançamento em Aberto + Auditoria Imutável ───────────────
+
+class EditTitlePayload(BaseModel):
+    tipo: Literal["PAGAR", "RECEBER"]
+    cod_empresa: int
+    cod_filial: int
+    nro_lancamento: int
+    cod_parcela: int = 1
+    parceiro_nome: Optional[str] = None
+    reason: Optional[str] = Field(None, max_length=500, description="Motivo da alteração para o histórico de auditoria")
+
+    # Campos editáveis comuns (CR e CP)
+    data_vencimento: Optional[str] = None
+    valor_liquido: Optional[float] = Field(None, gt=0)
+    cod_forma: Optional[int] = Field(None, ge=0)
+    cod_banco: Optional[int] = Field(None, ge=0)
+    observacao: Optional[str] = None
+
+    # Campos editáveis específicos de Contas a Receber
+    cod_agencia: Optional[int] = Field(None, ge=0)
+    cod_contac: Optional[int] = Field(None, ge=0)
+    nro_carteira: Optional[str] = None
+
+    # Campos editáveis específicos de Contas a Pagar
+    nro_documento: Optional[str] = None
+    vlr_desp_cartorio: Optional[float] = Field(None, ge=0)
+    cod_departamento: Optional[int] = Field(None, ge=0)
+    cod_centro_custo: Optional[int] = Field(None, ge=0)
+    cod_grup_desp: Optional[int] = Field(None, ge=0)
+    cod_despesa: Optional[int] = Field(None, ge=0)
+    linha_digitavel: Optional[str] = None
+
+
+def _diff_field(changes: List[Dict[str, Any]], field: str, label: str, before_val: Any, after_val: Any) -> None:
+    if before_val != after_val:
+        changes.append({"field": field, "label": label, "from": before_val, "to": after_val})
+
+
+@router.patch("/title")
+def edit_daily_financial_title(
+    payload: EditTitlePayload,
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Altera diretamente um lançamento EM ABERTO (`STA_LANCTO_* = 'AB'`) no Horus ERP
+    (Contas a Pagar ou Contas a Receber), exigindo privilégio `horus_financeiro_dia_editar`,
+    normalizando textos para CAIXA ALTA (Regra 11) e registrando o histórico completo
+    (antes/depois/diff/operador/motivo) em `horus_daily_financial_audit` no PostgreSQL.
+    """
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
+    cid = _resolve_company_id(current_user, company_id)
+    _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "edit")
+
+    try:
+        sql = HorusSQLClient(db, cid)
+    except HorusSQLConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    changes: List[Dict[str, Any]] = []
+
+    if payload.tipo == "PAGAR":
+        rows = sql.query(
+            """
+            SELECT TOP 1
+                STA_LANCTO_CPAGAR,
+                DAT_VENC_CPAGAR,
+                VLR_LANCTO_CPAGAR,
+                VLR_LANCTO_TOTAL,
+                VLR_DESP_CARTORIO,
+                COD_FORMA,
+                COD_BANCO,
+                NRO_DUPLICATA,
+                COD_DEPARTAMENTO,
+                COD_CENTRO_CUSTO,
+                COD_GRUP_DESP,
+                COD_DESPESA,
+                OBS_CPAGAR,
+                LINHA_DIGITAVEL
+            FROM LANCTOS_CPAGAR_GERAL WITH (NOLOCK)
+            WHERE COD_EMPRESA = %s
+              AND COD_FILIAL = %s
+              AND NRO_LANCTO_CPAGAR = %s
+            """,
+            (payload.cod_empresa, payload.cod_filial, payload.nro_lancamento),
+            max_rows=1,
+        )
+        if not rows:
+            raise HTTPException(status_code=404, detail=f"Lançamento CP #{payload.nro_lancamento} não encontrado no Horus.")
+
+        cur = rows[0]
+        sta = str(cur.get("STA_LANCTO_CPAGAR") or "").strip().upper()
+        if sta != "AB":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Somente títulos em aberto ('AB') podem ser alterados. Status atual no Horus: '{sta}'.",
+            )
+
+        before_snap = {
+            "data_vencimento": _format_iso_date_val(cur.get("DAT_VENC_CPAGAR")),
+            "valor_liquido": _safe_float(cur.get("VLR_LANCTO_TOTAL") or cur.get("VLR_LANCTO_CPAGAR")),
+            "vlr_desp_cartorio": _safe_float(cur.get("VLR_DESP_CARTORIO")),
+            "cod_forma": _parse_int(cur.get("COD_FORMA"), 0),
+            "cod_banco": _parse_int(cur.get("COD_BANCO"), 0),
+            "nro_documento": str(cur.get("NRO_DUPLICATA") or "").strip(),
+            "cod_departamento": _parse_int(cur.get("COD_DEPARTAMENTO"), 0),
+            "cod_centro_custo": _parse_int(cur.get("COD_CENTRO_CUSTO"), 0),
+            "cod_grup_desp": _parse_int(cur.get("COD_GRUP_DESP"), 0),
+            "cod_despesa": _parse_int(cur.get("COD_DESPESA"), 0),
+            "observacao": str(cur.get("OBS_CPAGAR") or "").strip(),
+            "linha_digitavel": str(cur.get("LINHA_DIGITAVEL") or "").strip(),
+        }
+        after_snap = dict(before_snap)
+        set_clauses: List[str] = []
+        set_params: List[Any] = []
+
+        if payload.data_vencimento is not None:
+            dt_v = _validate_iso_date(payload.data_vencimento, before_snap["data_vencimento"] or _today_brt_iso(), "data_vencimento")
+            if dt_v != before_snap["data_vencimento"]:
+                set_clauses.append("DAT_VENC_CPAGAR = %s")
+                set_params.append(dt_v)
+                after_snap["data_vencimento"] = dt_v
+                _diff_field(changes, "data_vencimento", "Vencimento", before_snap["data_vencimento"], dt_v)
+
+        if payload.valor_liquido is not None:
+            vl = round(float(payload.valor_liquido), 2)
+            if vl != before_snap["valor_liquido"]:
+                set_clauses.append("VLR_LANCTO_CPAGAR = %s")
+                set_clauses.append("VLR_LANCTO_TOTAL = %s")
+                set_params.extend([vl, vl])
+                after_snap["valor_liquido"] = vl
+                _diff_field(changes, "valor_liquido", "Valor Líquido", before_snap["valor_liquido"], vl)
+
+        if payload.vlr_desp_cartorio is not None:
+            vd = round(float(payload.vlr_desp_cartorio), 2)
+            if vd != before_snap["vlr_desp_cartorio"]:
+                set_clauses.append("VLR_DESP_CARTORIO = %s")
+                set_params.append(vd)
+                after_snap["vlr_desp_cartorio"] = vd
+                _diff_field(changes, "vlr_desp_cartorio", "Desp. Cartório", before_snap["vlr_desp_cartorio"], vd)
+
+        if payload.cod_forma is not None and payload.cod_forma != before_snap["cod_forma"]:
+            set_clauses.append("COD_FORMA = %s")
+            set_params.append(int(payload.cod_forma) if payload.cod_forma > 0 else None)
+            after_snap["cod_forma"] = int(payload.cod_forma)
+            _diff_field(changes, "cod_forma", "Cód. Forma Pagto", before_snap["cod_forma"], int(payload.cod_forma))
+
+        if payload.cod_banco is not None and payload.cod_banco != before_snap["cod_banco"]:
+            set_clauses.append("COD_BANCO = %s")
+            set_params.append(int(payload.cod_banco) if payload.cod_banco > 0 else None)
+            after_snap["cod_banco"] = int(payload.cod_banco)
+            _diff_field(changes, "cod_banco", "Cód. Banco", before_snap["cod_banco"], int(payload.cod_banco))
+
+        if payload.nro_documento is not None:
+            nd = payload.nro_documento.strip().upper()[:12]
+            if nd != before_snap["nro_documento"]:
+                set_clauses.append("NRO_DUPLICATA = %s")
+                set_params.append(nd)
+                after_snap["nro_documento"] = nd
+                _diff_field(changes, "nro_documento", "Nº Duplicata", before_snap["nro_documento"], nd)
+
+        if payload.cod_departamento is not None and payload.cod_departamento != before_snap["cod_departamento"]:
+            set_clauses.append("COD_DEPARTAMENTO = %s")
+            set_params.append(int(payload.cod_departamento) if payload.cod_departamento > 0 else None)
+            after_snap["cod_departamento"] = int(payload.cod_departamento)
+            _diff_field(changes, "cod_departamento", "Cód. Departamento", before_snap["cod_departamento"], int(payload.cod_departamento))
+
+        if payload.cod_centro_custo is not None and payload.cod_centro_custo != before_snap["cod_centro_custo"]:
+            set_clauses.append("COD_CENTRO_CUSTO = %s")
+            set_params.append(int(payload.cod_centro_custo) if payload.cod_centro_custo > 0 else None)
+            after_snap["cod_centro_custo"] = int(payload.cod_centro_custo)
+            _diff_field(changes, "cod_centro_custo", "Cód. Centro Custo", before_snap["cod_centro_custo"], int(payload.cod_centro_custo))
+
+        if payload.cod_grup_desp is not None and payload.cod_grup_desp != before_snap["cod_grup_desp"]:
+            set_clauses.append("COD_GRUP_DESP = %s")
+            set_params.append(int(payload.cod_grup_desp) if payload.cod_grup_desp > 0 else None)
+            after_snap["cod_grup_desp"] = int(payload.cod_grup_desp)
+            _diff_field(changes, "cod_grup_desp", "Cód. Grupo Desp.", before_snap["cod_grup_desp"], int(payload.cod_grup_desp))
+
+        if payload.cod_despesa is not None and payload.cod_despesa != before_snap["cod_despesa"]:
+            set_clauses.append("COD_DESPESA = %s")
+            set_params.append(int(payload.cod_despesa) if payload.cod_despesa > 0 else None)
+            after_snap["cod_despesa"] = int(payload.cod_despesa)
+            _diff_field(changes, "cod_despesa", "Cód. Despesa", before_snap["cod_despesa"], int(payload.cod_despesa))
+
+        if payload.observacao is not None:
+            obs = payload.observacao.strip().upper()[:500]
+            if obs != before_snap["observacao"]:
+                set_clauses.append("OBS_CPAGAR = %s")
+                set_params.append(obs)
+                after_snap["observacao"] = obs
+                _diff_field(changes, "observacao", "Observação", before_snap["observacao"], obs)
+
+        if payload.linha_digitavel is not None:
+            ld = payload.linha_digitavel.strip()[:120]
+            if ld != before_snap["linha_digitavel"]:
+                set_clauses.append("LINHA_DIGITAVEL = %s")
+                set_params.append(ld)
+                after_snap["linha_digitavel"] = ld
+                _diff_field(changes, "linha_digitavel", "Linha Digitável", before_snap["linha_digitavel"], ld)
+
+        if not set_clauses:
+            return {"success": True, "changed": False, "message": "Nenhuma alteração detectada neste lançamento.", "changes": []}
+
+        set_clauses.append("DAT_ULT_ATL = GETDATE()")
+        try:
+            sql.execute(
+                f"""
+                UPDATE LANCTOS_CPAGAR_GERAL
+                   SET {', '.join(set_clauses)}
+                 WHERE COD_EMPRESA = %s
+                   AND COD_FILIAL = %s
+                   AND NRO_LANCTO_CPAGAR = %s
+                   AND STA_LANCTO_CPAGAR = 'AB'
+                """,
+                tuple(set_params + [int(payload.cod_empresa), int(payload.cod_filial), int(payload.nro_lancamento)]),
+            )
+        except Exception as exc:
+            logger.exception("[DailyFinancial][Edit] Erro ao alterar CP #%s company=%s", payload.nro_lancamento, cid)
+            raise HTTPException(status_code=502, detail=f"Erro ao gravar alteração no Horus SQL Server: {exc}")
+
+        audit_entry = _record_audit_log(
+            db,
+            company_id=cid,
+            profile=profile,
+            action="EDIT",
+            tipo="PAGAR",
+            cod_empresa=payload.cod_empresa,
+            cod_filial=payload.cod_filial,
+            nro_lancamento=payload.nro_lancamento,
+            cod_parcela=1,
+            parceiro_nome=payload.parceiro_nome or "",
+            nro_documento=after_snap["nro_documento"],
+            reason=payload.reason,
+            before_data=before_snap,
+            after_data=after_snap,
+            changes=changes,
+        )
+        db.commit()
+        db.refresh(audit_entry)
+        return {
+            "success": True,
+            "changed": True,
+            "audit_id": audit_entry.id,
+            "changes": changes,
+            "after": after_snap,
+        }
+
+    else:
+        # CONTAS A RECEBER (LANCTOS_CRECEBERA + LANCTOS_CRECEBER)
+        rows = sql.query(
+            """
+            SELECT TOP 1
+                a.COD_PARCELA,
+                a.STA_LANCTO_CRECEBER,
+                a.DAT_VENC_CRECEBER AS A_DAT_VENC,
+                a.VLR_LANCTO_TOTAL AS A_VLR_TOTAL,
+                a.COD_FORMA,
+                a.COD_BANCO,
+                a.COD_AGENCIA,
+                a.COD_CONTAC,
+                a.NRO_CARTEIRA,
+                r.STA_LANCTO_CRECEBER AS R_STA,
+                r.DAT_VENC_CRECEBER AS R_DAT_VENC,
+                r.VLR_LANCTO_CRECEBER,
+                r.VLR_LANCTO_TOTAL,
+                r.OBS_CRECEBER
+            FROM LANCTOS_CRECEBERA a WITH (NOLOCK)
+            INNER JOIN LANCTOS_CRECEBER r WITH (NOLOCK)
+                ON r.COD_EMPRESA = a.COD_EMPRESA
+               AND r.COD_FILIAL = a.COD_FILIAL
+               AND r.NRO_LANCTO_CRECEBER = a.NRO_LANCTO_CRECEBER
+            WHERE a.COD_EMPRESA = %s
+              AND a.COD_FILIAL = %s
+              AND a.NRO_LANCTO_CRECEBER = %s
+              AND a.COD_PARCELA = %s
+            """,
+            (payload.cod_empresa, payload.cod_filial, payload.nro_lancamento, payload.cod_parcela),
+            max_rows=1,
+        )
+        if not rows:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Lançamento CR #{payload.nro_lancamento}/{payload.cod_parcela} não encontrado no Horus.",
+            )
+
+        cur = rows[0]
+        sta = str(cur.get("STA_LANCTO_CRECEBER") or cur.get("R_STA") or "").strip().upper()
+        if sta != "AB":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Somente títulos em aberto ('AB') podem ser alterados. Status atual no Horus: '{sta}'.",
+            )
+
+        before_snap = {
+            "data_vencimento": _format_iso_date_val(cur.get("A_DAT_VENC") or cur.get("R_DAT_VENC")),
+            "valor_liquido": _safe_float(cur.get("VLR_LANCTO_TOTAL") or cur.get("VLR_LANCTO_CRECEBER")),
+            "cod_forma": _parse_int(cur.get("COD_FORMA"), 0),
+            "cod_banco": _parse_int(cur.get("COD_BANCO"), 0),
+            "cod_agencia": _parse_int(cur.get("COD_AGENCIA"), 0),
+            "cod_contac": _parse_int(cur.get("COD_CONTAC"), 0),
+            "nro_carteira": str(cur.get("NRO_CARTEIRA") or "").strip(),
+            "observacao": str(cur.get("OBS_CRECEBER") or "").strip(),
+        }
+        after_snap = dict(before_snap)
+        set_a: List[str] = []
+        params_a: List[Any] = []
+        set_r: List[str] = []
+        params_r: List[Any] = []
+
+        if payload.data_vencimento is not None:
+            dt_v = _validate_iso_date(payload.data_vencimento, before_snap["data_vencimento"] or _today_brt_iso(), "data_vencimento")
+            if dt_v != before_snap["data_vencimento"]:
+                set_a.append("DAT_VENC_CRECEBER = %s")
+                params_a.append(dt_v)
+                set_r.append("DAT_VENC_CRECEBER = %s")
+                params_r.append(dt_v)
+                after_snap["data_vencimento"] = dt_v
+                _diff_field(changes, "data_vencimento", "Vencimento", before_snap["data_vencimento"], dt_v)
+
+        if payload.valor_liquido is not None:
+            vl = round(float(payload.valor_liquido), 2)
+            if vl != before_snap["valor_liquido"]:
+                set_a.extend(["VLR_LANCTO_CRECEBER = %s", "VLR_LANCTO_TOTAL = %s"])
+                params_a.extend([vl, vl])
+                set_r.extend(["VLR_LANCTO_CRECEBER = %s", "VLR_LANCTO_TOTAL = %s"])
+                params_r.extend([vl, vl])
+                after_snap["valor_liquido"] = vl
+                _diff_field(changes, "valor_liquido", "Valor Líquido", before_snap["valor_liquido"], vl)
+
+        if payload.cod_forma is not None and payload.cod_forma != before_snap["cod_forma"]:
+            set_a.append("COD_FORMA = %s")
+            params_a.append(int(payload.cod_forma) if payload.cod_forma > 0 else None)
+            after_snap["cod_forma"] = int(payload.cod_forma)
+            _diff_field(changes, "cod_forma", "Cód. Forma Pagto", before_snap["cod_forma"], int(payload.cod_forma))
+
+        if payload.cod_banco is not None and payload.cod_banco != before_snap["cod_banco"]:
+            set_a.append("COD_BANCO = %s")
+            params_a.append(int(payload.cod_banco) if payload.cod_banco > 0 else None)
+            after_snap["cod_banco"] = int(payload.cod_banco)
+            _diff_field(changes, "cod_banco", "Cód. Banco", before_snap["cod_banco"], int(payload.cod_banco))
+
+        if payload.cod_agencia is not None and payload.cod_agencia != before_snap["cod_agencia"]:
+            set_a.append("COD_AGENCIA = %s")
+            params_a.append(int(payload.cod_agencia) if payload.cod_agencia > 0 else None)
+            after_snap["cod_agencia"] = int(payload.cod_agencia)
+            _diff_field(changes, "cod_agencia", "Cód. Agência", before_snap["cod_agencia"], int(payload.cod_agencia))
+
+        if payload.cod_contac is not None and payload.cod_contac != before_snap["cod_contac"]:
+            set_a.append("COD_CONTAC = %s")
+            params_a.append(int(payload.cod_contac) if payload.cod_contac > 0 else None)
+            after_snap["cod_contac"] = int(payload.cod_contac)
+            _diff_field(changes, "cod_contac", "Cód. Conta", before_snap["cod_contac"], int(payload.cod_contac))
+
+        if payload.nro_carteira is not None:
+            nc = payload.nro_carteira.strip()[:10]
+            if nc != before_snap["nro_carteira"]:
+                set_a.append("NRO_CARTEIRA = %s")
+                params_a.append(nc or None)
+                after_snap["nro_carteira"] = nc
+                _diff_field(changes, "nro_carteira", "Carteira", before_snap["nro_carteira"], nc)
+
+        if payload.observacao is not None:
+            obs = payload.observacao.strip().upper()[:500]
+            if obs != before_snap["observacao"]:
+                set_r.append("OBS_CRECEBER = %s")
+                params_r.append(obs)
+                after_snap["observacao"] = obs
+                _diff_field(changes, "observacao", "Observação", before_snap["observacao"], obs)
+
+        if not set_a and not set_r:
+            return {"success": True, "changed": False, "message": "Nenhuma alteração detectada neste lançamento.", "changes": []}
+
+        try:
+            if set_a:
+                set_a.append("DAT_ULT_ATL = GETDATE()")
+                sql.execute(
+                    f"""
+                    UPDATE LANCTOS_CRECEBERA
+                       SET {', '.join(set_a)}
+                     WHERE COD_EMPRESA = %s
+                       AND COD_FILIAL = %s
+                       AND NRO_LANCTO_CRECEBER = %s
+                       AND COD_PARCELA = %s
+                       AND STA_LANCTO_CRECEBER = 'AB'
+                    """,
+                    tuple(params_a + [int(payload.cod_empresa), int(payload.cod_filial), int(payload.nro_lancamento), int(payload.cod_parcela)]),
+                )
+            if set_r:
+                set_r.append("DAT_ULT_ATL = GETDATE()")
+                sql.execute(
+                    f"""
+                    UPDATE LANCTOS_CRECEBER
+                       SET {', '.join(set_r)}
+                     WHERE COD_EMPRESA = %s
+                       AND COD_FILIAL = %s
+                       AND NRO_LANCTO_CRECEBER = %s
+                       AND STA_LANCTO_CRECEBER = 'AB'
+                    """,
+                    tuple(params_r + [int(payload.cod_empresa), int(payload.cod_filial), int(payload.nro_lancamento)]),
+                )
+        except Exception as exc:
+            logger.exception("[DailyFinancial][Edit] Erro ao alterar CR #%s company=%s", payload.nro_lancamento, cid)
+            raise HTTPException(status_code=502, detail=f"Erro ao gravar alteração no Horus SQL Server: {exc}")
+
+        audit_entry = _record_audit_log(
+            db,
+            company_id=cid,
+            profile=profile,
+            action="EDIT",
+            tipo="RECEBER",
+            cod_empresa=payload.cod_empresa,
+            cod_filial=payload.cod_filial,
+            nro_lancamento=payload.nro_lancamento,
+            cod_parcela=payload.cod_parcela,
+            parceiro_nome=payload.parceiro_nome or "",
+            nro_documento=payload.nro_documento or "",
+            reason=payload.reason,
+            before_data=before_snap,
+            after_data=after_snap,
+            changes=changes,
+        )
+        db.commit()
+        db.refresh(audit_entry)
+        return {
+            "success": True,
+            "changed": True,
+            "audit_id": audit_entry.id,
+            "changes": changes,
+            "after": after_snap,
+        }
+
+
+# ── Consulta do Histórico de Alterações & Baixas (PostgreSQL Cronuz) ─────────
+
+@router.get("/audit")
+def list_daily_financial_audit(
+    tipo: Optional[Literal["PAGAR", "RECEBER"]] = Query(None),
+    action: Optional[Literal["EDIT", "SETTLE"]] = Query(None),
+    nro_lancamento: Optional[int] = Query(None),
+    search: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Lista o histórico imutável de alterações e baixas executadas pelo Financeiro do Dia
+    armazenado no banco PostgreSQL do Cronuz (com diff estruturado De -> Para e operador).
+    """
+    profile = _extract_user_profile(current_user)
+    is_master = bool(profile["is_master"])
+    cid = _resolve_company_id(current_user, company_id)
+    _assert_feature_access(db, cid, is_master)
+    _assert_permission(profile, "view")
+
+    q = db.query(HorusDailyFinancialAudit).filter(HorusDailyFinancialAudit.company_id == cid)
+    if tipo:
+        q = q.filter(HorusDailyFinancialAudit.tipo == tipo)
+    if action:
+        q = q.filter(HorusDailyFinancialAudit.action == action)
+    if nro_lancamento:
+        q = q.filter(HorusDailyFinancialAudit.nro_lancamento == int(nro_lancamento))
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        q = q.filter(
+            (HorusDailyFinancialAudit.parceiro_nome.ilike(like))
+            | (HorusDailyFinancialAudit.user_name.ilike(like))
+            | (HorusDailyFinancialAudit.user_email.ilike(like))
+            | (HorusDailyFinancialAudit.nro_documento.ilike(like))
+            | (HorusDailyFinancialAudit.reason.ilike(like))
+        )
+
+    rows = q.order_by(HorusDailyFinancialAudit.created_at.desc(), HorusDailyFinancialAudit.id.desc()).limit(limit).all()
+
+    items: List[Dict[str, Any]] = []
+    for row in rows:
+        dt_brt = row.created_at.astimezone(BRT_TZ) if row.created_at and row.created_at.tzinfo else row.created_at
+        items.append(
+            {
+                "id": row.id,
+                "action": row.action,
+                "tipo": row.tipo,
+                "cod_empresa": row.cod_empresa,
+                "cod_filial": row.cod_filial,
+                "nro_lancamento": row.nro_lancamento,
+                "cod_parcela": row.cod_parcela,
+                "parceiro_nome": row.parceiro_nome,
+                "nro_documento": row.nro_documento,
+                "user_id": row.user_id,
+                "user_name": row.user_name,
+                "user_email": row.user_email,
+                "reason": row.reason,
+                "changes": row.changes_json or [],
+                "before": row.before_json,
+                "after": row.after_json,
+                "created_at": dt_brt.isoformat() if dt_brt else None,
+                "created_at_br": dt_brt.strftime("%d/%m/%Y %H:%M:%S") if dt_brt else "",
+            }
+        )
+
+    return {"total": len(items), "items": items}
