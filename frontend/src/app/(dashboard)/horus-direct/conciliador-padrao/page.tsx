@@ -2705,6 +2705,8 @@ export default function ConciliadorPadraoPage() {
                           <option value="AUTO">Inteligente (Automático)</option>
                           <option value="DIGITS_ONLY">Apenas Números (Ex: NF / Lançamento)</option>
                           <option value="AFTER_HASH">Extrair Código após # (Ex: #48465)</option>
+                          <option value="BEFORE_PIPE">Antes do Pipe | (Ex: TikTok concatenado na Tray)</option>
+                          <option value="AFTER_PIPE">Depois do Pipe |</option>
                           <option value="EXACT">Texto Exato</option>
                         </select>
                       </div>

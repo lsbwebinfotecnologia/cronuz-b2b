@@ -230,6 +230,12 @@ def parse_channel_file(
         and ("valor_liq" in headers_norm or "taxa_retencao" in headers_norm)
     )
 
+    # Detecta se é o layout oficial do TikTok Shop (`Detalhes do pedido`)
+    is_tiktok_settlement_report = (
+        "id_do_pedido_ajuste" in headers_norm
+        and "valor_total_a_ser_liquidado" in headers_norm
+    )
+
     col_map = {
         "pedido": -1,
         "id_transacao": -1,
@@ -255,14 +261,15 @@ def parse_channel_file(
             continue
         # 1. Pedido (prioriza ID do pedido / N. Pedido exatamente)
         if col_map["pedido"] == -1 and h in (
-            "id_do_pedido", "n_pedido", "nro_pedido", "numero_do_pedido",
+            "id_do_pedido", "id_do_pedido_ajuste", "id_do_pedido_relacionado",
+            "n_pedido", "nro_pedido", "numero_do_pedido",
             "pedido_shopee", "pedido_tiktok", "order_id", "pedido_web",
             "pedido_origem", "cod_pedido", "codigo_do_pedido", "pedido",
         ):
             col_map["pedido"] = idx
             continue
 
-        if col_map["id_transacao"] == -1 and h in ("id_transacao", "transacao", "fatura_id", "id_fatura", "transaction_id"):
+        if col_map["id_transacao"] == -1 and h in ("id_transacao", "transacao", "fatura_id", "id_fatura", "transaction_id", "id_do_pagamento"):
             col_map["id_transacao"] = idx
             continue
 
@@ -288,7 +295,7 @@ def parse_channel_file(
 
         if col_map["cliente"] == -1 and any(k in h for k in [
             "comprador", "cliente", "sacado", "buyer", "customer", "destinatario", "razao_social",
-        ]):
+        ]) and not any(ex in h for ex in ("pagamento_do_cliente", "reembolso_do_cliente", "taxa_de_frete", "taxa_de_envio", "desconto")):
             col_map["cliente"] = idx
             continue
 
@@ -304,17 +311,17 @@ def parse_channel_file(
             continue
 
         if col_map["valor_liquido"] == -1 and any(k in h for k in [
-            "valor_liq", "valor_liquido", "vlr_liquido", "vlr_liq",
+            "valor_total_a_ser_liquidado", "valor_liq", "valor_liquido", "vlr_liquido", "vlr_liq",
             "valor_total_lancado", "valor_do_repasse", "repasse",
             "liquido", "settlement_amount", "net_amount",
-        ]):
+        ]) and "frete" not in h:
             col_map["valor_liquido"] = idx
             continue
 
-        if col_map["taxa_retencao"] == -1 and any(k in h for k in [
+        if col_map["taxa_retencao"] == -1 and not is_tiktok_settlement_report and any(k in h for k in [
             "taxa_retencao", "taxa_de_comissao", "taxa_comissao", "comissao",
             "taxa_de_servico", "taxa_de_transacao", "commission", "fee", "taxa", "tarifa",
-        ]):
+        ]) and not any(ex in h for ex in ("frete", "envio", "shipping")):
             col_map["taxa_retencao"] = idx
             continue
 
@@ -327,7 +334,7 @@ def parse_channel_file(
             continue
 
         if col_map["data_pagamento"] == -1 and any(k in h for k in [
-            "data_de_conclusao", "data_do_repasse", "data_pagamento", "dt_pagamento",
+            "data_do_demonstrativo", "data_de_conclusao", "data_do_repasse", "data_pagamento", "dt_pagamento",
             "data_liquidacao", "settled_time", "paid_at", "data",
         ]):
             col_map["data_pagamento"] = idx
@@ -396,6 +403,15 @@ def parse_channel_file(
             # Enquanto não cruzar com a Tray, valor_bruto inicia igual ao líquido e a flag `bruto_from_channel=False` avisa para pegar o bruto da Tray
             final_bruto = v_liq
             final_liq = v_liq
+            bruto_from_channel = False
+        elif is_tiktok_settlement_report:
+            # No relatório oficial do TikTok Shop (`Detalhes do pedido`), `Valor total a ser liquidado` é o líquido real depositado.
+            # Pedidos cancelados/reembolsados vêm com 0.00 e são ignorados; pedidos com múltiplos SKUs serão somados abaixo.
+            if abs(v_liq) < 0.001:
+                continue
+            final_bruto = v_liq
+            final_liq = v_liq
+            v_taxa = 0.0
             bruto_from_channel = False
         else:
             final_bruto = v_bruto if v_bruto != 0.0 else (v_gen if v_gen != 0.0 else v_liq)
@@ -499,6 +515,24 @@ def parse_channel_file(
         errors.append(f"Nenhum pedido de recebimento válido extraído do arquivo '{filename}'.")
         return records, errors
 
+    # No TikTok Shop, pedidos com mais de 1 SKU aparecem em múltiplas linhas com o mesmo `ID do pedido/ajuste`:
+    # consolidamos (somamos) o valor líquido por pedido para casar 1-para-1 com o título no Horus ERP.
+    if is_tiktok_settlement_report and records:
+        consolidated: Dict[str, Dict[str, Any]] = {}
+        for r in records:
+            pk = r["pedido_canal"]
+            if pk not in consolidated:
+                consolidated[pk] = dict(r)
+            else:
+                g = consolidated[pk]
+                g["valor_liquido"] = round(float(g["valor_liquido"]) + float(r["valor_liquido"]), 2)
+                g["valor_liquido_entrada_original"] = g["valor_liquido"]
+                g["valor"] = g["valor_liquido"]
+                g["valor_bruto"] = g["valor_liquido"]
+        records = list(consolidated.values())
+        for seq_i, rec in enumerate(records, start=1):
+            rec["linha"] = seq_i
+
     # Consolida as linhas de Saída / Débito da planilha para que o líquido final bata 100% com a Soma do Excel (ex: R$ 45.485,04 na Shopee)
     entradas_liquido_total = round(sum(float(r.get("valor_liquido") or 0.0) for r in records), 2)
     saidas_total = round(sum(float(d.get("valor_debito") or 0.0) for d in debit_rows), 2)
@@ -565,7 +599,7 @@ def parse_tray_bridge_file(
     """
     raw_rows, errors = _read_raw_rows(file_bytes, filename)
     if not raw_rows:
-        return {"rows": [], "by_channel_order": {}, "by_tray_order": {}, "token_index": {}}, errors
+        return {"rows": [], "total_rows": 0, "by_channel_order": {}, "by_tray_order": {}, "token_index": {}}, errors
 
     tray_keywords = [
         "pedido", "pedido_marketplace", "subtotal_produtos", "canal_de_venda",
@@ -713,9 +747,9 @@ def parse_tray_bridge_file(
         ped_horus = _normalize_order_key(get_cell(col_map["pedido_horus"]))
         obs_loja = get_cell(col_map["obs_loja"]) if col_map["obs_loja"] >= 0 else ""
 
-        # Se `Pedido marketplace` vier vazio mas `Obs. loja` tiver "Pedido(s) no Shopee: 2610205UKMTW5C"
+        # Se `Pedido marketplace` vier vazio mas `Obs. loja` tiver "Pedido(s) no Shopee: ..." ou "Pedido(s) no TikTok Shop: 587...|122..."
         if not ped_mkt and obs_loja:
-            m_obs = re.search(r"Pedido\(s\)\s+no\s+[^:]+:\s*([A-Z0-9_-]+)", obs_loja, flags=re.IGNORECASE)
+            m_obs = re.search(r"Pedido\(s\)\s+no\s+[^:]+:\s*([A-Z0-9_\-|]+)", obs_loja, flags=re.IGNORECASE)
             if m_obs:
                 ped_mkt = _normalize_order_key(m_obs.group(1))
 
@@ -766,6 +800,14 @@ def parse_tray_bridge_file(
             stripped_mkt = re.sub(r"^[A-Z_\-]+", "", ped_mkt)
             if stripped_mkt and len(stripped_mkt) >= 4:
                 by_channel_order.setdefault(stripped_mkt, rec)
+            # Suporte a códigos concatenados na última coluna da Tray (`Pedido marketplace`),
+            # ex: TikTok Shop `587494391359046748|1220977093529666652` -> indexa cada segmento isoladamente!
+            if any(sep in ped_mkt for sep in ("|", ",", ";", "/", " ")):
+                for raw_part in re.split(r"[|,;/\s]+", ped_mkt):
+                    part_key = _normalize_order_key(raw_part)
+                    if part_key and len(part_key) >= 4:
+                        by_channel_order.setdefault(part_key, rec)
+                        token_index.setdefault(part_key, rec)
 
         if ped_tray:
             by_tray_order[ped_tray] = rec
@@ -780,6 +822,7 @@ def parse_tray_bridge_file(
 
     return {
         "rows": tray_rows,
+        "total_rows": len(tray_rows),
         "by_channel_order": by_channel_order,
         "by_tray_order": by_tray_order,
         "token_index": token_index,

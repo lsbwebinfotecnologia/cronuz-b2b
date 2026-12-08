@@ -65,8 +65,8 @@ def _format_date_br(val: Any) -> str:
     s = str(val).strip()
     if not s:
         return ""
-    # YYYY-MM-DD... -> DD/MM/YYYY
-    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+    # YYYY-MM-DD... ou YYYY/MM/DD... -> DD/MM/YYYY
+    m_iso = re.match(r"^(\d{4})[-/](\d{2})[-/](\d{2})", s)
     if m_iso:
         return f"{m_iso.group(3)}/{m_iso.group(2)}/{m_iso.group(1)}"
     m_br = re.match(r"^(\d{2}/\d{2}/\d{4})", s)
@@ -165,6 +165,15 @@ def _extract_key_by_rule(raw_value: Any, rule: str = "AUTO", custom_regex: str =
                 return _normalize_order_key(val)
         except Exception:
             pass
+
+    if rule_up == "BEFORE_PIPE":
+        first = s.split("|", 1)[0].strip()
+        return _normalize_order_key(first)
+
+    if rule_up == "AFTER_PIPE":
+        parts = s.split("|", 1)
+        second = parts[1].strip() if len(parts) > 1 else parts[0].strip()
+        return _normalize_order_key(second)
 
     if rule_up == "AFTER_HASH" or (rule_up == "AUTO" and "#" in s):
         m = re.search(r"#\s*([A-Za-z0-9\-_]+)", s)
@@ -771,11 +780,27 @@ def _parse_dynamic_channel_file(
         ("valor bruto", "vlr bruto", "valor original", "valor pedido", "valor da nota", "total bruto"),
     ) if bruto_col else _find_col_index(headers, "", ("valor bruto", "vlr bruto", "valor original", "valor da nota"))
 
-    idx_taxa = _find_col_index(
-        headers,
-        taxa_col,
-        ("taxa", "comissao", "tarifa", "abatimento", "desconto"),
-    ) if taxa_col else _find_col_index(headers, "", ("taxa", "comissao", "tarifa"))
+    is_dual_template = (template.mode or "SINGLE_FILE").upper() == "DUAL_FILE"
+    if taxa_col:
+        idx_taxa = _find_col_index(
+            headers,
+            taxa_col,
+            ("taxa", "comissao", "tarifa", "abatimento", "desconto"),
+        )
+    elif is_dual_template and not bruto_col:
+        # Em modelos de 2 planilhas sem coluna de Bruto/Taxa mapeada (ex: Shopee / TikTok + Tray),
+        # o Valor Bruto vem da Planilha Ponte (Tray) e a Taxa é calculada exatamente por (Bruto Tray - Líquido Canal).
+        # Isso evita capturar colunas de frete (ex: "Taxa de frete paga pelo cliente") por engano.
+        idx_taxa = None
+    else:
+        idx_taxa = None
+        for _ti, _th in enumerate(headers):
+            _thc = _clean_header(_th)
+            if any(ex in _thc for ex in ("frete", "envio", "shipping")):
+                continue
+            if any(al in _thc for al in ("taxa", "comissao", "tarifa")):
+                idx_taxa = _ti
+                break
 
     idx_date = _find_col_index(
         headers,
@@ -787,11 +812,21 @@ def _parse_dynamic_channel_file(
         tipo_col,
         ("direcao do dinheiro", "tipo", "entrada/saida", "natureza"),
     ) if tipo_col else None
-    idx_cli = _find_col_index(
-        headers,
-        cli_col,
-        ("cliente", "comprador", "nome", "razao social", "sacado"),
-    )
+    if cli_col:
+        idx_cli = _find_col_index(
+            headers,
+            cli_col,
+            ("cliente", "comprador", "nome do cliente", "razao social", "sacado"),
+        )
+    else:
+        idx_cli = None
+        for _ci, _ch in enumerate(headers):
+            _chc = _clean_header(_ch)
+            if any(ex in _chc for ex in ("produto", "sku", "pagamento", "reembolso", "frete", "envio", "desconto")):
+                continue
+            if any(al == _chc or al in _chc for al in ("nome do cliente", "cliente", "comprador", "razao social", "sacado")):
+                idx_cli = _ci
+                break
     idx_doc = _find_col_index(
         headers,
         doc_col,
@@ -1035,6 +1070,11 @@ def _parse_dynamic_bridge_file(
         }
         if k_ch:
             by_channel_order[k_ch] = entry
+            if any(sep in k_ch for sep in ("|", ",", ";", "/", " ")):
+                for raw_part in re.split(r"[|,;/\s]+", k_ch):
+                    pk = _normalize_order_key(raw_part)
+                    if pk and len(pk) >= 4:
+                        by_channel_order.setdefault(pk, entry)
         if k_hr:
             by_tray_order[k_hr] = entry
 
@@ -1149,7 +1189,7 @@ def _run_dynamic_reconciliation_core(
                 if t_match:
                     linked_tray_count += 1
                     ped_tray = _normalize_order_key(t_match.get("pedido_tray") or "")
-                    ped_horus_ref = _normalize_order_key(t_match.get("pedido_horus") or "") or ped_tray or ped_canal
+                    ped_horus_ref = _normalize_order_key(t_match.get("pedido_horus") or t_match.get("pedido_horus_ref") or "") or ped_tray or ped_canal
                     v_row["vinculo_tray_ok"] = True
                     v_row["pedido_tray"] = ped_tray or "-"
                     v_row["pedido_horus_ref"] = ped_horus_ref
@@ -1719,7 +1759,15 @@ def _run_dynamic_reconciliation_core(
                 "total_planilha_entradas_liq": round(float((channel_meta or {}).get("entradas_liquido_total") or total_liq_all), 2),
                 "total_planilha_saidas_qtd": int((channel_meta or {}).get("saidas_count") or 0),
                 "total_planilha_saidas_valor": round(float((channel_meta or {}).get("saidas_total") or 0.0), 2),
-                "tray_total_rows": tray_bridge["total_rows"] if tray_bridge else 0,
+                "tray_total_rows": (
+                    int(
+                        tray_bridge.get("total_rows")
+                        if tray_bridge.get("total_rows") is not None
+                        else len(tray_bridge.get("rows") or [])
+                    )
+                    if tray_bridge
+                    else 0
+                ),
                 "tray_linked_qtd": linked_tray_count if is_dual_file else len(vindi_rows),
                 "tray_unlinked_qtd": unlinked_tray_count if is_dual_file else 0,
                 "ready_qtd": len(items_ready),
