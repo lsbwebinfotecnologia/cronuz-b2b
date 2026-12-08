@@ -121,6 +121,12 @@ class CreateBorderoPayload(BaseModel):
     channel_filename: Optional[str] = None
     tray_filename: Optional[str] = None
     notes: Optional[str] = None
+    override_forma_pagto: Optional[str] = None
+    override_banco: Optional[str] = None
+    override_agencia: Optional[str] = None
+    override_conta: Optional[str] = None
+    override_carteira: Optional[str] = None
+    override_profile_name: Optional[str] = None
 
 
 class SaveProfileBankConfigPayload(BaseModel):
@@ -1887,6 +1893,44 @@ async def create_vindi_bordero(
 
     bank_cfg = _resolve_bank_config_for_profile(settings, None, payload.profile_code)
 
+    # Aplica os códigos bancários dedicados do Modelo Dinâmico (conciliador-padrao) quando enviados
+    if payload.override_forma_pagto is not None and str(payload.override_forma_pagto).strip():
+        bank_cfg["forma_pagto"] = str(payload.override_forma_pagto).strip()
+    if payload.override_banco is not None and str(payload.override_banco).strip():
+        bank_cfg["banco"] = str(payload.override_banco).strip()
+    if payload.override_agencia is not None and str(payload.override_agencia).strip():
+        bank_cfg["agencia"] = str(payload.override_agencia).strip()
+    if payload.override_conta is not None and str(payload.override_conta).strip():
+        bank_cfg["conta"] = str(payload.override_conta).strip()
+    if payload.override_carteira is not None:
+        bank_cfg["carteira"] = str(payload.override_carteira).strip()
+
+    # Fallback defensivo: se o profile_code pertencer a um Modelo Dinâmico salvo na tabela horus_reconciliation_templates
+    if not all([bank_cfg.get("forma_pagto"), bank_cfg.get("banco"), bank_cfg.get("agencia"), bank_cfg.get("conta")]) and payload.profile_code:
+        try:
+            from app.models.horus_reconciliation_template import HorusReconciliationTemplate
+            dyn_tpl = (
+                db.query(HorusReconciliationTemplate)
+                .filter(
+                    HorusReconciliationTemplate.company_id == company_id,
+                    HorusReconciliationTemplate.code == str(payload.profile_code).strip(),
+                )
+                .first()
+            )
+            if dyn_tpl:
+                if not bank_cfg.get("forma_pagto") and dyn_tpl.forma_pagto:
+                    bank_cfg["forma_pagto"] = str(dyn_tpl.forma_pagto).strip()
+                if not bank_cfg.get("banco") and dyn_tpl.banco:
+                    bank_cfg["banco"] = str(dyn_tpl.banco).strip()
+                if not bank_cfg.get("agencia") and dyn_tpl.agencia:
+                    bank_cfg["agencia"] = str(dyn_tpl.agencia).strip()
+                if not bank_cfg.get("conta") and dyn_tpl.conta:
+                    bank_cfg["conta"] = str(dyn_tpl.conta).strip()
+                if not bank_cfg.get("carteira") and dyn_tpl.carteira:
+                    bank_cfg["carteira"] = str(dyn_tpl.carteira).strip()
+        except Exception:
+            pass
+
     # 1. Validação dos parâmetros bancários obrigatórios
     required_bank_fields = {
         "Forma de Pagamento (COD_FORMA)": bank_cfg.get("forma_pagto"),
@@ -3144,7 +3188,11 @@ async def create_vindi_bordero(
     all_profiles_Pre = get_company_reconciliation_profiles(settings)
     prof_code_norm_pre = (payload.profile_code or "TRAY_SHOPEE").upper().strip()
     prof_match_pre = next((p for p in all_profiles_Pre if p["code"] == prof_code_norm_pre), None)
-    prof_name_pre = (prof_match_pre or {}).get("name") or prof_code_norm_pre
+    prof_name_pre = (
+        str(payload.override_profile_name).strip()
+        if payload.override_profile_name and str(payload.override_profile_name).strip()
+        else ((prof_match_pre or {}).get("name") or prof_code_norm_pre)
+    )
     user_id_pre = current_user.get("id") if isinstance(current_user, dict) else getattr(current_user, "id", None)
     user_name_pre = (
         (current_user.get("name") or current_user.get("email"))

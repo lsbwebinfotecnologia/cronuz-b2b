@@ -2354,35 +2354,13 @@ async def create_dynamic_template_bordero(
     if payment_date_mode not in ("CHANNEL_DATE", "SPECIFIC_DATE", "BORDERO_OPEN"):
         payment_date_mode = "CHANNEL_DATE"
 
-    # Sincroniza o perfil bancário do modelo no dicionário da empresa para o pipeline de Borderô do Horus
-    prof_configs = dict(getattr(settings, "horus_sql_profile_bank_configs", None) or {})
-    prof_configs[tpl.code] = {
-        "forma_pagto": forma_pagto,
-        "forma_pagto_credito_maior": forma_pagto_credito_maior,
-        "banco": cod_banco,
-        "agencia": cod_agencia,
-        "conta": cod_conta,
-        "carteira": nro_carteira,
-        "payment_date_mode": payment_date_mode,
-        "unify_installments": unify_installments,
-        "split_excess_launch": split_excess_launch,
-        "launch_fee_as_expense": bool(
-            payload.launch_fee_as_expense
-            if payload.launch_fee_as_expense is not None
-            else bank_cfg.get("launch_fee_as_expense", False)
-        ),
-        "cp_fee_posting_mode": str(payload.cp_fee_posting_mode or bank_cfg.get("cp_fee_posting_mode") or "UNIFIED"),
-        "cp_cod_grp_fornecedor": str(payload.cp_cod_grp_fornecedor or bank_cfg.get("cp_cod_grp_fornecedor") or ""),
-        "cp_cod_fornecedor": str(payload.cp_cod_fornecedor or bank_cfg.get("cp_cod_fornecedor") or ""),
-        "cp_nom_fornecedor": str(payload.cp_nom_fornecedor or bank_cfg.get("cp_nom_fornecedor") or ""),
-        "cp_cod_departamento": str(payload.cp_cod_departamento or bank_cfg.get("cp_cod_departamento") or ""),
-        "cp_cod_centro_custo": str(payload.cp_cod_centro_custo or bank_cfg.get("cp_cod_centro_custo") or ""),
-        "cp_cod_grup_desp": str(payload.cp_cod_grup_desp or bank_cfg.get("cp_cod_grup_desp") or ""),
-        "cp_cod_despesa": str(payload.cp_cod_despesa or bank_cfg.get("cp_cod_despesa") or ""),
-        "cp_cod_forma": str(payload.cp_cod_forma or bank_cfg.get("cp_cod_forma") or forma_pagto),
-    }
-    settings.horus_sql_profile_bank_configs = prof_configs
-    db.commit()
+    # Passa explicitamente os parâmetros bancários validados do Modelo Dinâmico para o pipeline de Borderô do Horus
+    payload.override_forma_pagto = forma_pagto
+    payload.override_banco = cod_banco
+    payload.override_agencia = cod_agencia
+    payload.override_conta = cod_conta
+    payload.override_carteira = nro_carteira
+    payload.override_profile_name = tpl.name
 
     payload.profile_code = tpl.code
     payload.payment_date_mode = payment_date_mode
