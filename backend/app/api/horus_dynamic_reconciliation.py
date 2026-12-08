@@ -1637,7 +1637,9 @@ def _run_dynamic_reconciliation_core(
                 "pedido_web": ped,
                 "nro_lancamento": h_lancto,
                 "cod_ped_venda": h_ped_venda,
-                "cod_filial": h_match.get("COD_FILIAL"),
+                "cod_filial": str(
+                    h_match.get("COD_FILIAL") if h_match.get("COD_FILIAL") is not None else cod_filial
+                ).strip(),
                 "nro_nota_fiscal": str(h_nf) if h_nf else None,
                 "cliente_nome": v_row["cliente_nome"],
                 "documento": v_row["documento"],

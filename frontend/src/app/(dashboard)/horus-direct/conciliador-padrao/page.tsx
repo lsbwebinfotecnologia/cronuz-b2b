@@ -1330,7 +1330,7 @@ export default function ConciliadorPadraoPage() {
           paymentDateMode === 'SPECIFIC_DATE' ? specificPaymentDate : undefined,
         releases: selectedReleases.map((r) => ({
           nro_lancamento: r.nro_lancamento!,
-          cod_filial: r.cod_filial || selectedFilial || '1',
+          cod_filial: String(r.cod_filial ?? (selectedFilial || '1')),
           cod_ped_venda: r.cod_ped_venda,
           pedido_web: r.pedido_web,
           pedido_canal: r.pedido_canal || r.pedido_web,

@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.db.session import get_db, SessionLocal
 from app.core.dependencies import get_current_user
@@ -84,6 +84,20 @@ class ReleaseItemPayload(BaseModel):
     grouped_lancto_ids: Optional[List[int]] = None
     status: str = "AB"
     data_pagamento: Optional[str] = None
+
+    @field_validator("cod_filial", mode="before")
+    @classmethod
+    def _coerce_cod_filial(cls, v: Any) -> str:
+        if v is None:
+            return "1"
+        return str(v).strip() or "1"
+
+    @field_validator("pedido_web", "pedido_canal", "pedido_tray", "nro_nota_fiscal", "data_pagamento", mode="before")
+    @classmethod
+    def _coerce_optional_str(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        return str(v).strip()
 
 
 class CreateBorderoPayload(BaseModel):
