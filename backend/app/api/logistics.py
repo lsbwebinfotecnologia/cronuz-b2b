@@ -3,7 +3,7 @@ import logging
 import httpx
 import math
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Any
+from typing import Optional, List, Any, Dict, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -414,6 +414,173 @@ def remove_logistics_queue_item(
     db.commit()
     return {"success": True}
 
+RESOLVED_LOGISTICS_SITUATIONS = ("INVOICED", "CANCELLED", "CANCELED", "RESOLVED")
+
+
+def get_active_logistics_error_candidates(db: Session, company_id: int) -> List[Dict[str, Any]]:
+    """
+    Limpa erros residuais em pedidos já resolvidos (INVOICED/CANCELLED/RESOLVED)
+    e retorna os candidatos leves com pendência/erro ativo de logística para conciliação.
+    Deve ser chamado na thread principal (acesso seguro à Session SQLAlchemy).
+    """
+    stale_resolved = db.query(LogisticsOrder).filter(
+        LogisticsOrder.company_id == company_id,
+        LogisticsOrder.situation.in_(RESOLVED_LOGISTICS_SITUATIONS),
+        (
+            LogisticsOrder.error_log.isnot(None) |
+            LogisticsOrder.cep_error_detail.isnot(None)
+        )
+    ).all()
+    if stale_resolved:
+        for lo in stale_resolved:
+            lo.error_log = None
+            lo.cep_error_detail = None
+        db.commit()
+
+    candidates = db.query(LogisticsOrder).filter(
+        LogisticsOrder.company_id == company_id,
+        LogisticsOrder.situation.notin_(RESOLVED_LOGISTICS_SITUATIONS),
+        (
+            (LogisticsOrder.situation == "CEP_INVALID") |
+            (
+                LogisticsOrder.error_log.isnot(None) &
+                (LogisticsOrder.error_log != "")
+            )
+        )
+    ).all()
+
+    return [
+        {
+            "cod_ped_venda": int(lo.cod_ped_venda),
+            "situation": (lo.situation or "").strip().upper(),
+            "id_ord_sys_log": (lo.id_ord_sys_log or "").strip() or None,
+            "error_log": (lo.error_log or "").strip() or None,
+            "status_horus": (lo.status_horus or "").strip().upper() or None,
+        }
+        for lo in candidates
+        if lo.cod_ped_venda is not None
+    ]
+
+
+def evaluate_logistics_error_candidates_against_horus(
+    sql_client: Any,
+    cod_filial: str,
+    candidates: List[Dict[str, Any]],
+) -> Tuple[List[int], List[Dict[str, Any]]]:
+    """
+    Consulta SOMENTE LEITURA (WITH NOLOCK) no Horus SQL para os pedidos candidatos a erro ativo.
+    Identifica quais já foram Cancelados (CAN/CA) ou Faturados diretamente sem WMS (FAT) no ERP
+    para removê-los automaticamente dos alertas de erro.
+    Thread-safe (não toca na Session do SQLAlchemy).
+    """
+    if not candidates:
+        return [], []
+
+    horus_status_map: Dict[int, str] = {}
+    all_ids = [int(c["cod_ped_venda"]) for c in candidates]
+    chunk_size = 400
+    for idx in range(0, len(all_ids), chunk_size):
+        chunk = all_ids[idx: idx + chunk_size]
+        placeholders = ", ".join(["%s"] * len(chunk))
+        sql = f"""
+            SELECT COD_PED_VENDA, STATUS_PEDIDO_VENDA
+            FROM PEDIDOS_VENDA WITH (NOLOCK)
+            WHERE COD_FILIAL = %s
+              AND COD_PED_VENDA IN ({placeholders})
+        """
+        rows = sql_client.query(sql, tuple([cod_filial] + chunk), max_rows=len(chunk) + 10)
+        for r in rows:
+            try:
+                pid = int(r.get("COD_PED_VENDA"))
+                st = str(r.get("STATUS_PEDIDO_VENDA") or "").strip().upper()
+                horus_status_map[pid] = st
+            except (TypeError, ValueError):
+                continue
+
+    active_ids: List[int] = []
+    updates: List[Dict[str, Any]] = []
+
+    for c in candidates:
+        pid = int(c["cod_ped_venda"])
+        st_erp = horus_status_map.get(pid)
+        if st_erp is None:
+            # Pedido não pertence a esta filial no Horus — não exibe nos erros desta filial
+            continue
+
+        if st_erp in ("CAN", "CA"):
+            updates.append({
+                "cod_ped_venda": pid,
+                "situation": "CANCELLED",
+                "status_horus": "CAN",
+                "clear_errors": True,
+            })
+            continue
+
+        if st_erp == "FAT" and not c["id_ord_sys_log"]:
+            # Faturado diretamente no Horus sem passar pelo WMS -> erro resolvido
+            updates.append({
+                "cod_ped_venda": pid,
+                "situation": "RESOLVED",
+                "status_horus": "FAT",
+                "clear_errors": True,
+            })
+            continue
+
+        if st_erp == "FAT" and c["id_ord_sys_log"] and c["situation"] == "CEP_INVALID" and not c["error_log"]:
+            updates.append({
+                "cod_ped_venda": pid,
+                "situation": "CHECKED",
+                "status_horus": "FAT",
+                "clear_errors": True,
+                "cep_validated": True,
+            })
+            continue
+
+        active_ids.append(pid)
+        if st_erp and c["status_horus"] != st_erp:
+            updates.append({
+                "cod_ped_venda": pid,
+                "status_horus": st_erp,
+                "clear_errors": False,
+            })
+
+    return sorted(set(active_ids), reverse=True), updates
+
+
+def apply_logistics_reconcile_updates(
+    db: Session,
+    company_id: int,
+    updates: List[Dict[str, Any]],
+) -> int:
+    """Aplica na tabela local logistics_orders as atualizações conciliadas com o Horus."""
+    if not updates:
+        return 0
+    pids = [int(u["cod_ped_venda"]) for u in updates]
+    rows = db.query(LogisticsOrder).filter(
+        LogisticsOrder.company_id == company_id,
+        LogisticsOrder.cod_ped_venda.in_(pids)
+    ).all()
+    by_pid = {int(r.cod_ped_venda): r for r in rows}
+    changed = 0
+    for u in updates:
+        lo = by_pid.get(int(u["cod_ped_venda"]))
+        if not lo:
+            continue
+        if "situation" in u:
+            lo.situation = u["situation"]
+        if "status_horus" in u:
+            lo.status_horus = u["status_horus"]
+        if u.get("cep_validated"):
+            lo.cep_validated = True
+        if u.get("clear_errors"):
+            lo.error_log = None
+            lo.cep_error_detail = None
+        changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
 @router.get("/companies/{company_id}/logistics/logs")
 def get_logistics_logs(
     company_id: int,
@@ -427,11 +594,43 @@ def get_logistics_logs(
 ):
     """
     Retorna histórico/logs de envios para a logística WMS com contadores e filtros avançados.
-    Permite filtrar apenas pedidos com críticas/erros.
+    Permite filtrar apenas pedidos com críticas/erros ativos (excluindo resolvidos/faturados/cancelados).
     """
     _assert_ownership(current_user, company_id)
 
+    # Conciliação leve: limpa erros residuais em pedidos resolvidos e checa pedidos em erro no Horus SQL
+    try:
+        candidates = get_active_logistics_error_candidates(db, company_id)
+        if candidates:
+            from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
+            from app.models.company_settings import CompanySettings
+            cmp_st = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
+            cod_filial = str(
+                getattr(cmp_st, "horus_sql_cod_filial", None)
+                or getattr(cmp_st, "horus_branch", None)
+                or "1"
+            ).strip()
+            try:
+                sql_client = HorusSQLClient(db, company_id)
+                _, updates = evaluate_logistics_error_candidates_against_horus(sql_client, cod_filial, candidates)
+                apply_logistics_reconcile_updates(db, company_id, updates)
+            except HorusSQLConfigError:
+                pass
+    except Exception as e_rec:
+        logger.debug(f"[Logistics.logs] Conciliação leve ignorada para company={company_id}: {e_rec}")
+
     base_query = db.query(LogisticsOrder).filter(LogisticsOrder.company_id == company_id)
+
+    active_error_cond = (
+        LogisticsOrder.situation.notin_(RESOLVED_LOGISTICS_SITUATIONS) &
+        (
+            (LogisticsOrder.situation == "CEP_INVALID") |
+            (
+                LogisticsOrder.error_log.isnot(None) &
+                (LogisticsOrder.error_log != "")
+            )
+        )
+    )
 
     # Estatísticas globais
     total_count = base_query.count()
@@ -447,19 +646,13 @@ def get_logistics_logs(
     checked_count = base_query.filter(LogisticsOrder.situation == "CHECKED").count()
     invoiced_count = base_query.filter(LogisticsOrder.situation == "INVOICED").count()
     cep_invalid_count = base_query.filter(LogisticsOrder.situation == "CEP_INVALID").count()
-    error_count = base_query.filter(
-        (LogisticsOrder.situation == "CEP_INVALID") |
-        (LogisticsOrder.error_log.isnot(None))
-    ).count()
+    error_count = base_query.filter(active_error_cond).count()
 
     q = base_query
 
-    # Filtro apenas com problemas (CEP inválido ou críticas)
+    # Filtro apenas com problemas ativos (CEP inválido ou críticas não resolvidas)
     if only_errors:
-        q = q.filter(
-            (LogisticsOrder.situation == "CEP_INVALID") |
-            (LogisticsOrder.error_log.isnot(None))
-        )
+        q = q.filter(active_error_cond)
     elif situation:
         if situation == "LFT":
             q = q.filter((LogisticsOrder.status_horus == "LFT") | (LogisticsOrder.situation == "CHECKED"))
@@ -875,6 +1068,8 @@ async def process_wms_conference(
                 if local_order:
                     local_order.situation = "CANCELLED"
                     local_order.status_horus = "CAN"
+                    local_order.error_log = None
+                    local_order.cep_error_detail = None
                     db.commit()
                 results.append({"cod_ped_venda": ped_num, "status": "CANCELLED", "message": "Pedido cancelado no ERP."})
                 continue
@@ -884,6 +1079,8 @@ async def process_wms_conference(
                 if local_order:
                     local_order.situation = "CHECKED"
                     local_order.status_horus = "FAT"
+                    local_order.error_log = None
+                    local_order.cep_error_detail = None
                     if not local_order.checked_at:
                         local_order.checked_at = now_dt
                     db.commit()
@@ -895,6 +1092,8 @@ async def process_wms_conference(
                 if local_order:
                     local_order.situation = "CHECKED"
                     local_order.status_horus = "LFT"
+                    local_order.error_log = None
+                    local_order.cep_error_detail = None
                     if not local_order.checked_at:
                         local_order.checked_at = now_dt
                     db.commit()
@@ -968,6 +1167,8 @@ async def process_wms_conference(
                             if local_order:
                                 local_order.situation = "CANCELLED"
                                 local_order.status_horus = "CAN"
+                                local_order.error_log = None
+                                local_order.cep_error_detail = None
                                 db.commit()
                             break
                         else:
@@ -1108,6 +1309,7 @@ async def process_wms_conference(
                 if wms_id_str and not local_order.id_ord_sys_log:
                     local_order.id_ord_sys_log = wms_id_str
                 local_order.error_log = None
+                local_order.cep_error_detail = None
 
             db.commit()
             conferred_count += 1
@@ -1222,6 +1424,8 @@ async def force_horus_conference(
             if local_order:
                 local_order.situation = "CHECKED"
                 local_order.status_horus = "FAT"
+                local_order.error_log = None
+                local_order.cep_error_detail = None
                 db.commit()
             return {
                 "success": True,
@@ -2160,6 +2364,8 @@ async def send_to_logistics(
                     order.situation = "IN_LOGISTICS"
                     order.id_ord_sys_log = str(legado_id)
                     order.error_log = None
+                    order.cep_error_detail = None
+                    order.cep_validated = True
                     order.sent_at = order.sent_at or now
                     order.cod_cli = int(cli_data.get("COD_CLI") or 0) or None
                     order.status_horus = "IMP"
@@ -2208,6 +2414,7 @@ async def send_to_logistics(
 
         order.id_ord_sys_log = str(legado_id) if legado_id else None
         order.error_log = None
+        order.cep_error_detail = None
         db.commit()
 
         _record_logistics_log(

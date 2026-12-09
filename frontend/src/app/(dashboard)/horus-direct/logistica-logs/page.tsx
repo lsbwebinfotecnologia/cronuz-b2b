@@ -320,7 +320,14 @@ export default function LogisticaLogsPage() {
             <CheckCircle className="h-3 w-3" /> Faturado
           </span>
         );
+      case 'RESOLVED':
+        return (
+          <span className={`${cls} bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800`}>
+            <CheckCircle className="h-3 w-3" /> Resolvido (ERP)
+          </span>
+        );
       case 'CANCELED':
+      case 'CANCELLED':
         return (
           <span className={`${cls} bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border-slate-200 dark:border-slate-700`}>
             Cancelado
@@ -796,7 +803,9 @@ export default function LogisticaLogsPage() {
                 </tr>
               ) : (
                 items.map((it) => {
-                  const hasProblem = it.situation === 'CEP_INVALID' || Boolean(it.error_log);
+                  const sitUpper = (it.situation || '').toUpperCase();
+                  const isResolved = ['INVOICED', 'CANCELLED', 'CANCELED', 'RESOLVED'].includes(sitUpper);
+                  const hasProblem = !isResolved && (sitUpper === 'CEP_INVALID' || Boolean(it.error_log && it.error_log.trim()));
                   const rowBg = hasProblem
                     ? 'bg-rose-50/40 dark:bg-rose-950/15 hover:bg-rose-50/80 dark:hover:bg-rose-950/25'
                     : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40';

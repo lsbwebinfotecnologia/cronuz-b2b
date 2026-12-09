@@ -231,6 +231,8 @@ async def process_company_logistics_send(db: Session, company_id: int) -> Dict[s
                             existing.id_ord_sys_log = str(legado_id)
                             existing.status_horus = "LEX"
                             existing.error_log = None
+                            existing.cep_error_detail = None
+                            existing.cep_validated = True
                             existing.sent_at = existing.sent_at or now
                         db.commit()
 
@@ -493,6 +495,7 @@ async def process_company_logistics_send(db: Session, company_id: int) -> Dict[s
                 existing.sent_at = now
                 existing.status_horus = str(ped.get("STA_PEDIDO") or "LEX")
                 existing.error_log = None
+                existing.cep_error_detail = None
                 if legado_id:
                     existing.id_ord_sys_log = str(legado_id)
 

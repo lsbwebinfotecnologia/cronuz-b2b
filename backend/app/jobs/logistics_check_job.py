@@ -431,6 +431,8 @@ async def process_company_logistics_check(db: Session, company_id: int) -> Dict[
                 if local_order:
                     local_order.situation = "CANCELLED"
                     local_order.status_horus = "CAN"
+                    local_order.error_log = None
+                    local_order.cep_error_detail = None
                     db.commit()
                 stats["skipped"] += 1
                 continue
@@ -460,6 +462,8 @@ async def process_company_logistics_check(db: Session, company_id: int) -> Dict[
                     if local_order:
                         local_order.situation = "CHECKED"
                         local_order.status_horus = "FAT"
+                        local_order.error_log = None
+                        local_order.cep_error_detail = None
                         db.commit()
                     stats["skipped"] += 1
                 continue
@@ -469,6 +473,8 @@ async def process_company_logistics_check(db: Session, company_id: int) -> Dict[
                 if local_order:
                     local_order.situation = "CHECKED"
                     local_order.status_horus = "LFT"
+                    local_order.error_log = None
+                    local_order.cep_error_detail = None
                     if not local_order.checked_at:
                         local_order.checked_at = now_dt
                     if wms_id_str and not local_order.id_ord_sys_log:

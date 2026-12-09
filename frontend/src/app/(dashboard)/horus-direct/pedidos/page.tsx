@@ -99,6 +99,7 @@ interface SummaryData {
   faturados_count: number;
   cancelados_count: number;
   alertas_expedicao_count: number;
+  logistics_errors_count?: number;
   abertos_valor_bruto: number;
   abertos_valor_liquido: number;
   abertos_valor: number;
@@ -125,6 +126,15 @@ function formatLogisticsDetail(detail: string | null | undefined): string {
     .replace(/\b(\d{8})\b/g, (_m, p1) => {
       return `${p1.slice(0, 5)}-${p1.slice(5)}`;
     });
+}
+
+function isLogisticsErrorActive(logi?: { situation?: string | null; error_log?: string | null }): boolean {
+  if (!logi) return false;
+  const sit = (logi.situation || '').toUpperCase().trim();
+  if (sit === 'INVOICED' || sit === 'CANCELLED' || sit === 'CANCELED' || sit === 'RESOLVED') {
+    return false;
+  }
+  return sit === 'CEP_INVALID' || Boolean(logi.error_log && logi.error_log.trim());
 }
 
 export default function HorusOrdersPage() {
@@ -279,66 +289,6 @@ export default function HorusOrdersPage() {
     fetchMethods();
   }, [fetchMethods]);
 
-  // Busca lista de pedidos de alta performance
-  const fetchOrders = useCallback(async () => {
-    setLoading(true);
-    try {
-      const token = getToken();
-      if (!token) {
-        setLoading(false);
-        return;
-      }
-      const params = new URLSearchParams({
-        page: String(page),
-        page_size: String(pageSize),
-        filial: selectedFilial.trim() || '1',
-        dias_alerta_expedicao: String(diasAlertaExpedicao || 3),
-      });
-
-      if (statusTab !== 'DEFAULT') {
-        params.append('status', statusTab);
-      }
-      if (selectedMetodo && selectedMetodo !== 'TODOS') {
-        params.append('cod_metodo', selectedMetodo);
-      }
-      if (debouncedSearch.trim()) {
-        params.append('search', debouncedSearch.trim());
-      }
-      if (dataInicio) {
-        params.append('data_inicio', dataInicio);
-      }
-      if (dataFim) {
-        params.append('data_fim', dataFim);
-      }
-
-      const res = await fetch(`${API}/companies/${companyId}/horus-sql/orders?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || 'Erro ao carregar pedidos.');
-      }
-
-      const data = await res.json();
-      setOrders(data.items || []);
-      setTotalRecords(data.total || 0);
-      setTotalPages(data.total_pages || 1);
-      setSummary(data.summary || null);
-    } catch (e: any) {
-      console.error('[HorusOrders] Erro:', e);
-      toast.error(e.message || 'Erro ao carregar pedidos do Horus.');
-      setOrders([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [companyId, page, pageSize, selectedFilial, diasAlertaExpedicao, statusTab, selectedMetodo, debouncedSearch, dataInicio, dataFim]);
-
-  useEffect(() => {
-    fetchOrders();
-  }, [fetchOrders]);
-
-  // Carrega situação logística dos pedidos visíveis
   // Busca fila da logística
   const fetchLogisticsQueue = useCallback(async () => {
     if (!companyId) return;
@@ -392,11 +342,69 @@ export default function HorusOrdersPage() {
     }
   }, [companyId]);
 
-  useEffect(() => {
-    if (orders.length > 0) {
+  // Busca lista de pedidos de alta performance
+  const fetchOrders = useCallback(async () => {
+    setLoading(true);
+    try {
+      const token = getToken();
+      if (!token) {
+        setLoading(false);
+        return;
+      }
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+        filial: selectedFilial.trim() || '1',
+        dias_alerta_expedicao: String(diasAlertaExpedicao || 3),
+      });
+
+      if (filterLogisticsErrors) {
+        params.append('only_logistics_errors', 'true');
+      } else {
+        if (statusTab !== 'DEFAULT') {
+          params.append('status', statusTab);
+        }
+        if (dataInicio) {
+          params.append('data_inicio', dataInicio);
+        }
+        if (dataFim) {
+          params.append('data_fim', dataFim);
+        }
+      }
+      if (selectedMetodo && selectedMetodo !== 'TODOS') {
+        params.append('cod_metodo', selectedMetodo);
+      }
+      if (debouncedSearch.trim()) {
+        params.append('search', debouncedSearch.trim());
+      }
+
+      const res = await fetch(`${API}/companies/${companyId}/horus-sql/orders?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || 'Erro ao carregar pedidos.');
+      }
+
+      const data = await res.json();
+      setOrders(data.items || []);
+      setTotalRecords(data.total || 0);
+      setTotalPages(data.total_pages || 1);
+      setSummary(data.summary || null);
       fetchLogisticsQueue();
+    } catch (e: any) {
+      console.error('[HorusOrders] Erro:', e);
+      toast.error(e.message || 'Erro ao carregar pedidos do Horus.');
+      setOrders([]);
+    } finally {
+      setLoading(false);
     }
-  }, [orders, fetchLogisticsQueue]);
+  }, [companyId, page, pageSize, selectedFilial, diasAlertaExpedicao, statusTab, selectedMetodo, debouncedSearch, dataInicio, dataFim, filterLogisticsErrors, fetchLogisticsQueue]);
+
+  useEffect(() => {
+    fetchOrders();
+  }, [fetchOrders]);
 
   // Executa Sincronização e Conciliação com WMS por período
   const handleExecuteSyncWms = async () => {
@@ -581,6 +589,8 @@ export default function HorusOrdersPage() {
           id_ord_sys_log: data.id_ord_sys_log || prev[sentOrderCod]?.id_ord_sys_log || null
         },
       }));
+      // Recarrega pedidos e resumo para remover imediatamente dos erros e atualizar contador
+      fetchOrders();
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Erro ao enviar.';
       toast.error(msg);
@@ -666,7 +676,9 @@ export default function HorusOrdersPage() {
       CEP_INVALID: { label: 'CEP Inválido', cls: 'bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border-rose-200 dark:border-rose-800', icon: <MapPin className="h-3 w-3" /> },
       IN_LOGISTICS: { label: 'No WMS', cls: 'bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-800', icon: <PackageCheck className="h-3 w-3" /> },
       CHECKED: { label: 'Conferido (LFT)', cls: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800', icon: <ClipboardCheck className="h-3 w-3 text-emerald-600" /> },
+      RESOLVED: { label: 'Faturado ERP', cls: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800', icon: <CheckCircle className="h-3 w-3 text-emerald-600" /> },
       CANCELED: { label: 'Cancelado', cls: 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-500 border-slate-200 dark:border-slate-700', icon: <PackageX className="h-3 w-3" /> },
+      CANCELLED: { label: 'Cancelado', cls: 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-500 border-slate-200 dark:border-slate-700', icon: <PackageX className="h-3 w-3" /> },
     };
     const s = situationMap[logi.situation] || situationMap['PENDING_SEND'];
 
@@ -808,11 +820,13 @@ export default function HorusOrdersPage() {
     );
   };
 
+  const activeLogisticsErrorsCount =
+    summary?.logistics_errors_count !== undefined
+      ? summary.logistics_errors_count
+      : Object.values(logisticsMap).filter((l) => isLogisticsErrorActive(l)).length;
+
   const displayedOrders = filterLogisticsErrors
-    ? orders.filter((o) => {
-        const logi = logisticsMap[o.cod_ped_venda];
-        return logi?.situation === 'CEP_INVALID' || Boolean(logi?.error_log);
-      })
+    ? orders
     : filterNfEnviada
     ? orders.filter((o) => {
         const logi = logisticsMap[o.cod_ped_venda];
@@ -931,7 +945,7 @@ export default function HorusOrdersPage() {
 
           {/* Card: Pronto p/ Faturar (LFT) */}
           <div className="p-5 rounded-2xl border border-indigo-200 bg-indigo-50/50 dark:border-indigo-800/40 dark:bg-indigo-950/20 shadow-sm cursor-pointer hover:border-indigo-300 transition-colors"
-               onClick={() => { setStatusTab('LFT'); setPage(1); }}>
+               onClick={() => { setStatusTab('LFT'); setFilterLogisticsErrors(false); setFilterProntoFaturar(false); setFilterNfEnviada(false); setPage(1); }}>
             <div className="flex items-center justify-between">
               <p className="text-xs font-bold text-indigo-700 dark:text-indigo-400 uppercase tracking-wider">Prontos p/ Faturar (LFT)</p>
               <Receipt className="h-4 w-4 text-indigo-600" />
@@ -962,9 +976,9 @@ export default function HorusOrdersPage() {
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
           <button
             type="button"
-            onClick={() => { setStatusTab('DEFAULT'); setFilterProntoFaturar(false); setPage(1); }}
+            onClick={() => { setStatusTab('DEFAULT'); setFilterLogisticsErrors(false); setFilterProntoFaturar(false); setFilterNfEnviada(false); setPage(1); }}
             className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center gap-1.5 ${
-              statusTab === 'DEFAULT'
+              !filterLogisticsErrors && statusTab === 'DEFAULT'
                 ? 'bg-amber-600 text-white shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
@@ -975,9 +989,9 @@ export default function HorusOrdersPage() {
 
           <button
             type="button"
-            onClick={() => { setStatusTab('LFT'); setFilterProntoFaturar(false); setPage(1); }}
+            onClick={() => { setStatusTab('LFT'); setFilterLogisticsErrors(false); setFilterProntoFaturar(false); setFilterNfEnviada(false); setPage(1); }}
             className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center gap-1.5 ${
-              statusTab === 'LFT'
+              !filterLogisticsErrors && statusTab === 'LFT'
                 ? 'bg-indigo-600 text-white shadow-sm'
                 : 'text-indigo-700 dark:text-indigo-400 bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100'
             }`}
@@ -989,9 +1003,9 @@ export default function HorusOrdersPage() {
 
           <button
             type="button"
-            onClick={() => { setStatusTab('FAT'); setFilterProntoFaturar(false); setPage(1); }}
+            onClick={() => { setStatusTab('FAT'); setFilterLogisticsErrors(false); setFilterProntoFaturar(false); setFilterNfEnviada(false); setPage(1); }}
             className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center gap-1.5 ${
-              statusTab === 'FAT'
+              !filterLogisticsErrors && statusTab === 'FAT'
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
@@ -1002,9 +1016,9 @@ export default function HorusOrdersPage() {
 
           <button
             type="button"
-            onClick={() => { setStatusTab('CAN'); setFilterProntoFaturar(false); setPage(1); }}
+            onClick={() => { setStatusTab('CAN'); setFilterLogisticsErrors(false); setFilterProntoFaturar(false); setFilterNfEnviada(false); setPage(1); }}
             className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center gap-1.5 ${
-              statusTab === 'CAN'
+              !filterLogisticsErrors && statusTab === 'CAN'
                 ? 'bg-rose-600 text-white shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
@@ -1015,9 +1029,9 @@ export default function HorusOrdersPage() {
 
           <button
             type="button"
-            onClick={() => { setStatusTab('TODOS'); setFilterProntoFaturar(false); setPage(1); }}
+            onClick={() => { setStatusTab('TODOS'); setFilterLogisticsErrors(false); setFilterProntoFaturar(false); setFilterNfEnviada(false); setPage(1); }}
             className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 flex items-center gap-1.5 ${
-              statusTab === 'TODOS'
+              !filterLogisticsErrors && statusTab === 'TODOS'
                 ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
@@ -1032,8 +1046,10 @@ export default function HorusOrdersPage() {
           <button
             type="button"
             onClick={() => {
-              setFilterProntoFaturar(!filterProntoFaturar);
-              if (!filterProntoFaturar) {
+              const next = !filterProntoFaturar;
+              setFilterProntoFaturar(next);
+              if (next) {
+                if (filterLogisticsErrors) setPage(1);
                 setFilterLogisticsErrors(false);
                 setFilterNfEnviada(false);
               }
@@ -1049,12 +1065,14 @@ export default function HorusOrdersPage() {
             LFT Conferidos ({orders.filter(o => (o.sta_pedido_venda || '').toUpperCase() === 'LFT' && logisticsMap[o.cod_ped_venda]?.situation === 'CHECKED').length})
           </button>
 
-          {/* Filtro: Apenas com Problemas de Logística */}
+          {/* Filtro: Apenas com Problemas de Logística (busca server-side sem filtro de período/status) */}
           <button
             type="button"
             onClick={() => {
-              setFilterLogisticsErrors(!filterLogisticsErrors);
-              if (!filterLogisticsErrors) {
+              const next = !filterLogisticsErrors;
+              setFilterLogisticsErrors(next);
+              setPage(1);
+              if (next) {
                 setFilterNfEnviada(false);
                 setFilterProntoFaturar(false);
               }
@@ -1064,17 +1082,20 @@ export default function HorusOrdersPage() {
                 ? 'bg-rose-600 text-white shadow-sm ring-2 ring-rose-400'
                 : 'text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 hover:bg-rose-100'
             }`}
+            title="Filtrar exclusivamente todos os pedidos com problemas ativos de logística (independente do período ou status)"
           >
             <AlertTriangle className="h-3.5 w-3.5" />
-            Problemas de Logística ({Object.values(logisticsMap).filter(l => l.situation === 'CEP_INVALID' || Boolean(l.error_log)).length})
+            Problemas de Logística ({activeLogisticsErrorsCount})
           </button>
 
           {/* Filtro: NF Enviada ao WMS MKT */}
           <button
             type="button"
             onClick={() => {
-              setFilterNfEnviada(!filterNfEnviada);
-              if (!filterNfEnviada) {
+              const next = !filterNfEnviada;
+              setFilterNfEnviada(next);
+              if (next) {
+                if (filterLogisticsErrors) setPage(1);
                 setFilterLogisticsErrors(false);
                 setFilterProntoFaturar(false);
               }
@@ -1132,14 +1153,15 @@ export default function HorusOrdersPage() {
           </div>
 
           {/* Data Início & Fim */}
-          <div className="sm:col-span-1 lg:col-span-4 flex items-center gap-1.5">
+          <div className={`sm:col-span-1 lg:col-span-4 flex items-center gap-1.5 ${filterLogisticsErrors ? 'opacity-50' : ''}`} title={filterLogisticsErrors ? 'Período ignorado enquanto o filtro Problemas de Logística estiver ativo' : undefined}>
             <div className="flex-1 flex items-center gap-1">
               <span className="font-bold text-slate-500 shrink-0 text-[11px]">De:</span>
               <input
                 type="date"
                 value={dataInicio}
+                disabled={filterLogisticsErrors}
                 onChange={(e) => { setDataInicio(e.target.value); setPage(1); }}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500 disabled:cursor-not-allowed"
               />
             </div>
             <div className="flex-1 flex items-center gap-1">
@@ -1147,12 +1169,31 @@ export default function HorusOrdersPage() {
               <input
                 type="date"
                 value={dataFim}
+                disabled={filterLogisticsErrors}
                 onChange={(e) => { setDataFim(e.target.value); setPage(1); }}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500 disabled:cursor-not-allowed"
               />
             </div>
           </div>
         </div>
+
+        {filterLogisticsErrors && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-800 dark:text-rose-200">
+            <div className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+              <span>
+                Exibindo somente pedidos com <strong>problemas ativos de logística</strong> (todas as datas e status, excluindo pedidos já resolvidos ou cancelados).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => { setFilterLogisticsErrors(false); setPage(1); }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold text-rose-700 dark:text-rose-200 bg-white dark:bg-rose-900/40 border border-rose-200 dark:border-rose-700 hover:bg-rose-100 transition-colors cursor-pointer"
+            >
+              <X className="h-3 w-3" /> Limpar filtro
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ─── TABELA DE PEDIDOS (RESPONSIVA & ENCAIXADA NA TELA) ───────────────────── */}
@@ -1182,14 +1223,14 @@ export default function HorusOrdersPage() {
                 <tr>
                   <td colSpan={7} className="p-12 text-center text-slate-400">
                     {filterLogisticsErrors
-                      ? 'Nenhum pedido com problemas de logística localizado nesta página.'
+                      ? 'Nenhum pedido com problemas ativos de logística pendente.'
                       : 'Nenhum pedido localizado com os filtros selecionados.'}
                   </td>
                 </tr>
               ) : (
                 displayedOrders.map((o) => {
                   const isAtrasado = Boolean(o.is_alerta_expedicao);
-                  const hasLogisticsProblem = logisticsMap[o.cod_ped_venda]?.situation === 'CEP_INVALID' || Boolean(logisticsMap[o.cod_ped_venda]?.error_log);
+                  const hasLogisticsProblem = isLogisticsErrorActive(logisticsMap[o.cod_ped_venda]);
                   const rowBgClass = hasLogisticsProblem
                     ? 'bg-rose-50/50 dark:bg-rose-950/20 border-l-4 border-l-rose-500 hover:bg-rose-100/40 dark:hover:bg-rose-900/20'
                     : isAtrasado
