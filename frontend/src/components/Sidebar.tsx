@@ -587,15 +587,22 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
   if (moduleBuscaPreco) {
     const settingsIndex = filteredSellerNavigation.findIndex(n => n.name === 'Configurações');
     const targetIndex = settingsIndex !== -1 ? settingsIndex : filteredSellerNavigation.length;
-    filteredSellerNavigation.splice(targetIndex, 0, {
-      name: 'Busca Preço',
-      href: '/product-search',
-      icon: ScanBarcode,
-      subItems: [
-        { name: 'Busca de Preços', href: '/product-search', icon: ScanBarcode },
-        { name: 'Endereçamento', href: '/addressing', icon: MapPin },
-      ]
-    });
+    const hasRestricted = user?.type === 'SELLER' && Array.isArray(user?.allowed_modules) && user.allowed_modules.length > 0;
+    const bpSubItems: { name: string; href: string; icon?: any }[] = [];
+    if (!hasRestricted || user?.allowed_modules?.includes('busca_preco')) {
+      bpSubItems.push({ name: 'Busca de Preços', href: '/product-search', icon: ScanBarcode });
+    }
+    if (!hasRestricted || user?.allowed_modules?.includes('enderecamento') || user?.allowed_modules?.includes('busca_preco')) {
+      bpSubItems.push({ name: 'Endereçamento', href: '/addressing', icon: MapPin });
+    }
+    if (bpSubItems.length > 0) {
+      filteredSellerNavigation.splice(targetIndex, 0, {
+        name: bpSubItems.length === 1 ? bpSubItems[0].name : 'Busca Preço',
+        href: bpSubItems[0].href,
+        icon: bpSubItems[0].icon || ScanBarcode,
+        subItems: bpSubItems.length > 1 ? bpSubItems : undefined,
+      });
+    }
   }
 
   if (moduleHorusSql) {
@@ -603,30 +610,36 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
     const targetIndex = settingsIndex !== -1 ? settingsIndex : filteredSellerNavigation.length;
     const hasRestricted = user?.type === 'SELLER' && Array.isArray(user?.allowed_modules) && user.allowed_modules.length > 0;
     const canHorusSql = !hasRestricted || user?.allowed_modules?.includes('horus_sql') || user?.allowed_modules?.includes('logistics');
-    const canAnaliseItens = !hasRestricted || user?.allowed_modules?.includes('horus_analise_itens') || user?.allowed_modules?.includes('horus_sql') || user?.allowed_modules?.includes('logistics');
+    const canHorusPedidos = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_pedidos'));
+    const canHorusVindi = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_vindi_baixa'));
+    const canHorusConciliador = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_conciliador_padrao'));
+    const canAnaliseItens = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_analise_itens'));
+    const canHorusCompras = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_compras'));
+    const canHorusRelatorios = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_relatorios_dinamicos'));
+    const canHorusConsignacao = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_consignacao_fornecedores'));
     const canFinanceiroDia = !hasRestricted || user?.allowed_modules?.includes('horus_financeiro_dia') || user?.allowed_modules?.includes('horus_financeiro_dia_baixar') || user?.allowed_modules?.includes('horus_financeiro_dia_editar') || user?.allowed_modules?.includes('horus_sql');
     const canDbm = !hasRestricted || user?.allowed_modules?.includes('dbm') || user?.allowed_modules?.includes('horus_sql');
     const subItems: { name: string; href: string; icon?: any }[] = [];
-    if (horusSqlPedidos && canHorusSql) {
+    if (horusSqlPedidos && canHorusPedidos) {
       subItems.push({ name: 'Pedidos (Horus)', href: '/horus-direct/pedidos', icon: ShoppingBag });
       subItems.push({ name: 'Logs da Logística', href: '/horus-direct/logistica-logs', icon: Truck });
     }
-    if (horusSqlVindiBaixa && canHorusSql) {
+    if (horusSqlVindiBaixa && canHorusVindi) {
       subItems.push({ name: 'Conciliações (Bancos)', href: '/horus-direct/financeiro-vindi', icon: CreditCard });
     }
-    if (horusSqlConciliadorPadrao && canHorusSql) {
+    if (horusSqlConciliadorPadrao && canHorusConciliador) {
       subItems.push({ name: 'Conciliador (Modelos)', href: '/horus-direct/conciliador-padrao', icon: Layers });
     }
     if (horusSqlAnaliseItens && canAnaliseItens) {
       subItems.push({ name: 'Análise Itens', href: '/horus-direct/analise-itens', icon: BarChart3 });
     }
-    if (horusSqlCompras && canHorusSql) {
+    if (horusSqlCompras && canHorusCompras) {
       subItems.push({ name: 'Compras (Horus)', href: '/horus-direct/compras', icon: Boxes });
     }
-    if (horusSqlRelatoriosDinamicos && canHorusSql) {
+    if (horusSqlRelatoriosDinamicos && canHorusRelatorios) {
       subItems.push({ name: 'Relatórios Dinâmicos', href: '/horus-direct/relatorios-dinamicos', icon: Sparkles });
     }
-    if (horusSqlConsignacaoFornecedores && canHorusSql) {
+    if (horusSqlConsignacaoFornecedores && canHorusConsignacao) {
       subItems.push({ name: 'Acertos Consignação', href: '/horus-direct/consignacao-fornecedores', icon: ClipboardList });
     }
     if (horusSqlFinanceiroDia && canFinanceiroDia) {
@@ -830,16 +843,17 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
         if (nav.name === 'Cafeteria' || nav.href.startsWith('/cafeteria')) return userAllowedModules.includes('cafeteria');
         if (nav.name === 'Produtos' || nav.href === '/products') return userAllowedModules.includes('products') || userAllowedModules.includes('b2c');
         if (nav.name === 'Pedidos' || nav.href === '/orders' || nav.name === 'Mesa de Pedidos' || nav.href === '/orders/intake') return userAllowedModules.includes('orders') || userAllowedModules.includes('order_intake');
-        if (nav.name === 'Empresas' || nav.href === '/customers') return userAllowedModules.includes('customers');
+        if (nav.name === 'Empresas' || nav.href === '/customers') return userAllowedModules.includes('customers') || userAllowedModules.includes('crm');
         if (nav.name === 'Serviços' || nav.href === '/services') return userAllowedModules.includes('services');
-        if (nav.name === 'Financeiro' || nav.href === '/financial' || nav.name === 'Financeiro Cora' || nav.href.startsWith('/financial')) return userAllowedModules.includes('financial');
+        if (nav.name === 'Financeiro' || nav.href === '/financial' || nav.name === 'Financeiro Cora' || nav.href.startsWith('/financial')) return userAllowedModules.includes('financial') || userAllowedModules.includes('cora');
         if (nav.name === 'Logística Horus' || nav.href.startsWith('/logistics')) return userAllowedModules.includes('logistics');
         if (nav.name === 'Bookinfo' || nav.href.startsWith('/bookinfo')) return userAllowedModules.includes('bookinfo');
         if (nav.name === 'Marketing' || nav.href === '/promotions') return userAllowedModules.includes('promotions') || userAllowedModules.includes('marketing');
         if (nav.name === 'Propostas' || nav.href === '/proposals') return userAllowedModules.includes('proposals');
         if (nav.name === 'Configurações' || nav.href === '/settings') return userAllowedModules.includes('settings');
         if (nav.name === 'Dropship' || nav.href.startsWith('/orders/dropship')) return userAllowedModules.includes('dropship');
-        if (nav.name === 'Horus Direct' || nav.href.startsWith('/horus-direct') || nav.name === 'DBM' || nav.href.startsWith('/dbm')) return userAllowedModules.includes('horus_analise_itens') || userAllowedModules.includes('horus_financeiro_dia') || userAllowedModules.includes('horus_financeiro_dia_baixar') || userAllowedModules.includes('horus_financeiro_dia_editar') || userAllowedModules.includes('horus_sql') || userAllowedModules.includes('dbm') || userAllowedModules.includes('logistics');
+        if (nav.name === 'Horus Direct' || nav.href.startsWith('/horus-direct') || nav.name === 'DBM' || nav.href.startsWith('/dbm')) return userAllowedModules.includes('horus_pedidos') || userAllowedModules.includes('horus_vindi_baixa') || userAllowedModules.includes('horus_conciliador_padrao') || userAllowedModules.includes('horus_analise_itens') || userAllowedModules.includes('horus_compras') || userAllowedModules.includes('horus_relatorios_dinamicos') || userAllowedModules.includes('horus_consignacao_fornecedores') || userAllowedModules.includes('horus_financeiro_dia') || userAllowedModules.includes('horus_financeiro_dia_baixar') || userAllowedModules.includes('horus_financeiro_dia_editar') || userAllowedModules.includes('horus_sql') || userAllowedModules.includes('dbm') || userAllowedModules.includes('logistics');
+        if (nav.href.startsWith('/horus-api-docs')) return userAllowedModules.includes('horus_api_bridge') || userAllowedModules.includes('settings');
         if (nav.name === 'Assinaturas' || nav.href === '/subscriptions') return userAllowedModules.includes('subscriptions');
         if (nav.name === 'Notificações' || nav.href === '/notifications') return userAllowedModules.includes('notifications');
         if (nav.name === 'Autores' || nav.href === '/authors') return userAllowedModules.includes('authors') || userAllowedModules.includes('products');

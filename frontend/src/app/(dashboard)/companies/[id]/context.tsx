@@ -55,6 +55,7 @@ export interface Company {
   module_encomendas?: boolean;
   module_order_intake?: boolean;
   module_b2c_storefront?: boolean;
+  module_horus_api_bridge?: boolean;
   module_mercadolivre?: boolean;
   module_estantevirtual?: boolean;
   module_cafeteria?: boolean;

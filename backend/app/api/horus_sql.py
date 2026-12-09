@@ -537,8 +537,22 @@ def update_horus_sql_features(
             or payload.horus_sql_feature_financeiro_dia is True
         ):
             perms_to_add.append("horus_sql")
+        if payload.horus_sql_feature_pedidos is True:
+            perms_to_add.append("horus_pedidos")
+        if payload.horus_sql_feature_vindi_baixa is True:
+            perms_to_add.append("horus_vindi_baixa")
+        if payload.horus_sql_feature_conciliador_padrao is True:
+            perms_to_add.append("horus_conciliador_padrao")
         if payload.horus_sql_feature_analise_itens is True:
             perms_to_add.append("horus_analise_itens")
+        if payload.horus_sql_feature_compras is True:
+            perms_to_add.append("horus_compras")
+        if payload.horus_sql_feature_relatorios_dinamicos is True:
+            perms_to_add.append("horus_relatorios_dinamicos")
+        if payload.horus_sql_feature_consignacao_fornecedores is True:
+            perms_to_add.append("horus_consignacao_fornecedores")
+        if payload.horus_sql_feature_financeiro_dia is True:
+            perms_to_add.append("horus_financeiro_dia")
         if payload.horus_sql_feature_dbm is True:
             perms_to_add.extend(["horus_sql", "dbm"])
         if perms_to_add:
