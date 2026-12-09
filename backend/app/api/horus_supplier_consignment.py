@@ -435,6 +435,17 @@ class ExportSurveyExcelRequest(MassiveSurveyRequest):
     export_scope: str = "MASSIVE"  # MASSIVE | SUPPLIER_DETAIL
 
 
+class MonthlyHistoryRequest(BaseModel):
+    company_id: Optional[int] = None
+    contract_branches: List[Tuple[int, int]] = Field(default_factory=list)
+    cod_fornecedores: Optional[List[int]] = None
+    cod_ctr: Optional[int] = None
+    months: int = 6  # 3 | 6 | 12 | 24 (ignorado se date_from/date_to forem enviados)
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    payment_status_filter: Optional[str] = None  # ALL | PAGO | PARCIAL | ABERTO | VENCIDO | NAO_PAGO | SEM_TITULO
+
+
 # ── Motor Core de Levantamento & Cálculo SPA ──────────────────────────────────
 
 def _fetch_horus_locals_by_branch(
@@ -2731,4 +2742,647 @@ def export_batch_excel(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ── Histórico de Acertos Mensais, Médias & Status Financeiro (Contas a Pagar) ──
+
+_PT_MONTHS = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
+
+
+def _resolve_monthly_window(
+    months: int = 6,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    today: Optional[date] = None,
+) -> Tuple[date, date, List[str]]:
+    ref_today = today or date.today()
+    dt_from: Optional[date] = None
+    dt_to: date = ref_today
+
+    if date_from:
+        try:
+            dt_from = datetime.strptime(date_from[:10], "%Y-%m-%d").date()
+        except Exception:
+            dt_from = None
+    if date_to:
+        try:
+            dt_to = datetime.strptime(date_to[:10], "%Y-%m-%d").date()
+        except Exception:
+            dt_to = ref_today
+
+    if dt_from is None:
+        m_clamped = max(1, min(36, int(months or 6)))
+        total_m = (ref_today.year * 12 + (ref_today.month - 1)) - (m_clamped - 1)
+        start_y, start_m0 = divmod(total_m, 12)
+        dt_from = date(start_y, start_m0 + 1, 1)
+        dt_to = ref_today
+    else:
+        if dt_from > dt_to:
+            dt_from, dt_to = dt_to, dt_from
+        # Limite de segurança de 36 meses
+        if (dt_to - dt_from).days > 1100:
+            dt_from = dt_to - timedelta(days=1100)
+
+    month_keys: List[str] = []
+    cur_y, cur_m = dt_from.year, dt_from.month
+    end_idx = dt_to.year * 12 + dt_to.month
+    while (cur_y * 12 + cur_m) <= end_idx:
+        month_keys.append(f"{cur_y:04d}-{cur_m:02d}")
+        if cur_m == 12:
+            cur_y += 1
+            cur_m = 1
+        else:
+            cur_m += 1
+    return dt_from, dt_to, month_keys
+
+
+def _format_month_label(ym: str) -> str:
+    try:
+        y_s, m_s = ym.split("-")
+        m_idx = int(m_s) - 1
+        return f"{_PT_MONTHS[m_idx]}/{y_s}"
+    except Exception:
+        return ym
+
+
+def _classify_settlement_payment(
+    qtd_titulos: int,
+    qtd_pagos: int,
+    qtd_vencidos: int,
+    valor_pago: float,
+    valor_aberto: float,
+    valor_vencido: float,
+) -> Tuple[str, str]:
+    if qtd_titulos <= 0:
+        return "SEM_TITULO", "Sem título CP"
+    if valor_aberto <= 0.01 and (qtd_pagos > 0 or valor_pago > 0.01):
+        return "PAGO", "Pago"
+    if valor_pago > 0.01 and valor_aberto > 0.01:
+        if qtd_vencidos > 0 or valor_vencido > 0.01:
+            return "PARCIAL", f"Parcial ({qtd_pagos}/{qtd_titulos} • c/ vencido)"
+        return "PARCIAL", f"Parcial ({qtd_pagos}/{qtd_titulos})"
+    if valor_vencido > 0.01 or qtd_vencidos > 0:
+        return "VENCIDO", "Vencido"
+    return "ABERTO", "A Vencer"
+
+
+def _run_monthly_history_engine(
+    sql_client: HorusSQLClient,
+    contract_pairs: List[Tuple[int, int]],
+    cod_fornecedores: Optional[List[int]] = None,
+    cod_ctr: Optional[int] = None,
+    months: int = 6,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    payment_status_filter: Optional[str] = None,
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Motor somente-leitura (WITH NOLOCK) de histórico mensal de acertos de consignação com fornecedores:
+    cruza NF_ENTRADA (ECOMPRA de acerto) x LANCTOS_CPAGAR_GERAL (status Pago / Parcial / A Vencer / Vencido)
+    para entregar visão de valores mensais, médias do período e situação de pagamento.
+    """
+    dt_from, dt_to, month_keys = _resolve_monthly_window(months=months, date_from=date_from, date_to=date_to, today=today)
+    dt_from_str = dt_from.strftime("%Y-%m-%d 00:00:00")
+    dt_to_str = (dt_to + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+
+    where_pairs = _format_pair_where(contract_pairs, "NE")
+    extra_clauses: List[str] = []
+    q_params: List[Any] = [dt_from_str, dt_to_str]
+
+    if cod_fornecedores:
+        clean_forns = sorted({int(x) for x in cod_fornecedores if int(x) > 0})
+        if clean_forns:
+            extra_clauses.append(f"NE.COD_FORNECEDOR IN ({', '.join(str(x) for x in clean_forns)})")
+    if cod_ctr and int(cod_ctr) > 0:
+        extra_clauses.append("NE.COD_CTR = %s")
+        q_params.append(int(cod_ctr))
+
+    extra_sql = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
+
+    raw_rows = sql_client.query(
+        f"""
+        SELECT
+            NE.COD_EMPRESA,
+            NE.COD_FILIAL,
+            NE.COD_NF_ENTRADA,
+            CAST(RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS NVARCHAR(40)) AS NRO_NF,
+            CAST(COALESCE(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS DATE) AS DATA_ACERTO,
+            ISNULL(NE.COD_FORNECEDOR, 0) AS COD_FORNECEDOR,
+            ISNULL(NE.COD_CTR, 0) AS COD_CTR,
+            ISNULL(NE.COD_PEDIDO, 0) AS COD_PEDIDO,
+            CAST(ISNULL(NE.VLR_LIQUIDO_NF, 0) AS FLOAT) AS VALOR_NF,
+            CAST(RTRIM(LTRIM(ISNULL(PF.DESC_PARAM_FISCAL, ''))) AS NVARCHAR(160)) AS DESC_OPERACAO,
+            ISNULL(F.NOM_FORNECEDOR, N'') AS NOM_FORNECEDOR,
+            ISNULL(IT.QTD_EXEMPLARES, 0) AS QTD_EXEMPLARES,
+            ISNULL(CP.QTD_TITULOS, 0) AS QTD_TITULOS,
+            ISNULL(CP.QTD_PAGOS, 0) AS QTD_PAGOS,
+            ISNULL(CP.QTD_ABERTOS, 0) AS QTD_ABERTOS,
+            ISNULL(CP.QTD_VENCIDOS, 0) AS QTD_VENCIDOS,
+            CAST(ISNULL(CP.VLR_TITULOS_TOTAL, 0) AS FLOAT) AS VLR_TITULOS_TOTAL,
+            CAST(ISNULL(CP.VLR_PAGO, 0) AS FLOAT) AS VLR_PAGO,
+            CAST(ISNULL(CP.VLR_ABERTO, 0) AS FLOAT) AS VLR_ABERTO,
+            CAST(ISNULL(CP.VLR_VENCIDO, 0) AS FLOAT) AS VLR_VENCIDO,
+            CP.MIN_VENC_ABERTO,
+            CP.MAX_DAT_PAGTO
+        FROM NF_ENTRADA NE WITH (NOLOCK)
+        INNER JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+            ON PF.COD_EMPRESA = NE.COD_EMPRESA
+           AND PF.COD_FILIAL = NE.COD_FILIAL
+           AND PF.COD_PARAM_FISCAL = NE.COD_PARAM_FISCAL
+        LEFT JOIN TPO_MOVIMENTACAO TM WITH (NOLOCK)
+            ON TM.COD_MOVTO = PF.COD_MOVTO
+        OUTER APPLY (
+            SELECT TOP 1
+                CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, FG.NOM_FANTASIA))) AS NVARCHAR(250)) AS NOM_FORNECEDOR
+            FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+            WHERE FG.COD_EMPRESA = NE.COD_EMPRESA
+              AND FG.COD_FILIAL = NE.COD_FILIAL
+              AND FG.COD_FORNECEDOR = NE.COD_FORNECEDOR
+              AND (NE.COD_GRP_FORNECEDOR IS NULL OR FG.COD_GRP_FORNECEDOR = NE.COD_GRP_FORNECEDOR)
+        ) F
+        OUTER APPLY (
+            SELECT SUM(ISNULL(INF.QTD_ITENS, 0)) AS QTD_EXEMPLARES
+            FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+            WHERE INF.COD_EMPRESA = NE.COD_EMPRESA
+              AND INF.COD_FILIAL = NE.COD_FILIAL
+              AND INF.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
+        ) IT
+        OUTER APPLY (
+            SELECT
+                COUNT(*) AS QTD_TITULOS,
+                SUM(CASE WHEN LP.STA_LANCTO_CPAGAR = 'PG' THEN 1 ELSE 0 END) AS QTD_PAGOS,
+                SUM(CASE WHEN LP.STA_LANCTO_CPAGAR = 'AB' THEN 1 ELSE 0 END) AS QTD_ABERTOS,
+                SUM(CASE WHEN LP.STA_LANCTO_CPAGAR = 'AB' AND LP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END) AS QTD_VENCIDOS,
+                SUM(ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0))) AS VLR_TITULOS_TOTAL,
+                SUM(
+                    CASE
+                        WHEN LP.STA_LANCTO_CPAGAR = 'PG'
+                            THEN ISNULL(LP.VLR_LANCTO_PAGO, ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)))
+                        ELSE ISNULL(LP.VLR_LANCTO_PAGO, 0)
+                    END
+                ) AS VLR_PAGO,
+                SUM(
+                    CASE
+                        WHEN LP.STA_LANCTO_CPAGAR = 'AB' THEN
+                            CASE
+                                WHEN ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(LP.VLR_LANCTO_PAGO, 0) > 0
+                                    THEN ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(LP.VLR_LANCTO_PAGO, 0)
+                                ELSE ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0))
+                            END
+                        ELSE 0
+                    END
+                ) AS VLR_ABERTO,
+                SUM(
+                    CASE
+                        WHEN LP.STA_LANCTO_CPAGAR = 'AB' AND LP.DAT_VENC_CPAGAR < CAST(GETDATE() AS DATE) THEN
+                            CASE
+                                WHEN ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(LP.VLR_LANCTO_PAGO, 0) > 0
+                                    THEN ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0)) - ISNULL(LP.VLR_LANCTO_PAGO, 0)
+                                ELSE ISNULL(LP.VLR_LANCTO_TOTAL, ISNULL(LP.VLR_LANCTO_CPAGAR, 0))
+                            END
+                        ELSE 0
+                    END
+                ) AS VLR_VENCIDO,
+                MIN(CASE WHEN LP.STA_LANCTO_CPAGAR = 'AB' THEN CAST(LP.DAT_VENC_CPAGAR AS DATE) ELSE NULL END) AS MIN_VENC_ABERTO,
+                MAX(CASE WHEN LP.STA_LANCTO_CPAGAR = 'PG' THEN CAST(LP.DAT_PAGTO_CPAGAR AS DATE) ELSE NULL END) AS MAX_DAT_PAGTO
+            FROM LANCTOS_CPAGAR_GERAL LP WITH (NOLOCK)
+            WHERE LP.COD_EMPRESA = NE.COD_EMPRESA
+              AND LP.COD_FILIAL = NE.COD_FILIAL
+              AND LP.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
+              AND ISNULL(LP.STA_LANCTO_CPAGAR, '') NOT IN ('C', 'CA', 'CAN')
+        ) CP
+        WHERE {where_pairs}
+          AND ISNULL(NE.SIT_NF, '') = 'FE'
+          AND RTRIM(LTRIM(ISNULL(PF.IDENTIFICADOR, ''))) = 'ECOMPRA'
+          AND (ISNULL(NE.COD_CTR, 0) > 0 OR ISNULL(TM.MOV_ESTOQUE, 'S') = 'N')
+          AND COALESCE(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) >= %s
+          AND COALESCE(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) < %s
+          {extra_sql}
+        ORDER BY COALESCE(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) DESC, NE.COD_NF_ENTRADA DESC
+        """,
+        tuple(q_params),
+        max_rows=10000,
+    )
+
+    status_filter_up = (payment_status_filter or "ALL").strip().upper()
+    settlements: List[Dict[str, Any]] = []
+
+    for r in raw_rows:
+        dt_raw = r.get("DATA_ACERTO")
+        if isinstance(dt_raw, datetime):
+            dt_iso = dt_raw.date().isoformat()
+        elif isinstance(dt_raw, date):
+            dt_iso = dt_raw.isoformat()
+        else:
+            dt_iso = str(dt_raw or "")[:10]
+        m_key = dt_iso[:7] if len(dt_iso) >= 7 else ""
+
+        qtd_tit = _parse_int(r.get("QTD_TITULOS"))
+        qtd_pg = _parse_int(r.get("QTD_PAGOS"))
+        qtd_venc = _parse_int(r.get("QTD_VENCIDOS"))
+        vlr_nf = round(_parse_float(r.get("VALOR_NF")), 2)
+        vlr_pago = round(max(0.0, _parse_float(r.get("VLR_PAGO"))), 2)
+        vlr_aberto = round(max(0.0, _parse_float(r.get("VLR_ABERTO"))), 2)
+        vlr_vencido = round(max(0.0, _parse_float(r.get("VLR_VENCIDO"))), 2)
+        vlr_a_vencer = round(max(0.0, vlr_aberto - vlr_vencido), 2)
+
+        p_status, p_label = _classify_settlement_payment(
+            qtd_titulos=qtd_tit,
+            qtd_pagos=qtd_pg,
+            qtd_vencidos=qtd_venc,
+            valor_pago=vlr_pago,
+            valor_aberto=vlr_aberto,
+            valor_vencido=vlr_vencido,
+        )
+
+        if status_filter_up and status_filter_up != "ALL":
+            if status_filter_up == "NAO_PAGO":
+                if p_status not in ("ABERTO", "VENCIDO", "PARCIAL"):
+                    continue
+            elif p_status != status_filter_up:
+                continue
+
+        min_venc = r.get("MIN_VENC_ABERTO")
+        max_pg = r.get("MAX_DAT_PAGTO")
+        cod_forn = _parse_int(r.get("COD_FORNECEDOR"))
+        nom_forn = _clean_str(r.get("NOM_FORNECEDOR")) or f"Fornecedor #{cod_forn}"
+
+        settlements.append({
+            "cod_empresa": _parse_int(r.get("COD_EMPRESA")),
+            "cod_filial": _parse_int(r.get("COD_FILIAL")),
+            "cod_nf_entrada": _parse_int(r.get("COD_NF_ENTRADA")),
+            "nro_nf": _clean_str(r.get("NRO_NF")) or str(_parse_int(r.get("COD_NF_ENTRADA"))),
+            "data_acerto": dt_iso,
+            "month_key": m_key,
+            "month_label": _format_month_label(m_key),
+            "cod_fornecedor": cod_forn,
+            "nom_fornecedor": nom_forn,
+            "cod_ctr": _parse_int(r.get("COD_CTR")),
+            "cod_pedido": _parse_int(r.get("COD_PEDIDO")),
+            "desc_operacao": _clean_str(r.get("DESC_OPERACAO")),
+            "qtd_exemplares": _parse_int(r.get("QTD_EXEMPLARES")),
+            "valor_nf": vlr_nf,
+            "qtd_titulos": qtd_tit,
+            "qtd_pagos": qtd_pg,
+            "qtd_vencidos": qtd_venc,
+            "valor_pago": vlr_pago,
+            "valor_aberto": vlr_aberto,
+            "valor_vencido": vlr_vencido,
+            "valor_a_vencer": vlr_a_vencer,
+            "proximo_vencimento": min_venc.isoformat()[:10] if isinstance(min_venc, (datetime, date)) else None,
+            "ultima_data_pagto": max_pg.isoformat()[:10] if isinstance(max_pg, (datetime, date)) else None,
+            "payment_status": p_status,
+            "payment_label": p_label,
+        })
+
+    # Inicializar todos os meses do período (inclusive meses com R$ 0,00 para média real!)
+    monthly_map: Dict[str, Dict[str, Any]] = {}
+    monthly_suppliers_seen: Dict[str, set] = {}
+    for mk in month_keys:
+        monthly_map[mk] = {
+            "month_key": mk,
+            "month_label": _format_month_label(mk),
+            "qtd_nfs": 0,
+            "qtd_fornecedores": 0,
+            "total_exemplares": 0,
+            "valor_total": 0.0,
+            "valor_pago": 0.0,
+            "valor_a_vencer": 0.0,
+            "valor_vencido": 0.0,
+            "valor_aberto": 0.0,
+            "valor_sem_titulo": 0.0,
+            "pct_pago": 0.0,
+            "payment_status": "SEM_MOVIMENTO",
+            "payment_label": "Sem acerto",
+            "vs_media_pct": 0.0,
+        }
+        monthly_suppliers_seen[mk] = set()
+
+    supplier_map: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    supplier_months_seen: Dict[Tuple[int, int, int], set] = {}
+
+    total_acertado = 0.0
+    total_pago = 0.0
+    total_aberto = 0.0
+    total_vencido = 0.0
+    total_a_vencer = 0.0
+    total_sem_titulo = 0.0
+    total_exemplares = 0
+    all_forn_seen = set()
+
+    for s in settlements:
+        mk = s["month_key"]
+        if mk not in monthly_map and mk:
+            monthly_map[mk] = {
+                "month_key": mk,
+                "month_label": _format_month_label(mk),
+                "qtd_nfs": 0,
+                "qtd_fornecedores": 0,
+                "total_exemplares": 0,
+                "valor_total": 0.0,
+                "valor_pago": 0.0,
+                "valor_a_vencer": 0.0,
+                "valor_vencido": 0.0,
+                "valor_aberto": 0.0,
+                "valor_sem_titulo": 0.0,
+                "pct_pago": 0.0,
+                "payment_status": "SEM_MOVIMENTO",
+                "payment_label": "Sem acerto",
+                "vs_media_pct": 0.0,
+            }
+            monthly_suppliers_seen[mk] = set()
+
+        sem_tit_val = s["valor_nf"] if s["payment_status"] == "SEM_TITULO" else 0.0
+        total_acertado += s["valor_nf"]
+        total_pago += s["valor_pago"]
+        total_aberto += s["valor_aberto"]
+        total_vencido += s["valor_vencido"]
+        total_a_vencer += s["valor_a_vencer"]
+        total_sem_titulo += sem_tit_val
+        total_exemplares += s["qtd_exemplares"]
+        all_forn_seen.add((s["cod_empresa"], s["cod_filial"], s["cod_fornecedor"]))
+
+        if mk in monthly_map:
+            mb = monthly_map[mk]
+            mb["qtd_nfs"] += 1
+            mb["total_exemplares"] += s["qtd_exemplares"]
+            mb["valor_total"] = round(mb["valor_total"] + s["valor_nf"], 2)
+            mb["valor_pago"] = round(mb["valor_pago"] + s["valor_pago"], 2)
+            mb["valor_a_vencer"] = round(mb["valor_a_vencer"] + s["valor_a_vencer"], 2)
+            mb["valor_vencido"] = round(mb["valor_vencido"] + s["valor_vencido"], 2)
+            mb["valor_aberto"] = round(mb["valor_aberto"] + s["valor_aberto"], 2)
+            mb["valor_sem_titulo"] = round(mb["valor_sem_titulo"] + sem_tit_val, 2)
+            monthly_suppliers_seen[mk].add((s["cod_empresa"], s["cod_filial"], s["cod_fornecedor"]))
+            mb["qtd_fornecedores"] = len(monthly_suppliers_seen[mk])
+
+        skey = (s["cod_empresa"], s["cod_filial"], s["cod_fornecedor"])
+        if skey not in supplier_map:
+            supplier_map[skey] = {
+                "cod_empresa": s["cod_empresa"],
+                "cod_filial": s["cod_filial"],
+                "cod_fornecedor": s["cod_fornecedor"],
+                "nom_fornecedor": s["nom_fornecedor"],
+                "qtd_nfs": 0,
+                "meses_ativos": 0,
+                "total_exemplares": 0,
+                "valor_total": 0.0,
+                "media_mensal_periodo": 0.0,
+                "media_mensal_ativa": 0.0,
+                "valor_pago": 0.0,
+                "valor_aberto": 0.0,
+                "valor_vencido": 0.0,
+                "valor_a_vencer": 0.0,
+                "pct_pago": 0.0,
+                "payment_status": "SEM_TITULO",
+                "payment_label": "Sem título CP",
+                "ultima_nf_data": s["data_acerto"],
+            }
+            supplier_months_seen[skey] = set()
+
+        sb = supplier_map[skey]
+        sb["qtd_nfs"] += 1
+        sb["total_exemplares"] += s["qtd_exemplares"]
+        sb["valor_total"] = round(sb["valor_total"] + s["valor_nf"], 2)
+        sb["valor_pago"] = round(sb["valor_pago"] + s["valor_pago"], 2)
+        sb["valor_aberto"] = round(sb["valor_aberto"] + s["valor_aberto"], 2)
+        sb["valor_vencido"] = round(sb["valor_vencido"] + s["valor_vencido"], 2)
+        sb["valor_a_vencer"] = round(sb["valor_a_vencer"] + s["valor_a_vencer"], 2)
+        if mk:
+            supplier_months_seen[skey].add(mk)
+            sb["meses_ativos"] = len(supplier_months_seen[skey])
+        if s["data_acerto"] and (not sb["ultima_nf_data"] or s["data_acerto"] > sb["ultima_nf_data"]):
+            sb["ultima_nf_data"] = s["data_acerto"]
+
+    months_count = max(1, len(monthly_map))
+    meses_com_acerto = sum(1 for mb in monthly_map.values() if mb["qtd_nfs"] > 0)
+    media_mensal_periodo = round(total_acertado / months_count, 2)
+    media_mensal_com_acerto = round(total_acertado / meses_com_acerto, 2) if meses_com_acerto > 0 else 0.0
+    media_por_nf = round(total_acertado / len(settlements), 2) if settlements else 0.0
+    media_exemplares_mes = round(total_exemplares / months_count, 1)
+
+    total_com_titulo = total_pago + total_aberto
+    pct_pago_geral = round((total_pago / total_com_titulo) * 100.0, 1) if total_com_titulo > 0.01 else 0.0
+
+    def _agg_status(v_total: float, v_pago: float, v_aberto: float, v_vencido: float, qtd_nfs: int) -> Tuple[str, str, float]:
+        if qtd_nfs <= 0:
+            return "SEM_MOVIMENTO", "Sem acerto", 0.0
+        base_fin = v_pago + v_aberto
+        pct = round((v_pago / base_fin) * 100.0, 1) if base_fin > 0.01 else 0.0
+        if base_fin <= 0.01:
+            return "SEM_TITULO", "Sem título CP", 0.0
+        if v_aberto <= 0.01 and v_pago > 0.01:
+            return "PAGO", "Pago", 100.0
+        if v_pago > 0.01 and v_aberto > 0.01:
+            return "PARCIAL", ("Parcial (c/ vencido)" if v_vencido > 0.01 else "Parcial"), pct
+        if v_vencido > 0.01:
+            return "VENCIDO", "Vencido", pct
+        return "ABERTO", "A Vencer", pct
+
+    monthly_list: List[Dict[str, Any]] = []
+    for mk in sorted(monthly_map.keys()):
+        mb = monthly_map[mk]
+        st_code, st_lbl, pct_pg = _agg_status(
+            mb["valor_total"], mb["valor_pago"], mb["valor_aberto"], mb["valor_vencido"], mb["qtd_nfs"]
+        )
+        mb["payment_status"] = st_code
+        mb["payment_label"] = st_lbl
+        mb["pct_pago"] = pct_pg
+        mb["vs_media_pct"] = (
+            round(((mb["valor_total"] - media_mensal_periodo) / media_mensal_periodo) * 100.0, 1)
+            if media_mensal_periodo > 0.01
+            else 0.0
+        )
+        monthly_list.append(mb)
+
+    by_supplier_list: List[Dict[str, Any]] = []
+    for sb in supplier_map.values():
+        st_code, st_lbl, pct_pg = _agg_status(
+            sb["valor_total"], sb["valor_pago"], sb["valor_aberto"], sb["valor_vencido"], sb["qtd_nfs"]
+        )
+        sb["payment_status"] = st_code
+        sb["payment_label"] = st_lbl
+        sb["pct_pago"] = pct_pg
+        sb["media_mensal_periodo"] = round(sb["valor_total"] / months_count, 2)
+        sb["media_mensal_ativa"] = round(sb["valor_total"] / max(1, sb["meses_ativos"]), 2)
+        by_supplier_list.append(sb)
+
+    by_supplier_list.sort(key=lambda x: (-x["valor_total"], x["nom_fornecedor"]))
+
+    return {
+        "period": {
+            "date_from": dt_from.isoformat(),
+            "date_to": dt_to.isoformat(),
+            "months_count": months_count,
+            "meses_com_acerto": meses_com_acerto,
+        },
+        "kpis": {
+            "total_acertado": round(total_acertado, 2),
+            "media_mensal_periodo": media_mensal_periodo,
+            "media_mensal_com_acerto": media_mensal_com_acerto,
+            "media_por_nf": media_por_nf,
+            "total_exemplares": total_exemplares,
+            "media_exemplares_mes": media_exemplares_mes,
+            "total_nfs": len(settlements),
+            "total_fornecedores": len(all_forn_seen),
+            "total_pago": round(total_pago, 2),
+            "total_aberto": round(total_aberto, 2),
+            "total_vencido": round(total_vencido, 2),
+            "total_a_vencer": round(total_a_vencer, 2),
+            "total_sem_titulo": round(total_sem_titulo, 2),
+            "pct_pago": pct_pago_geral,
+        },
+        "monthly": monthly_list,
+        "by_supplier": by_supplier_list,
+        "settlements": settlements,
+    }
+
+
+@router.post("/monthly-history")
+def get_monthly_settlement_history(
+    payload: MonthlyHistoryRequest,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Histórico mensal de acertos de consignação com fornecedores (3m, 6m, 1 ano, 2 anos ou personalizado),
+    trazendo valores por mês, média do período e status real de quitação no Contas a Pagar do Horus.
+    """
+    cid, is_master = _resolve_company_id(current_user, payload.company_id)
+    _assert_feature_access(db, cid, is_master)
+
+    contract_pairs, _ = _resolve_effective_scopes(db, cid, payload.contract_branches, [])
+    try:
+        sql_client = HorusSQLClient(db, cid)
+        return _run_monthly_history_engine(
+            sql_client=sql_client,
+            contract_pairs=contract_pairs,
+            cod_fornecedores=payload.cod_fornecedores,
+            cod_ctr=payload.cod_ctr,
+            months=payload.months,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            payment_status_filter=payload.payment_status_filter,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("[HorusSupplierConsign] Erro no histórico mensal de acertos (company=%s): %s", cid, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=_friendly_horus_error(exc, "consultar o histórico mensal de acertos e status de pagamento"),
+        )
+
+
+@router.post("/export-monthly-excel")
+def export_monthly_settlement_excel(
+    payload: MonthlyHistoryRequest,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """Exporta em Excel (.xlsx) o histórico mensal de acertos, resumo por fornecedor e notas fiscais com status de pagamento."""
+    cid, is_master = _resolve_company_id(current_user, payload.company_id)
+    _assert_feature_access(db, cid, is_master)
+
+    contract_pairs, _ = _resolve_effective_scopes(db, cid, payload.contract_branches, [])
+    try:
+        sql_client = HorusSQLClient(db, cid)
+        data = _run_monthly_history_engine(
+            sql_client=sql_client,
+            contract_pairs=contract_pairs,
+            cod_fornecedores=payload.cod_fornecedores,
+            cod_ctr=payload.cod_ctr,
+            months=payload.months,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            payment_status_filter=payload.payment_status_filter,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=_friendly_horus_error(exc, "exportar o histórico mensal em Excel"))
+
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=10)
+
+    def _style_sheet(ws, headers: List[str]):
+        ws.append(headers)
+        for idx in range(1, len(headers) + 1):
+            c = ws.cell(row=1, column=idx)
+            c.fill = header_fill
+            c.font = header_font
+            c.alignment = Alignment(horizontal="center", vertical="center")
+
+    def _autofit(ws):
+        for col in ws.columns:
+            max_len = max((len(str(c.value or "")) for c in col), default=10)
+            ws.column_dimensions[col[0].column_letter].width = min(46, max(11, max_len + 3))
+
+    # Aba 1: Resumo Mensal
+    ws_m = wb.active
+    ws_m.title = "Resumo Mensal"
+    _style_sheet(ws_m, [
+        "Mês", "Qtd. NFs", "Fornecedores", "Exemplares", "Valor Acertado (R$)",
+        "vs. Média (%)", "Valor Pago (R$)", "A Vencer (R$)", "Vencido (R$)", "% Pago", "Status",
+    ])
+    for m in data["monthly"]:
+        ws_m.append([
+            m["month_label"], m["qtd_nfs"], m["qtd_fornecedores"], m["total_exemplares"],
+            m["valor_total"], m["vs_media_pct"], m["valor_pago"], m["valor_a_vencer"],
+            m["valor_vencido"], m["pct_pago"], m["payment_label"],
+        ])
+    k = data["kpis"]
+    ws_m.append([])
+    ws_m.append([
+        "MÉDIA MENSAL PERÍODO", "", "", k["media_exemplares_mes"], k["media_mensal_periodo"],
+        "", "", "", "", k["pct_pago"], f"{data['period']['months_count']} meses",
+    ])
+    ws_m.append([
+        "TOTAL DO PERÍODO", k["total_nfs"], k["total_fornecedores"], k["total_exemplares"],
+        k["total_acertado"], "", k["total_pago"], k["total_a_vencer"], k["total_vencido"], k["pct_pago"], "",
+    ])
+    _autofit(ws_m)
+
+    # Aba 2: Por Fornecedor
+    ws_s = wb.create_sheet(title="Por Fornecedor")
+    _style_sheet(ws_s, [
+        "Emp", "Filial", "Cód. Fornecedor", "Fornecedor", "Qtd. NFs", "Meses c/ Acerto",
+        "Exemplares", "Total Período (R$)", "Média Mensal (R$)", "Pago (R$)",
+        "Aberto (R$)", "Vencido (R$)", "% Pago", "Status", "Último Acerto",
+    ])
+    for s in data["by_supplier"]:
+        ws_s.append([
+            s["cod_empresa"], s["cod_filial"], s["cod_fornecedor"], s["nom_fornecedor"],
+            s["qtd_nfs"], s["meses_ativos"], s["total_exemplares"], s["valor_total"],
+            s["media_mensal_periodo"], s["valor_pago"], s["valor_aberto"], s["valor_vencido"],
+            s["pct_pago"], s["payment_label"], s["ultima_nf_data"] or "",
+        ])
+    _autofit(ws_s)
+
+    # Aba 3: Notas Fiscais
+    ws_n = wb.create_sheet(title="Notas Fiscais")
+    _style_sheet(ws_n, [
+        "Data", "Mês", "Emp", "Filial", "Nº NF", "Cód. Fornecedor", "Fornecedor", "Contrato",
+        "Exemplares", "Valor NF (R$)", "Parcelas Pagas", "Total Parcelas",
+        "Pago (R$)", "Aberto (R$)", "Vencido (R$)", "Próx. Vencimento", "Últ. Pagamento", "Status",
+    ])
+    for it in data["settlements"]:
+        ws_n.append([
+            it["data_acerto"], it["month_label"], it["cod_empresa"], it["cod_filial"], it["nro_nf"],
+            it["cod_fornecedor"], it["nom_fornecedor"], it["cod_ctr"] or "",
+            it["qtd_exemplares"], it["valor_nf"], it["qtd_pagos"], it["qtd_titulos"],
+            it["valor_pago"], it["valor_aberto"], it["valor_vencido"],
+            it["proximo_vencimento"] or "", it["ultima_data_pagto"] or "", it["payment_label"],
+        ])
+    _autofit(ws_n)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    ts = datetime.now().strftime("%Y%m%d_%H%M")
+    fname = f"acertos_mensais_consignacao_{ts}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )

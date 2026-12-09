@@ -12,8 +12,11 @@ sys.path.insert(0, os.path.join(ROOT_DIR, "backend"))
 from app.api.horus_supplier_consignment import (  # noqa: E402
     SettlementItemInput,
     StockScopeFilter,
+    _classify_settlement_payment,
     _evaluate_settlement_item,
     _friendly_horus_error,
+    _resolve_monthly_window,
+    _run_monthly_history_engine,
     _run_spa_engine,
     _safe_horus_username,
 )
@@ -239,6 +242,70 @@ def test_chunked_massive_batch_and_skip_qv():
     assert not any("FROM NF_ITENS" in sql.upper() for sql in fake.executed_sqls)
 
 
+def test_monthly_history_engine_and_payment_status():
+    from datetime import date as _date
+
+    # 1. Janela de 6 meses exatos até 2026-12-09 => Jul/2026 .. Dez/2026
+    dt_from, dt_to, keys = _resolve_monthly_window(months=6, today=_date(2026, 12, 9))
+    assert dt_from == _date(2026, 7, 1)
+    assert dt_to == _date(2026, 12, 9)
+    assert keys == ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]
+
+    # 2. Classificações de pagamento
+    assert _classify_settlement_payment(0, 0, 0, 0.0, 0.0, 0.0)[0] == "SEM_TITULO"
+    assert _classify_settlement_payment(3, 3, 0, 1500.0, 0.0, 0.0)[0] == "PAGO"
+    assert _classify_settlement_payment(3, 1, 1, 500.0, 1000.0, 500.0)[0] == "PARCIAL"
+    assert _classify_settlement_payment(3, 0, 1, 0.0, 1500.0, 500.0)[0] == "VENCIDO"
+    assert _classify_settlement_payment(3, 0, 0, 0.0, 1500.0, 0.0)[0] == "ABERTO"
+
+    # 3. Agregação de médias (incluindo meses vazios) e status mensal/fornecedor
+    class _FakeMonthlySQL:
+        def query(self, sql, params=None, max_rows=5000):
+            return [
+                {
+                    "COD_EMPRESA": 1, "COD_FILIAL": 8, "COD_NF_ENTRADA": 6001, "NRO_NF": "1001",
+                    "DATA_ACERTO": _date(2026, 11, 15), "COD_FORNECEDOR": 333, "COD_CTR": 223,
+                    "COD_PEDIDO": 5001, "VALOR_NF": 12000.0, "DESC_OPERACAO": "COMPRA EM CONSIGNACAO",
+                    "NOM_FORNECEDOR": "EDITORA SCHWARCZ S/A", "QTD_EXEMPLARES": 300,
+                    "QTD_TITULOS": 3, "QTD_PAGOS": 3, "QTD_ABERTOS": 0, "QTD_VENCIDOS": 0,
+                    "VLR_TITULOS_TOTAL": 12000.0, "VLR_PAGO": 12000.0, "VLR_ABERTO": 0.0, "VLR_VENCIDO": 0.0,
+                    "MIN_VENC_ABERTO": None, "MAX_DAT_PAGTO": _date(2026, 12, 1),
+                },
+                {
+                    "COD_EMPRESA": 1, "COD_FILIAL": 8, "COD_NF_ENTRADA": 6002, "NRO_NF": "1002",
+                    "DATA_ACERTO": _date(2026, 10, 10), "COD_FORNECEDOR": 333, "COD_CTR": 223,
+                    "COD_PEDIDO": 5002, "VALOR_NF": 6000.0, "DESC_OPERACAO": "COMPRA EM CONSIGNACAO",
+                    "NOM_FORNECEDOR": "EDITORA SCHWARCZ S/A", "QTD_EXEMPLARES": 150,
+                    "QTD_TITULOS": 2, "QTD_PAGOS": 0, "QTD_ABERTOS": 2, "QTD_VENCIDOS": 1,
+                    "VLR_TITULOS_TOTAL": 6000.0, "VLR_PAGO": 0.0, "VLR_ABERTO": 6000.0, "VLR_VENCIDO": 3000.0,
+                    "MIN_VENC_ABERTO": _date(2026, 11, 10), "MAX_DAT_PAGTO": None,
+                },
+            ]
+
+    res = _run_monthly_history_engine(
+        _FakeMonthlySQL(),
+        contract_pairs=[(1, 8)],
+        cod_fornecedores=[333],
+        months=6,
+        today=_date(2026, 12, 9),
+    )
+    assert res["period"]["months_count"] == 6
+    assert res["period"]["meses_com_acerto"] == 2
+    assert res["kpis"]["total_acertado"] == 18000.0
+    # Média nos 6 meses = 18000 / 6 = 3000; média nos 2 meses com acerto = 9000
+    assert res["kpis"]["media_mensal_periodo"] == 3000.0
+    assert res["kpis"]["media_mensal_com_acerto"] == 9000.0
+    assert res["kpis"]["total_pago"] == 12000.0
+    assert res["kpis"]["total_aberto"] == 6000.0
+    assert res["kpis"]["total_vencido"] == 3000.0
+    assert res["kpis"]["total_a_vencer"] == 3000.0
+    assert res["kpis"]["pct_pago"] == 66.7
+    assert len(res["monthly"]) == 6
+    assert len(res["by_supplier"]) == 1
+    assert res["by_supplier"][0]["payment_status"] == "PARCIAL"
+    assert res["by_supplier"][0]["media_mensal_periodo"] == 3000.0
+
+
 if __name__ == "__main__":
     test_spa_print_example_and_never_negative()
     test_events_protection_and_own_stock_sep()
@@ -246,4 +313,5 @@ if __name__ == "__main__":
     test_friendly_errors()
     test_settlement_safety_guards()
     test_chunked_massive_batch_and_skip_qv()
-    print("OK: Todos os testes do motor SPA e travas de segurança passaram 100%!")
+    test_monthly_history_engine_and_payment_status()
+    print("OK: Todos os testes do motor SPA, histórico mensal e travas de segurança passaram 100%!")
