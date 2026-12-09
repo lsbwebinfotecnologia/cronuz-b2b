@@ -67,15 +67,22 @@ CFOP_VENDAS_TUPLE = (
     "7101", "7102",
 )
 
+# Somente compras físicas efetivas para comercialização (EXCLUI Acertos de Consignação 1113/1114/1115/2113/2114/2115)
 CFOP_ENTRADA_COMPRA_TUPLE = (
-    "1101", "1102", "2101", "2102",
-    "1113", "1114", "2113", "2114",
+    "1101", "1102", "2101", "2102", "3101", "3102",
+    "1116", "1117", "2116", "2117",
     "1401", "1403", "2401", "2403",
     "1120", "2120", "1121", "2121",
 )
 
 CFOP_ENTRADA_CONSIG_TUPLE = (
     "1917", "2917",
+)
+
+# CFOPs de Faturamento / Acerto de Consignação (NUNCA devem aparecer como Última Entrada física)
+CFOP_ACERTO_CONSIG_EXCLUDE_TUPLE = (
+    "1113", "1114", "1115",
+    "2113", "2114", "2115",
 )
 
 
@@ -95,10 +102,13 @@ def _build_sargable_cfop_in(cfop_codes: Tuple[str, ...]) -> str:
 
 
 SARGABLE_CFOP_VENDAS = _build_sargable_cfop_in(CFOP_VENDAS_TUPLE)
+SARGABLE_CFOP_ENTRADA_CONSIG = _build_sargable_cfop_in(CFOP_ENTRADA_CONSIG_TUPLE)
 SARGABLE_CFOP_ENTRADA_COMPRA_CONSIG = _build_sargable_cfop_in(
     CFOP_ENTRADA_COMPRA_TUPLE + CFOP_ENTRADA_CONSIG_TUPLE
 )
+SARGABLE_CFOP_ACERTO_EXCLUDE = _build_sargable_cfop_in(CFOP_ACERTO_CONSIG_EXCLUDE_TUPLE)
 CLEAN_CONSIG_CFOPS_SET = set(CFOP_ENTRADA_CONSIG_TUPLE)
+CLEAN_ACERTO_CFOPS_SET = set(CFOP_ACERTO_CONSIG_EXCLUDE_TUPLE)
 
 
 def _normalize_isbn(raw: Any) -> str:
@@ -1856,7 +1866,7 @@ def _enrich_cod_items_multibranch(
         except Exception as e:
             log.warning(f"[HorusAnaliseItens] Aviso ao consultar vendas por filial: {e}")
 
-        # 4A. Última Entrada de COMPRA ou RECEBIMENTO EM CONSIGNAÇÃO (sem Ajuste) via NF_ENTRADA + ITENS_NOTAS_FISCAIS
+        # 4A. Última Entrada SOMENTE de COMPRA (ECOMPRA/ECOMP) ou ENTRADA EM CONSIGNAÇÃO (ECONSIG) — EXCLUINDO ACERTOS
         try:
             sql_last_nf_ent = f"""
                 WITH RankedEntries AS (
@@ -1873,6 +1883,7 @@ def _enrich_cod_items_multibranch(
                         END AS custo_entrada,
                         RTRIM(LTRIM(ISNULL(INF.COD_NATUREZA, NE.COD_NATUREZA))) AS cfop_raw,
                         RTRIM(LTRIM(ISNULL(NE.NRO_NOTA_FISCAL, CAST(NE.COD_NF_ENTRADA AS VARCHAR)))) AS nro_nf,
+                        RTRIM(LTRIM(UPPER(ISNULL(PF.IDENTIFICADOR, '')))) AS ident_fiscal,
                         ROW_NUMBER() OVER (
                             PARTITION BY INF.COD_EMPRESA, INF.COD_FILIAL, INF.COD_ITEM
                             ORDER BY ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) DESC, NE.COD_NF_ENTRADA DESC
@@ -1882,13 +1893,33 @@ def _enrich_cod_items_multibranch(
                         ON NE.COD_NF_ENTRADA = INF.COD_NF_ENTRADA
                         AND NE.COD_FILIAL = INF.COD_FILIAL
                         AND NE.COD_EMPRESA = INF.COD_EMPRESA
+                    LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK)
+                        ON PF.COD_EMPRESA = NE.COD_EMPRESA
+                        AND PF.COD_FILIAL = NE.COD_FILIAL
+                        AND PF.COD_PARAM_FISCAL = NE.COD_PARAM_FISCAL
+                    LEFT JOIN TPO_MOVIMENTACAO TPO WITH (NOLOCK)
+                        ON TPO.COD_MOVTO = PF.COD_MOVTO
                     WHERE INF.COD_ITEM IN ({cods_in})
                       AND ({inf_pair_conds})
                       AND ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')
                       AND INF.COD_NATUREZA IN ({SARGABLE_CFOP_ENTRADA_COMPRA_CONSIG})
+                      AND ISNULL(NE.COD_NATUREZA, '') NOT IN ({SARGABLE_CFOP_ACERTO_EXCLUDE})
+                      AND (
+                          PF.COD_PARAM_FISCAL IS NULL
+                          OR RTRIM(LTRIM(UPPER(ISNULL(PF.IDENTIFICADOR, '')))) IN ('ECOMPRA', 'ECOMP', 'ECONSIG')
+                          OR (
+                              RTRIM(LTRIM(UPPER(ISNULL(PF.IDENTIFICADOR, '')))) = 'EDIVERSOS'
+                              AND INF.COD_NATUREZA IN ({SARGABLE_CFOP_ENTRADA_CONSIG})
+                              AND UPPER(ISNULL(PF.DESC_PARAM_FISCAL, '')) LIKE '%CONSIG%'
+                          )
+                      )
+                      AND UPPER(ISNULL(PF.IDENTIFICADOR, '')) NOT LIKE '%ACERT%'
+                      AND UPPER(ISNULL(PF.DESC_PARAM_FISCAL, '')) NOT LIKE '%ACERTO%'
+                      AND UPPER(ISNULL(TPO.NOM_MOVTO, '')) NOT LIKE '%ACERTO%'
+                      AND ISNULL(TPO.MOV_ESTOQUE, 'S') <> 'N'
                 )
                 SELECT
-                    cod_empresa, cod_filial, cod_item, dat_entrada, qtd_entrada, custo_entrada, cfop_raw, nro_nf
+                    cod_empresa, cod_filial, cod_item, dat_entrada, qtd_entrada, custo_entrada, cfop_raw, nro_nf, ident_fiscal
                 FROM RankedEntries
                 WHERE rn = 1
             """
@@ -1897,11 +1928,15 @@ def _enrich_cod_items_multibranch(
                 c_int = int(er["cod_item"])
                 pair = (int(er["cod_empresa"]), int(er["cod_filial"]))
                 if c_int in result and pair in branch_by_pair:
-                    dt_val = er.get("dat_entrada")
-                    dt_iso = dt_val.strftime("%Y-%m-%d") if isinstance(dt_val, datetime) else (str(dt_val)[:10] if dt_val else None)
                     cfop_raw = str(er.get("cfop_raw") or "").strip()
                     cfop_clean = re.sub(r"\D", "", cfop_raw)
-                    entry_type = "CONSIG. RECEBIDA" if cfop_clean in CLEAN_CONSIG_CFOPS_SET else "COMPRA"
+                    if cfop_clean in CLEAN_ACERTO_CFOPS_SET:
+                        continue
+                    dt_val = er.get("dat_entrada")
+                    dt_iso = dt_val.strftime("%Y-%m-%d") if isinstance(dt_val, datetime) else (str(dt_val)[:10] if dt_val else None)
+                    ident_fiscal = str(er.get("ident_fiscal") or "").strip().upper()
+                    is_consig = (ident_fiscal == "ECONSIG") or (cfop_clean in CLEAN_CONSIG_CFOPS_SET)
+                    entry_type = "CONSIG. RECEBIDA" if is_consig else "COMPRA"
                     custo_ent = round(float(er.get("custo_entrada") or 0.0), 2)
                     qtd_ent = int(float(er.get("qtd_entrada") or 0))
                     nf_str = str(er.get("nro_nf") or "").strip()
@@ -1918,7 +1953,7 @@ def _enrich_cod_items_multibranch(
         except Exception as e:
             log.warning(f"[HorusAnaliseItens] Aviso ao consultar NF_ENTRADA (Última Entrada): {e}")
 
-        # 4B. Conciliação complementar com TABELA_MOVIMENTACAO apenas para itens sem NF_ENTRADA encontrada
+        # 4B. Conciliação complementar com TABELA_MOVIMENTACAO apenas para itens sem NF_ENTRADA (SOMENTE Compra ou Consignação física, SEM Acerto)
         cods_missing_nf_entry = [
             c_i
             for c_i in chunk
@@ -1947,16 +1982,22 @@ def _enrich_cod_items_multibranch(
                           AND ({tm_pair_conds})
                           AND TM.DAT_MOVTO >= DATEADD(day, -740, GETDATE())
                           AND TM.STA_MOVTO = 'E'
+                          AND ISNULL(TPO.MOV_ESTOQUE, 'S') = 'S'
                           AND (
                               UPPER(TPO.NOM_MOVTO) LIKE '%COMPRA%'
                               OR UPPER(TPO.NOM_MOVTO) LIKE '%CONSIG%'
                           )
+                          AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%ACERTO%'
                           AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%AJUSTE%'
                           AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%IMPLANT%'
                           AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%DEVOL%'
                           AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%RETORNO%'
                           AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%CANCEL%'
                           AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%SIMB%'
+                          AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%TRANSF%'
+                          AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%INVENT%'
+                          AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%KIT%'
+                          AND UPPER(TPO.NOM_MOVTO) NOT LIKE '%ISBN%'
                     )
                     SELECT cod_empresa, cod_filial, cod_item, dat_movto, qtd_movto, nom_movto
                     FROM RankedMov
