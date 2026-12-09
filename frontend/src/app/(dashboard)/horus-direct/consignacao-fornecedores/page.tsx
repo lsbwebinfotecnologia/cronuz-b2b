@@ -4,7 +4,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
+  BarChart3,
   Calculator,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -287,6 +289,101 @@ interface AuditBatchRow {
   total_value_net: number;
   error_summary: string | null;
   created_at: string | null;
+}
+
+interface MonthlyBucketRow {
+  month_key: string;
+  month_label: string;
+  qtd_nfs: number;
+  qtd_fornecedores: number;
+  total_exemplares: number;
+  valor_total: number;
+  valor_pago: number;
+  valor_a_vencer: number;
+  valor_vencido: number;
+  valor_aberto: number;
+  valor_sem_titulo: number;
+  pct_pago: number;
+  payment_status: string;
+  payment_label: string;
+  vs_media_pct: number;
+}
+
+interface MonthlySupplierRow {
+  cod_empresa: number;
+  cod_filial: number;
+  cod_fornecedor: number;
+  nom_fornecedor: string;
+  qtd_nfs: number;
+  meses_ativos: number;
+  total_exemplares: number;
+  valor_total: number;
+  media_mensal_periodo: number;
+  media_mensal_ativa: number;
+  valor_pago: number;
+  valor_aberto: number;
+  valor_vencido: number;
+  valor_a_vencer: number;
+  pct_pago: number;
+  payment_status: string;
+  payment_label: string;
+  ultima_nf_data: string | null;
+}
+
+interface MonthlySettlementRow {
+  cod_empresa: number;
+  cod_filial: number;
+  cod_nf_entrada: number;
+  nro_nf: string;
+  data_acerto: string;
+  month_key: string;
+  month_label: string;
+  cod_fornecedor: number;
+  nom_fornecedor: string;
+  cod_ctr: number;
+  cod_pedido: number;
+  desc_operacao: string;
+  qtd_exemplares: number;
+  valor_nf: number;
+  qtd_titulos: number;
+  qtd_pagos: number;
+  qtd_vencidos: number;
+  valor_pago: number;
+  valor_aberto: number;
+  valor_vencido: number;
+  valor_a_vencer: number;
+  proximo_vencimento: string | null;
+  ultima_data_pagto: string | null;
+  payment_status: string;
+  payment_label: string;
+}
+
+interface MonthlyHistoryResponse {
+  period: {
+    date_from: string;
+    date_to: string;
+    months_count: number;
+    meses_com_acerto: number;
+  };
+  kpis: {
+    total_acertado: number;
+    media_mensal_periodo: number;
+    media_mensal_com_acerto: number;
+    media_por_nf: number;
+    total_exemplares: number;
+    media_exemplares_mes: number;
+    total_nfs: number;
+    total_fornecedores: number;
+    total_pago: number;
+    total_aberto: number;
+    total_vencido: number;
+    total_a_vencer: number;
+    total_sem_titulo: number;
+    pct_pago: number;
+  };
+  monthly: MonthlyBucketRow[];
+  by_supplier: MonthlySupplierRow[];
+  settlements: MonthlySettlementRow[];
 }
 
 // ── Utilitários ───────────────────────────────────────────────────────────────
@@ -680,8 +777,8 @@ function SearchableCombo({
 // ── Página Principal (Access Moderno + Experiência Excel) ────────────────────
 
 export default function HorusConsignacaoFornecedoresPage() {
-  // Abas estilo Access (iguais aos prints do Horus + Lotes Auditados)
-  const [activeTab, setActiveTab] = useState<'INFO' | 'LEGENDA' | 'CALCULO_SPA' | 'LOTES'>('INFO');
+  // Abas estilo Access (iguais aos prints do Horus + Acertos Mensais + Lotes Auditados)
+  const [activeTab, setActiveTab] = useState<'INFO' | 'MENSAL' | 'LEGENDA' | 'CALCULO_SPA' | 'LOTES'>('INFO');
   // Sub-modo da aba Informações: resumo massivo de fornecedores OU grade analítica de itens
   const [infoViewMode, setInfoViewMode] = useState<'SUPPLIERS' | 'ITEMS'>('SUPPLIERS');
   const [filtersCollapsed, setFiltersCollapsed] = useState(false);
@@ -776,6 +873,24 @@ export default function HorusConsignacaoFornecedoresPage() {
 
   const [loadingBatches, setLoadingBatches] = useState(false);
   const [auditBatches, setAuditBatches] = useState<AuditBatchRow[]>([]);
+
+  // Aba Acertos Mensais (Histórico de Valores, Médias & Status Pago/Aberto/Vencido)
+  const [monthlyMonths, setMonthlyMonths] = useState<3 | 6 | 12 | 24 | 0>(6);
+  const [monthlyDateFrom, setMonthlyDateFrom] = useState<string>(() => {
+    const d = new Date();
+    d.setMonth(d.getMonth() - 5);
+    d.setDate(1);
+    return d.toISOString().slice(0, 10);
+  });
+  const [monthlyDateTo, setMonthlyDateTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [monthlyPayFilter, setMonthlyPayFilter] = useState<'ALL' | 'PAGO' | 'NAO_PAGO' | 'VENCIDO' | 'ABERTO' | 'PARCIAL'>('ALL');
+  const [monthlySubView, setMonthlySubView] = useState<'MONTHS' | 'SUPPLIERS' | 'NFS'>('MONTHS');
+  const [monthlyScopeAllBranch, setMonthlyScopeAllBranch] = useState<boolean>(false);
+  const [monthlyDrillMonth, setMonthlyDrillMonth] = useState<string | null>(null);
+  const [monthlyDrillSupplier, setMonthlyDrillSupplier] = useState<{ cod: number; name: string } | null>(null);
+  const [loadingMonthly, setLoadingMonthly] = useState(false);
+  const [monthlyError, setMonthlyError] = useState<string | null>(null);
+  const [monthlyData, setMonthlyData] = useState<MonthlyHistoryResponse | null>(null);
 
   // ── Mapas e Derivados ────────────────────────────────────────────────────
 
@@ -1469,6 +1584,92 @@ export default function HorusConsignacaoFornecedoresPage() {
     if (activeTab === 'LOTES') loadAuditBatches();
   }, [activeTab, loadAuditBatches]);
 
+  // ── 6B. Histórico de Acertos Mensais, Médias & Status Pago/Aberto ─────────
+  const effectiveMonthlyFornecedores = useMemo(() => {
+    if (monthlyScopeAllBranch) return undefined;
+    if (selectedSuppliers.length > 0) {
+      return selectedSuppliers.map(Number).filter((n) => n > 0);
+    }
+    if (focusedSupplier) {
+      return [focusedSupplier.cod_fornecedor];
+    }
+    return undefined;
+  }, [focusedSupplier, monthlyScopeAllBranch, selectedSuppliers]);
+
+  const buildMonthlyPayload = useCallback(() => {
+    const user = getUser();
+    const contractPairs: Array<[number, number]> = effectiveContractBranchKeys.map((bk) => {
+      const [e, f] = bk.split('-').map(Number);
+      return [e, f];
+    });
+    return {
+      company_id: user?.company_id || undefined,
+      contract_branches: contractPairs,
+      cod_fornecedores: effectiveMonthlyFornecedores,
+      cod_ctr:
+        !monthlyScopeAllBranch && singleSelectedSupplier && selectedContract
+          ? Number(selectedContract)
+          : undefined,
+      months: monthlyMonths > 0 ? monthlyMonths : 6,
+      date_from: monthlyMonths === 0 ? monthlyDateFrom : undefined,
+      date_to: monthlyMonths === 0 ? monthlyDateTo : undefined,
+      payment_status_filter: monthlyPayFilter,
+    };
+  }, [
+    effectiveContractBranchKeys,
+    effectiveMonthlyFornecedores,
+    monthlyDateFrom,
+    monthlyDateTo,
+    monthlyMonths,
+    monthlyPayFilter,
+    monthlyScopeAllBranch,
+    selectedContract,
+    singleSelectedSupplier,
+  ]);
+
+  const loadMonthlyHistory = useCallback(async () => {
+    if (branches.length === 0) return;
+    setLoadingMonthly(true);
+    setMonthlyError(null);
+    try {
+      const token = getToken();
+      const body = buildMonthlyPayload();
+      const res = await fetch(`${API_URL}/horus-supplier-consignment/monthly-history`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível carregar o histórico mensal de acertos.');
+      setMonthlyData(data);
+    } catch (err: any) {
+      setMonthlyError(err?.message || 'Erro ao carregar histórico mensal de acertos.');
+    } finally {
+      setLoadingMonthly(false);
+    }
+  }, [branches.length, buildMonthlyPayload]);
+
+  useEffect(() => {
+    if (activeTab === 'MENSAL') {
+      loadMonthlyHistory();
+    }
+  }, [activeTab, loadMonthlyHistory]);
+
+  // Limpa drill-downs ao trocar filtros principais do mensal
+  useEffect(() => {
+    setMonthlyDrillMonth(null);
+    setMonthlyDrillSupplier(null);
+  }, [monthlyMonths, monthlyPayFilter, monthlyScopeAllBranch, effectiveContractBranchKeys]);
+
+  const visibleMonthlySettlements = useMemo(() => {
+    const list = monthlyData?.settlements || [];
+    return list.filter((it) => {
+      if (monthlyDrillMonth && it.month_key !== monthlyDrillMonth) return false;
+      if (monthlyDrillSupplier && it.cod_fornecedor !== monthlyDrillSupplier.cod) return false;
+      return true;
+    });
+  }, [monthlyData?.settlements, monthlyDrillMonth, monthlyDrillSupplier]);
+
   // ── 7. Filtragem Local na Grade + Navegação Access ────────────────────────
   const visibleSuppliers = useMemo(() => {
     if (!gridFilter.trim()) return suppliers;
@@ -1562,6 +1763,29 @@ export default function HorusConsignacaoFornecedoresPage() {
     setExportingExcel(true);
     try {
       const token = getToken();
+      if (activeTab === 'MENSAL') {
+        const res = await fetch(`${API_URL}/horus-supplier-consignment/export-monthly-excel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify(buildMonthlyPayload()),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          throw new Error(d.detail || 'Não foi possível exportar o histórico mensal.');
+        }
+        const blob = await res.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `acertos_mensais_consignacao_${monthlyMonths > 0 ? `${monthlyMonths}m` : 'periodo'}.xlsx`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+        toast.success('Planilha de Acertos Mensais exportada com sucesso!');
+        return;
+      }
+
       const fp = buildFilterPayload();
       const isDetail = infoViewMode === 'ITEMS' && focusedSupplier;
       const body: any = {
@@ -2132,6 +2356,7 @@ export default function HorusConsignacaoFornecedoresPage() {
           <div className="flex items-center gap-1">
             {[
               { id: 'INFO', label: 'Informações', icon: Table2 },
+              { id: 'MENSAL', label: 'Acertos Mensais', icon: BarChart3 },
               { id: 'LEGENDA', label: 'Legenda', icon: Info },
               { id: 'CALCULO_SPA', label: 'Cálculo SPA', icon: Calculator },
               { id: 'LOTES', label: 'Lotes Auditados', icon: History },
@@ -2754,7 +2979,667 @@ export default function HorusConsignacaoFornecedoresPage() {
           </div>
         )}
 
-        {/* ── CONTEÚDO DA ABA 2: LEGENDA (FIEL AO PRINT DO HORUS, MODERNA) ── */}
+        {/* ── CONTEÚDO DA ABA 2: ACERTOS MENSAIS, MÉDIAS & STATUS PAGO ───── */}
+        {activeTab === 'MENSAL' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {/* Barra de Filtros da Visão Mensal (Período 3m / 6m / 1a / 2a / Personalizado + Status Pagamento) */}
+            <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-300 inline-flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                  Período:
+                </span>
+                <div className="inline-flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  {[
+                    { m: 3 as const, label: '3 meses' },
+                    { m: 6 as const, label: '6 meses' },
+                    { m: 12 as const, label: '1 ano' },
+                    { m: 24 as const, label: '2 anos' },
+                    { m: 0 as const, label: 'Personalizado' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.m}
+                      type="button"
+                      onClick={() => setMonthlyMonths(opt.m)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
+                        monthlyMonths === opt.m
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {monthlyMonths === 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="date"
+                      value={monthlyDateFrom}
+                      onChange={(e) => setMonthlyDateFrom(e.target.value)}
+                      className="h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                    />
+                    <span className="text-xs font-semibold text-slate-500">até</span>
+                    <input
+                      type="date"
+                      value={monthlyDateTo}
+                      onChange={(e) => setMonthlyDateTo(e.target.value)}
+                      className="h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                    />
+                  </div>
+                )}
+
+                <select
+                  value={monthlyPayFilter}
+                  onChange={(e) => setMonthlyPayFilter(e.target.value as any)}
+                  className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-medium text-slate-700 dark:text-slate-200"
+                >
+                  <option value="ALL">Status: Todos</option>
+                  <option value="PAGO">Somente Pagos</option>
+                  <option value="NAO_PAGO">Não Pagos (Aberto + Vencido + Parcial)</option>
+                  <option value="VENCIDO">Somente Vencidos</option>
+                  <option value="ABERTO">Somente A Vencer</option>
+                  <option value="PARCIAL">Somente Parciais</option>
+                </select>
+
+                {(selectedSuppliers.length > 0 || focusedSupplier) && (
+                  <button
+                    type="button"
+                    onClick={() => setMonthlyScopeAllBranch((v) => !v)}
+                    className={`h-8 px-2.5 rounded-lg border text-xs font-semibold transition ${
+                      monthlyScopeAllBranch
+                        ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 text-amber-800 dark:text-amber-300'
+                        : 'bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200 text-indigo-800 dark:text-indigo-200'
+                    }`}
+                    title="Alternar entre o(s) fornecedor(es) selecionado(s) e todos os fornecedores da filial"
+                  >
+                    {monthlyScopeAllBranch
+                      ? 'Escopo: Toda a Filial (ver selecionados)'
+                      : selectedSuppliers.length > 0
+                      ? `Escopo: ${selectedSuppliers.length} fornec. (ver toda filial)`
+                      : `Escopo: ${focusedSupplier?.nom_fornecedor} (ver toda filial)`}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="inline-flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  {[
+                    { id: 'MONTHS' as const, label: 'Por Mês' },
+                    { id: 'SUPPLIERS' as const, label: 'Por Fornecedor' },
+                    { id: 'NFS' as const, label: 'Notas Fiscais' },
+                  ].map((sv) => (
+                    <button
+                      key={sv.id}
+                      type="button"
+                      onClick={() => setMonthlySubView(sv.id)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
+                        monthlySubView === sv.id
+                          ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {sv.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={loadMonthlyHistory}
+                  disabled={loadingMonthly}
+                  className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                >
+                  {loadingMonthly ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  Atualizar
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto p-3.5 space-y-3.5">
+              {monthlyError && (
+                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-[13px] text-rose-800 dark:text-rose-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{monthlyError}</span>
+                </div>
+              )}
+
+              {loadingMonthly ? (
+                <div className="h-64 flex flex-col items-center justify-center gap-2.5 text-slate-500">
+                  <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+                  <p className="text-sm font-medium">Consultando notas de acerto e Contas a Pagar no Horus...</p>
+                </div>
+              ) : !monthlyData ? (
+                <div className="h-64 flex flex-col items-center justify-center text-slate-500">
+                  <BarChart3 className="w-9 h-9 text-slate-300 mb-2" />
+                  <p className="text-sm font-semibold">Clique em &ldquo;Atualizar&rdquo; para carregar os acertos mensais.</p>
+                </div>
+              ) : (
+                <>
+                  {/* 4 KPIs de Média & Quitação */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="p-3.5 rounded-xl border border-indigo-200/90 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/25">
+                      <p className="text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                        Média Mensal ({monthlyData.period.months_count} meses)
+                      </p>
+                      <p className="text-xl font-mono font-bold text-slate-900 dark:text-white mt-1">
+                        {fmtCurrency(monthlyData.kpis.media_mensal_periodo)}
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                        Meses c/ acerto ({monthlyData.period.meses_com_acerto}/{monthlyData.period.months_count}):{' '}
+                        <strong className="font-mono">{fmtCurrency(monthlyData.kpis.media_mensal_com_acerto)}</strong>
+                      </p>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                      <p className="text-xs font-bold text-slate-500">
+                        Total Acertado ({fmtDateBR(monthlyData.period.date_from)} a {fmtDateBR(monthlyData.period.date_to)})
+                      </p>
+                      <p className="text-xl font-mono font-bold text-slate-900 dark:text-white mt-1">
+                        {fmtCurrency(monthlyData.kpis.total_acertado)}
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 font-mono">
+                        {fmtInt(monthlyData.kpis.total_nfs)} NFs • {fmtInt(monthlyData.kpis.total_exemplares)} ex. •{' '}
+                        {fmtInt(monthlyData.kpis.total_fornecedores)} forn.
+                      </p>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl border border-emerald-200/90 dark:border-emerald-900/60 bg-emerald-50/45 dark:bg-emerald-950/20">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300">Total Pago (Quitado)</p>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 text-xs font-mono font-bold">
+                          {monthlyData.kpis.pct_pago.toFixed(1)}%
+                        </span>
+                      </div>
+                      <p className="text-xl font-mono font-bold text-emerald-700 dark:text-emerald-300 mt-1">
+                        {fmtCurrency(monthlyData.kpis.total_pago)}
+                      </p>
+                      <div className="w-full h-1.5 rounded-full bg-emerald-200/70 dark:bg-emerald-950 mt-2 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-emerald-600"
+                          style={{ width: `${Math.min(100, Math.max(0, monthlyData.kpis.pct_pago))}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                      <p className="text-xs font-bold text-slate-500">Em Aberto no Contas a Pagar</p>
+                      <p className="text-xl font-mono font-bold text-slate-900 dark:text-white mt-1">
+                        {fmtCurrency(monthlyData.kpis.total_aberto)}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 mt-1 text-xs font-mono">
+                        <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                          Vencido: {fmtCurrency(monthlyData.kpis.total_vencido)}
+                        </span>
+                        <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                          A vencer: {fmtCurrency(monthlyData.kpis.total_a_vencer)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Gráfico de Barras Empilhadas por Mês com Linha Tracejada da Média */}
+                  {monthlyData.monthly.length > 0 && (() => {
+                    const maxVal = Math.max(
+                      1,
+                      monthlyData.kpis.media_mensal_periodo,
+                      ...monthlyData.monthly.map((m) => m.valor_total)
+                    );
+                    const avgLinePct = Math.min(96, Math.max(4, (monthlyData.kpis.media_mensal_periodo / maxVal) * 100));
+                    return (
+                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                          <div>
+                            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                              Evolução Mensal de Acertos vs. Média do Período
+                            </h3>
+                            <p className="text-xs text-slate-500">
+                              Clique em qualquer mês para filtrar as Notas Fiscais daquele período.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500" /> Pago
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-xs bg-amber-400" /> A Vencer
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-xs bg-rose-500" /> Vencido
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-indigo-700 dark:text-indigo-300">
+                              <span className="w-4 border-t-2 border-dashed border-indigo-600" /> Média:{' '}
+                              {fmtCurrency(monthlyData.kpis.media_mensal_periodo)}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="overflow-x-auto pb-1">
+                          <div className="relative min-w-[540px] h-44 pt-5 px-2 flex items-end gap-2 border-b border-slate-200 dark:border-slate-800">
+                            {/* Linha tracejada da Média Mensal */}
+                            {monthlyData.kpis.media_mensal_periodo > 0 && (
+                              <div
+                                className="pointer-events-none absolute left-0 right-0 border-t-2 border-dashed border-indigo-500/80 z-10 flex justify-end"
+                                style={{ bottom: `${avgLinePct}%` }}
+                              >
+                                <span className="-mt-5 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-xs font-mono font-bold shadow-xs">
+                                  Média {fmtCurrency(monthlyData.kpis.media_mensal_periodo)}
+                                </span>
+                              </div>
+                            )}
+
+                            {monthlyData.monthly.map((m) => {
+                              const totalPct = m.valor_total > 0 ? Math.max(4, (m.valor_total / maxVal) * 100) : 0;
+                              const finBase = Math.max(0.01, m.valor_pago + m.valor_a_vencer + m.valor_vencido + m.valor_sem_titulo);
+                              const pagoShare = (m.valor_pago / finBase) * 100;
+                              const aVencerShare = (m.valor_a_vencer / finBase) * 100;
+                              const vencidoShare = (m.valor_vencido / finBase) * 100;
+                              const semTitShare = Math.max(0, 100 - pagoShare - aVencerShare - vencidoShare);
+                              const isSelectedMonth = monthlyDrillMonth === m.month_key;
+                              return (
+                                <button
+                                  key={m.month_key}
+                                  type="button"
+                                  onClick={() => {
+                                    setMonthlyDrillMonth((cur) => (cur === m.month_key ? null : m.month_key));
+                                    setMonthlySubView('NFS');
+                                  }}
+                                  title={`${m.month_label}\nTotal: ${fmtCurrency(m.valor_total)} (${m.qtd_nfs} NFs)\nPago: ${fmtCurrency(m.valor_pago)}\nA Vencer: ${fmtCurrency(m.valor_a_vencer)}\nVencido: ${fmtCurrency(m.valor_vencido)}`}
+                                  className={`flex-1 min-w-[44px] h-full flex flex-col justify-end items-center group rounded-t-lg transition px-0.5 ${
+                                    isSelectedMonth ? 'bg-indigo-50 dark:bg-indigo-950/40 ring-1 ring-indigo-400' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                                  }`}
+                                >
+                                  <span className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-300 mb-1 truncate max-w-full">
+                                    {m.valor_total > 0
+                                      ? m.valor_total >= 1000
+                                        ? `${(m.valor_total / 1000).toFixed(1)}k`
+                                        : fmtInt(m.valor_total)
+                                      : '—'}
+                                  </span>
+                                  <div
+                                    className="w-full max-w-[42px] rounded-t-md overflow-hidden flex flex-col-reverse bg-slate-100 dark:bg-slate-800 transition-all"
+                                    style={{ height: `${totalPct}%` }}
+                                  >
+                                    {pagoShare > 0 && (
+                                      <div className="w-full bg-emerald-500" style={{ height: `${pagoShare}%` }} />
+                                    )}
+                                    {aVencerShare > 0 && (
+                                      <div className="w-full bg-amber-400" style={{ height: `${aVencerShare}%` }} />
+                                    )}
+                                    {vencidoShare > 0 && (
+                                      <div className="w-full bg-rose-500" style={{ height: `${vencidoShare}%` }} />
+                                    )}
+                                    {semTitShare > 0 && m.valor_sem_titulo > 0 && (
+                                      <div className="w-full bg-slate-400" style={{ height: `${semTitShare}%` }} />
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="min-w-[540px] px-2 pt-1.5 flex items-center gap-2">
+                            {monthlyData.monthly.map((m) => (
+                              <div
+                                key={m.month_key}
+                                className={`flex-1 min-w-[44px] text-center text-xs font-semibold truncate ${
+                                  monthlyDrillMonth === m.month_key
+                                    ? 'text-indigo-700 dark:text-indigo-300 font-bold'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {m.month_label}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Chips de Drill-down ativos */}
+                  {(monthlyDrillMonth || monthlyDrillSupplier) && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-bold text-slate-500">Filtros ativos nas NFs:</span>
+                      {monthlyDrillMonth && (
+                        <button
+                          type="button"
+                          onClick={() => setMonthlyDrillMonth(null)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 font-semibold"
+                        >
+                          Mês: {monthlyData.monthly.find((m) => m.month_key === monthlyDrillMonth)?.month_label || monthlyDrillMonth}
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                      {monthlyDrillSupplier && (
+                        <button
+                          type="button"
+                          onClick={() => setMonthlyDrillSupplier(null)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 font-semibold"
+                        >
+                          Fornecedor: {monthlyDrillSupplier.name}
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* SUB-VISÃO 1: RESUMO POR MÊS */}
+                  {monthlySubView === 'MONTHS' && (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                      <table className="w-full text-left border-collapse text-[13px]">
+                        <thead className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
+                          <tr>
+                            <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">Mês</th>
+                            <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">NFs</th>
+                            <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">Fornec.</th>
+                            <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">Exemplares</th>
+                            <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200">
+                              Valor Acertado
+                            </th>
+                            <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">vs. Média</th>
+                            <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Pago</th>
+                            <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">A Vencer</th>
+                            <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Vencido</th>
+                            <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">% Pago</th>
+                            <th className="py-2 px-3 text-center">Situação</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                          {[...monthlyData.monthly].reverse().map((m) => (
+                            <tr
+                              key={m.month_key}
+                              onClick={() => {
+                                setMonthlyDrillMonth(m.month_key);
+                                setMonthlySubView('NFS');
+                              }}
+                              className="cursor-pointer hover:bg-indigo-50/40 dark:hover:bg-indigo-950/20 transition"
+                            >
+                              <td className="py-2 px-3 font-semibold text-slate-900 dark:text-white border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                {m.month_label}
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                {fmtInt(m.qtd_nfs)}
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                {fmtInt(m.qtd_fornecedores)}
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                {fmtInt(m.total_exemplares)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 dark:text-white bg-indigo-50/40 dark:bg-indigo-950/20 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                {fmtCurrency(m.valor_total)}
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-mono text-xs border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                {m.valor_total > 0 ? (
+                                  <span
+                                    className={
+                                      m.vs_media_pct >= 0
+                                        ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
+                                        : 'text-slate-500'
+                                    }
+                                  >
+                                    {m.vs_media_pct >= 0 ? `+${m.vs_media_pct.toFixed(1)}%` : `${m.vs_media_pct.toFixed(1)}%`}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-emerald-700 dark:text-emerald-400 font-semibold border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                {fmtCurrency(m.valor_pago)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-amber-700 dark:text-amber-400 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                {fmtCurrency(m.valor_a_vencer)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-rose-700 dark:text-rose-400 font-semibold border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                {fmtCurrency(m.valor_vencido)}
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-mono text-xs border-r border-slate-100 dark:border-slate-800">
+                                {m.qtd_nfs > 0 ? `${m.pct_pago.toFixed(0)}%` : '—'}
+                              </td>
+                              <td className="py-2 px-3 text-center whitespace-nowrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                    m.payment_status === 'PAGO'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : m.payment_status === 'PARCIAL'
+                                      ? 'bg-indigo-100 text-indigo-800'
+                                      : m.payment_status === 'VENCIDO'
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : m.payment_status === 'ABERTO'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-100 text-slate-500'
+                                  }`}
+                                >
+                                  {m.payment_label}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot className="bg-slate-50 dark:bg-slate-800/70 border-t-2 border-slate-300 dark:border-slate-700 font-mono text-xs font-bold">
+                          <tr>
+                            <td className="py-2 px-3 font-sans text-indigo-800 dark:text-indigo-200">
+                              MÉDIA MENSAL ({monthlyData.period.months_count}m)
+                            </td>
+                            <td className="py-2 px-2.5 text-right">
+                              {(monthlyData.kpis.total_nfs / Math.max(1, monthlyData.period.months_count)).toFixed(1)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right">—</td>
+                            <td className="py-2 px-2.5 text-right">{fmtInt(monthlyData.kpis.media_exemplares_mes)}</td>
+                            <td className="py-2 px-3 text-right text-indigo-800 dark:text-indigo-200 whitespace-nowrap">
+                              {fmtCurrency(monthlyData.kpis.media_mensal_periodo)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right">—</td>
+                            <td className="py-2 px-3 text-right text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                              {fmtCurrency(monthlyData.kpis.total_pago / Math.max(1, monthlyData.period.months_count))}
+                            </td>
+                            <td className="py-2 px-3 text-right text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                              {fmtCurrency(monthlyData.kpis.total_a_vencer / Math.max(1, monthlyData.period.months_count))}
+                            </td>
+                            <td className="py-2 px-3 text-right text-rose-700 dark:text-rose-400 whitespace-nowrap">
+                              {fmtCurrency(monthlyData.kpis.total_vencido / Math.max(1, monthlyData.period.months_count))}
+                            </td>
+                            <td className="py-2 px-2.5 text-right">{monthlyData.kpis.pct_pago.toFixed(0)}%</td>
+                            <td className="py-2 px-3 text-center font-sans text-slate-500">Média/mês</td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  )}
+
+                  {/* SUB-VISÃO 2: RESUMO POR FORNECEDOR */}
+                  {monthlySubView === 'SUPPLIERS' && (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                      {monthlyData.by_supplier.length === 0 ? (
+                        <div className="p-8 text-center text-sm text-slate-500">
+                          Nenhum acerto encontrado para os filtros informados.
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse text-[13px]">
+                          <thead className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
+                            <tr>
+                              <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Cód.</th>
+                              <th className="py-2 px-3 min-w-[220px] border-r border-slate-200 dark:border-slate-700">Fornecedor</th>
+                              <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">NFs</th>
+                              <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">Meses</th>
+                              <th className="py-2 px-2.5 text-right border-r border-slate-200 dark:border-slate-700">Ex.</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Total Período</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200">
+                                Média/Mês
+                              </th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Pago</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Aberto</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Vencido</th>
+                              <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Últ. NF</th>
+                              <th className="py-2 px-3 text-center">Situação</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                            {monthlyData.by_supplier.map((s) => (
+                              <tr
+                                key={`${s.cod_empresa}-${s.cod_filial}-${s.cod_fornecedor}`}
+                                onClick={() => {
+                                  setMonthlyDrillSupplier({ cod: s.cod_fornecedor, name: s.nom_fornecedor });
+                                  setMonthlySubView('NFS');
+                                }}
+                                className="cursor-pointer hover:bg-indigo-50/40 dark:hover:bg-indigo-950/20 transition"
+                              >
+                                <td className="py-2 px-2.5 font-mono text-slate-600 border-r border-slate-100 dark:border-slate-800">
+                                  {s.cod_fornecedor}
+                                </td>
+                                <td className="py-2 px-3 font-semibold text-slate-900 dark:text-white border-r border-slate-100 dark:border-slate-800">
+                                  {s.nom_fornecedor}
+                                </td>
+                                <td className="py-2 px-2.5 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                  {fmtInt(s.qtd_nfs)}
+                                </td>
+                                <td className="py-2 px-2.5 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                  {s.meses_ativos}/{monthlyData.period.months_count}
+                                </td>
+                                <td className="py-2 px-2.5 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                  {fmtInt(s.total_exemplares)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-bold border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(s.valor_total)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-bold text-indigo-800 dark:text-indigo-200 bg-indigo-50/40 dark:bg-indigo-950/20 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(s.media_mensal_periodo)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono text-emerald-700 dark:text-emerald-400 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(s.valor_pago)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono text-amber-700 dark:text-amber-400 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(s.valor_aberto)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono text-rose-700 dark:text-rose-400 font-semibold border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(s.valor_vencido)}
+                                </td>
+                                <td className="py-2 px-2.5 font-mono text-xs border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtDateBR(s.ultima_nf_data)}
+                                </td>
+                                <td className="py-2 px-3 text-center whitespace-nowrap">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                      s.payment_status === 'PAGO'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : s.payment_status === 'PARCIAL'
+                                        ? 'bg-indigo-100 text-indigo-800'
+                                        : s.payment_status === 'VENCIDO'
+                                        ? 'bg-rose-100 text-rose-800'
+                                        : s.payment_status === 'ABERTO'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-slate-100 text-slate-500'
+                                    }`}
+                                  >
+                                    {s.payment_label}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+
+                  {/* SUB-VISÃO 3: NOTAS FISCAIS DE ACERTO (DETALHE + PARCELAS) */}
+                  {monthlySubView === 'NFS' && (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                      {visibleMonthlySettlements.length === 0 ? (
+                        <div className="p-8 text-center text-sm text-slate-500">
+                          Nenhuma nota fiscal de acerto encontrada neste filtro.
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse text-[13px]">
+                          <thead className="bg-slate-100 dark:bg-slate-800 border-b border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
+                            <tr>
+                              <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Data</th>
+                              <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Nº NF</th>
+                              <th className="py-2 px-3 min-w-[200px] border-r border-slate-200 dark:border-slate-700">Fornecedor</th>
+                              <th className="py-2 px-2 border-r border-slate-200 dark:border-slate-700">Ctr</th>
+                              <th className="py-2 px-2 text-right border-r border-slate-200 dark:border-slate-700">Ex.</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Valor NF</th>
+                              <th className="py-2 px-2 text-center border-r border-slate-200 dark:border-slate-700">Parcelas</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Pago</th>
+                              <th className="py-2 px-3 text-right border-r border-slate-200 dark:border-slate-700">Em Aberto</th>
+                              <th className="py-2 px-2.5 border-r border-slate-200 dark:border-slate-700">Venc. / Pagto</th>
+                              <th className="py-2 px-3 text-center">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                            {visibleMonthlySettlements.map((nf) => (
+                              <tr
+                                key={`${nf.cod_empresa}-${nf.cod_filial}-${nf.cod_nf_entrada}`}
+                                className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                              >
+                                <td className="py-2 px-2.5 font-mono text-xs border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtDateBR(nf.data_acerto)}
+                                </td>
+                                <td className="py-2 px-2.5 font-mono font-bold text-slate-800 dark:text-slate-100 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {nf.nro_nf}
+                                </td>
+                                <td className="py-2 px-3 border-r border-slate-100 dark:border-slate-800">
+                                  <span className="font-semibold text-slate-900 dark:text-white">
+                                    {nf.cod_fornecedor} — {nf.nom_fornecedor}
+                                  </span>
+                                </td>
+                                <td className="py-2 px-2 font-mono text-xs text-slate-600 border-r border-slate-100 dark:border-slate-800">
+                                  {nf.cod_ctr > 0 ? `#${nf.cod_ctr}` : '—'}
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono border-r border-slate-100 dark:border-slate-800">
+                                  {fmtInt(nf.qtd_exemplares)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-bold border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(nf.valor_nf)}
+                                </td>
+                                <td className="py-2 px-2 text-center font-mono text-xs border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {nf.qtd_titulos > 0 ? `${nf.qtd_pagos}/${nf.qtd_titulos}` : '—'}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono text-emerald-700 dark:text-emerald-400 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(nf.valor_pago)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono text-rose-700 dark:text-rose-400 font-semibold border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {fmtCurrency(nf.valor_aberto)}
+                                </td>
+                                <td className="py-2 px-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                                  {nf.payment_status === 'PAGO'
+                                    ? `Pg ${fmtDateBR(nf.ultima_data_pagto)}`
+                                    : nf.proximo_vencimento
+                                    ? `Venc ${fmtDateBR(nf.proximo_vencimento)}`
+                                    : '—'}
+                                </td>
+                                <td className="py-2 px-3 text-center whitespace-nowrap">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                      nf.payment_status === 'PAGO'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : nf.payment_status === 'PARCIAL'
+                                        ? 'bg-indigo-100 text-indigo-800'
+                                        : nf.payment_status === 'VENCIDO'
+                                        ? 'bg-rose-100 text-rose-800'
+                                        : nf.payment_status === 'ABERTO'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-slate-100 text-slate-500'
+                                    }`}
+                                  >
+                                    {nf.payment_label}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ── CONTEÚDO DA ABA 3: LEGENDA (FIEL AO PRINT DO HORUS, MODERNA) ── */}
         {activeTab === 'LEGENDA' && (
           <div className="flex-1 overflow-auto p-5">
             <div className="max-w-5xl grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -3144,7 +4029,11 @@ export default function HorusConsignacaoFornecedoresPage() {
             <button
               type="button"
               onClick={handleExportExcel}
-              disabled={exportingExcel || !surveySummary || Boolean(massiveProgress?.active)}
+              disabled={
+                exportingExcel ||
+                Boolean(massiveProgress?.active) ||
+                (activeTab === 'MENSAL' ? !monthlyData : !surveySummary)
+              }
               className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-45 text-[13px] font-semibold text-slate-700 dark:text-slate-100 inline-flex items-center gap-1.5 transition"
             >
               {exportingExcel ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
