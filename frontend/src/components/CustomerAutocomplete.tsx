@@ -238,7 +238,7 @@ export default function CustomerAutocomplete({
 
       <div className="flex items-center gap-1.5">
         <div 
-          className={`flex-1 min-w-0 ${compact ? 'h-9 px-3 py-1.5 text-xs' : 'px-3.5 py-2.5 text-sm'} flex items-center justify-between cursor-pointer border rounded-xl transition-colors shadow-xs overflow-hidden
+          className={`flex-1 min-w-0 ${compact ? 'h-9 px-3 py-1.5 text-[13px]' : 'px-3.5 py-2.5 text-sm'} flex items-center justify-between cursor-pointer border rounded-xl transition-colors shadow-xs overflow-hidden
             ${isOpen 
               ? 'border-[var(--color-primary-base)] ring-2 ring-[var(--color-primary-base)]/20 bg-white dark:bg-slate-950' 
               : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950 hover:border-slate-300 dark:hover:border-slate-700'
@@ -295,8 +295,8 @@ export default function CustomerAutocomplete({
 
       {isOpen && (
         <div
-          className={`absolute z-50 mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[340px] ${
-            enableHorusGuidSync ? 'w-full sm:w-[460px] max-w-[92vw]' : 'w-full'
+          className={`absolute left-0 z-50 mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[380px] ${
+            enableHorusGuidSync ? 'min-w-full sm:min-w-[480px] max-w-[92vw]' : 'min-w-full sm:min-w-[440px] max-w-[92vw]'
           }`}
         >
           <div className="p-3 border-b border-slate-100 dark:border-slate-800 relative bg-slate-50/50 dark:bg-slate-900/50">
@@ -334,9 +334,18 @@ export default function CustomerAutocomplete({
                         }`}
                     >
                       <div className="flex flex-col min-w-0 flex-1">
-                        <span className="truncate font-semibold">{displayCode} - {customer.name}</span>
-                        {customer.document && (
-                          <span className="text-xs opacity-75 mt-0.5 font-mono truncate">{customer.document}</span>
+                        <span className="truncate font-semibold">
+                          {displayCode} - {customer.name}
+                          {customer.corporate_name && customer.corporate_name !== customer.name && (
+                            <span className="font-normal text-slate-500 dark:text-slate-400"> ({customer.corporate_name})</span>
+                          )}
+                        </span>
+                        {(customer.document || customer.city) && (
+                          <span className="text-xs opacity-75 mt-0.5 font-mono truncate">
+                            {customer.document || ''}
+                            {customer.document && customer.city ? ' • ' : ''}
+                            {customer.city ? `${customer.city}${customer.state ? ` / ${customer.state}` : ''}` : ''}
+                          </span>
                         )}
                       </div>
 

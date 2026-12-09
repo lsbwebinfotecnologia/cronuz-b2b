@@ -645,7 +645,7 @@ export default function ProposalsDeskPage() {
       clientSalesX: Number(raw.clientSalesPeriod ?? raw.clientSalesX ?? 0),
       horusStock: stock,
       boxUnits: Number(raw.boxUnits ?? raw.boxQty ?? raw.units_per_box ?? 0),
-      generalSales365: Number(raw.clientSales365d ?? raw.generalSales365 ?? 0),
+      generalSales365: Number(raw.generalSales365 ?? 0),
       generalSalesX: Number(raw.generalSalesPeriod ?? raw.generalSalesX ?? 0),
       situation: sit,
       tabCategory: tabCat,
@@ -691,7 +691,7 @@ export default function ProposalsDeskPage() {
       clientSalesX: Number(raw.clientSalesX ?? raw.clientSalesPeriod ?? 0),
       horusStock: stock,
       boxUnits: Number(raw.boxUnits ?? raw.boxQty ?? raw.units_per_box ?? 0),
-      generalSales365: Number(raw.generalSales365 ?? raw.clientSales365d ?? 0),
+      generalSales365: Number(raw.generalSales365 ?? 0),
       generalSalesX: Number(raw.generalSalesX ?? raw.generalSalesPeriod ?? 0),
       situation: sit,
       tabCategory: tabCat,
@@ -2298,75 +2298,38 @@ export default function ProposalsDeskPage() {
       <DbmPinnedNavBar />
       
       {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* 1. BARRA DE COMANDO SUPERIOR (Fluxo: Cliente ➔ Assunto ➔ Importar)  */}
+      {/* 1. BARRA DE COMANDO SUPERIOR (2 linhas limpas: Ações + Cliente amplo) */}
       {/* ═══════════════════════════════════════════════════════════════════ */}
-      <div className="bg-white dark:bg-slate-900 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-wrap items-center justify-between gap-2">
+      <div className="bg-white dark:bg-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-2">
         
-        {/* Esquerda: Voltar + Título + Busca de Cliente + Campo Assunto (compacto) */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 flex-1 min-w-[280px]">
-          <Link 
-            href="/dbm/proposals"
-            title="Voltar para listagem de orçamentos e propostas DBM"
-            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-slate-200 transition-colors shrink-0"
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Link>
-          
-          <div className="shrink-0">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 block leading-none">
-              Gestão de Vendas DBM
-            </span>
-            <h1 className="text-sm font-black text-slate-900 dark:text-white leading-tight flex items-center gap-1.5 whitespace-nowrap">
-              <span>Orçamentos & Propostas</span>
-              {proposalLocalId && (
-                <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 font-mono text-[10px] font-bold border border-indigo-200 dark:border-indigo-800">
-                  #{proposalLocalId}
-                </span>
-              )}
-            </h1>
+        {/* Linha 1: Voltar + Título à esquerda | Ações Principais à direita */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Link 
+              href="/dbm/proposals"
+              title="Voltar para listagem de orçamentos e propostas DBM"
+              className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-slate-200 transition-colors shrink-0"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </Link>
+            
+            <div className="shrink-0">
+              <span className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 block leading-none">
+                Gestão de Vendas DBM
+              </span>
+              <h1 className="text-sm font-black text-slate-900 dark:text-white leading-tight flex items-center gap-1.5 whitespace-nowrap">
+                <span>Orçamentos & Propostas</span>
+                {proposalLocalId && (
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 font-mono text-xs font-bold border border-indigo-200 dark:border-indigo-800">
+                    #{proposalLocalId}
+                  </span>
+                )}
+              </h1>
+            </div>
           </div>
 
-          <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 hidden sm:block shrink-0" />
-
-          {/* 1. Autocomplete do Cliente */}
-          <div className="w-full sm:w-56 lg:w-64 xl:w-72 min-w-0 shrink">
-            <CustomerAutocomplete
-              compact
-              value={selectedCustomerId}
-              onChange={(id, cust) => {
-                const wasEditingSavedProposal = Boolean(proposalId);
-                setSelectedCustomerId(id);
-                setProposalId(null);
-                setProposalLocalId(null);
-                if (wasEditingSavedProposal || !id) {
-                  setProposalSubject('');
-                  itemsRef.current = [];
-                  setItems([]);
-                  loadCustomerDeskData(id, cust, []);
-                } else {
-                  loadCustomerDeskData(id, cust);
-                }
-              }}
-              placeholder="🔍 Selecionar cliente (nome ou CNPJ)..."
-            />
-          </div>
-
-          {/* 2. Campo Assunto compacto entre o Cliente e o botão Importar Pedido */}
-          <div className="w-full sm:w-44 lg:w-52 xl:w-60 min-w-0 shrink">
-            <input
-              id="proposal-subject-input"
-              type="text"
-              value={proposalSubject}
-              onChange={(e) => setProposalSubject(e.target.value)}
-              placeholder="Assunto (ex: Reposição, Feira)..."
-              title="Assunto / identificação deste orçamento para pesquisar depois"
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-white font-medium focus:border-indigo-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none placeholder:text-slate-400"
-            />
-          </div>
-        </div>
-
-        {/* Direita: 3. Importar Pedido + Status do Seller + Configurações + Salvar + Novo Orçamento + Ajuda (?) */}
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {/* Direita: Importar Pedido + PDF Catálogo + Status + Configurações + Salvar + Novo Orçamento + Ajuda (?) */}
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           
           {/* Botão de Toggle da Gaveta de Origem / Leitura de Pedidos */}
           <button
@@ -2494,6 +2457,44 @@ export default function ProposalsDeskPage() {
           >
             <HelpCircle className="h-4 w-4" />
           </button>
+          </div>
+        </div>
+
+        {/* Linha 2: Pesquisa Ampla de Cliente (~65-70% da tela) + Campo Assunto (~30-35%) */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex-1 min-w-0">
+            <CustomerAutocomplete
+              compact
+              value={selectedCustomerId}
+              onChange={(id, cust) => {
+                const wasEditingSavedProposal = Boolean(proposalId);
+                setSelectedCustomerId(id);
+                setProposalId(null);
+                setProposalLocalId(null);
+                if (wasEditingSavedProposal || !id) {
+                  setProposalSubject('');
+                  itemsRef.current = [];
+                  setItems([]);
+                  loadCustomerDeskData(id, cust, []);
+                } else {
+                  loadCustomerDeskData(id, cust);
+                }
+              }}
+              placeholder="🔍 Pesquisar e selecionar cliente (código Hórus, nome, razão social ou CNPJ)..."
+            />
+          </div>
+
+          <div className="w-full sm:w-72 lg:w-80 xl:w-96 shrink-0">
+            <input
+              id="proposal-subject-input"
+              type="text"
+              value={proposalSubject}
+              onChange={(e) => setProposalSubject(e.target.value)}
+              placeholder="Assunto do orçamento (ex: Reposição, Feira, Lançamentos)..."
+              title="Assunto / identificação deste orçamento para pesquisar depois"
+              className="w-full h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 px-3 text-[13px] text-slate-900 dark:text-white font-medium focus:border-indigo-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none placeholder:text-slate-400"
+            />
+          </div>
         </div>
 
       </div>

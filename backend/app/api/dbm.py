@@ -2037,16 +2037,22 @@ def _enrich_items_with_bi_metrics(
     cli_period_map: dict[str, int] = {}
     cli_365_map: dict[str, int] = {}
     gen_period_map: dict[str, int] = {}
+    gen_365_map: dict[str, int] = {}
     consig_map: dict[str, int] = {}
 
     def _clean_key(val: Any) -> str:
         return str(val or "").strip().replace("-", "").replace(" ", "")
 
+    settings_enrich = db.query(CompanySettings).filter(CompanySettings.company_id == seller_id).first()
+    acerto_cfops_enrich = _get_seller_acerto_cfops(settings_enrich)
+    all_sales_cfops_list = list(dict.fromkeys(list(CFOP_VENDA_LIST) + list(acerto_cfops_enrich)))
+    max_lookback_days = max(370, int(general_sales_days) + 5, int(client_sales_days) + 5)
+
     # 1. Enriquecimento direto via Horus SQL Server (alta precisão em tempo real com predicados SARGable)
     if sql_client:
-        cod_empresa, cod_filial = _resolve_horus_empresa_filial(None, sql_client)
+        cod_empresa, cod_filial = _resolve_horus_empresa_filial(settings_enrich, sql_client)
         try:
-            sargable_sales_cfops = _build_sargable_cfop_in_sql(list(CFOP_VENDA_LIST) + list(CFOP_ACERTO_LIST))
+            sargable_sales_cfops = _build_sargable_cfop_in_sql(all_sales_cfops_list)
             needs_consig_query = any("_consig_loaded" not in it for it in items_list)
 
             for c_start in range(0, len(isbns), 120):
@@ -2055,7 +2061,7 @@ def _enrich_items_with_bi_metrics(
                 int_cods = [int(x) for x in chunk if x.isdigit() and len(x) < 10]
                 int_clause = f" OR I.COD_ITEM IN ({', '.join(str(ic) for ic in int_cods)})" if int_cods else ""
 
-                # Giro Geral (Yd) + Giro Cliente (Xd e 365d) em uma única passada por lote
+                # Giro Geral (Yd e 365d) + Giro Cliente (Xd e 365d) em uma única passada por lote
                 if cod_cli:
                     sql_batch_giro = f"""
                         SELECT
@@ -2063,6 +2069,7 @@ def _enrich_items_with_bi_metrics(
                             RTRIM(LTRIM(ISNULL(I.COD_ISBN_ITEM, ''))) AS cod_isbn,
                             CAST(NFI.COD_ITEM AS VARCHAR) AS cod_item,
                             SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_qty,
+                            SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_365,
                             SUM(CASE WHEN NF.COD_CLI = %s AND NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS cli_365,
                             SUM(CASE WHEN NF.COD_CLI = %s AND NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS cli_win
                         FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
@@ -2075,7 +2082,7 @@ def _enrich_items_with_bi_metrics(
                             AND NF.COD_FILIAL = NFI.COD_FILIAL
                             AND NF.COD_EMPRESA = NFI.COD_EMPRESA
                         WHERE (I.COD_BARRA_ITEM IN ({ph}) OR I.COD_ISBN_ITEM IN ({ph}){int_clause})
-                          AND NF.DAT_EMISSAO_NF >= DATEADD(day, -370, GETDATE())
+                          AND NF.DAT_EMISSAO_NF >= DATEADD(day, -{max_lookback_days}, GETDATE())
                           AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')
                           AND NFI.COD_NATUREZA IN ({sargable_sales_cfops})
                         GROUP BY I.COD_BARRA_ITEM, I.COD_ISBN_ITEM, NFI.COD_ITEM
@@ -2084,12 +2091,14 @@ def _enrich_items_with_bi_metrics(
                     g_rows = sql_client.query(sql_batch_giro, params, max_rows=400)
                     for gr in (g_rows or []):
                         gen_v = int(float(gr.get("gen_qty") or 0))
+                        g365_v = int(float(gr.get("gen_365") or 0))
                         c365_v = int(float(gr.get("cli_365") or 0))
                         cwin_v = int(float(gr.get("cli_win") or 0))
                         for raw_k in (gr.get("cod_barra"), gr.get("cod_isbn"), gr.get("cod_item")):
                             k = _clean_key(raw_k)
                             if k:
                                 gen_period_map[k] = max(gen_period_map.get(k, 0), gen_v)
+                                gen_365_map[k] = max(gen_365_map.get(k, 0), g365_v)
                                 cli_365_map[k] = max(cli_365_map.get(k, 0), c365_v)
                                 cli_period_map[k] = max(cli_period_map.get(k, 0), cwin_v)
 
@@ -2123,7 +2132,8 @@ def _enrich_items_with_bi_metrics(
                             RTRIM(LTRIM(ISNULL(I.COD_BARRA_ITEM, ''))) AS cod_barra,
                             RTRIM(LTRIM(ISNULL(I.COD_ISBN_ITEM, ''))) AS cod_isbn,
                             CAST(NFI.COD_ITEM AS VARCHAR) AS cod_item,
-                            SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_qty
+                            SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_qty,
+                            SUM(CASE WHEN NF.DAT_EMISSAO_NF >= DATEADD(day, -365, GETDATE()) THEN ISNULL(NFI.QTD_ITENS, 0) ELSE 0 END) AS gen_365
                         FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
                         INNER JOIN NF_ITENS NFI WITH (NOLOCK)
                             ON NFI.COD_ITEM = I.COD_ITEM
@@ -2134,19 +2144,21 @@ def _enrich_items_with_bi_metrics(
                             AND NF.COD_FILIAL = NFI.COD_FILIAL
                             AND NF.COD_EMPRESA = NFI.COD_EMPRESA
                         WHERE (I.COD_BARRA_ITEM IN ({ph}) OR I.COD_ISBN_ITEM IN ({ph}){int_clause})
-                          AND NF.DAT_EMISSAO_NF >= DATEADD(day, -%s, GETDATE())
+                          AND NF.DAT_EMISSAO_NF >= DATEADD(day, -{max_lookback_days}, GETDATE())
                           AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')
                           AND NFI.COD_NATUREZA IN ({sargable_sales_cfops})
                         GROUP BY I.COD_BARRA_ITEM, I.COD_ISBN_ITEM, NFI.COD_ITEM
                     """
-                    params_gen = (general_sales_days, general_sales_days) + tuple(chunk) + tuple(chunk)
+                    params_gen = (general_sales_days,) + tuple(chunk) + tuple(chunk)
                     g_rows = sql_client.query(sql_batch_gen_only, params_gen, max_rows=400)
                     for gr in (g_rows or []):
                         gen_v = int(float(gr.get("gen_qty") or 0))
+                        g365_v = int(float(gr.get("gen_365") or 0))
                         for raw_k in (gr.get("cod_barra"), gr.get("cod_isbn"), gr.get("cod_item")):
                             k = _clean_key(raw_k)
                             if k:
                                 gen_period_map[k] = max(gen_period_map.get(k, 0), gen_v)
+                                gen_365_map[k] = max(gen_365_map.get(k, 0), g365_v)
         except Exception as e:
             log.warning(f"[DBM Desk] Aviso ao enriquecer giro via Horus SQL em lote: {e}")
 
@@ -2159,12 +2171,26 @@ def _enrich_items_with_bi_metrics(
             HorusBISale.company_id == seller_id,
             HorusBISale.ean.in_(isbns),
             HorusBISale.sale_date >= dt_gen_window,
-            HorusBISale.cfop.in_(list(CFOP_VENDA_LIST) + list(CFOP_ACERTO_LIST))
+            HorusBISale.cfop.in_(all_sales_cfops_list)
         ).group_by(HorusBISale.ean).all()
         for r in gen_rows:
             k = _clean_key(r.ean)
             if k not in gen_period_map:
                 gen_period_map[k] = int(r.qty or 0)
+
+        gen_365_rows = db.query(
+            HorusBISale.ean,
+            func.sum(HorusBISale.qty_fulfilled).label("qty")
+        ).filter(
+            HorusBISale.company_id == seller_id,
+            HorusBISale.ean.in_(isbns),
+            HorusBISale.sale_date >= dt_365,
+            HorusBISale.cfop.in_(all_sales_cfops_list)
+        ).group_by(HorusBISale.ean).all()
+        for r in gen_365_rows:
+            k = _clean_key(r.ean)
+            if k not in gen_365_map:
+                gen_365_map[k] = int(r.qty or 0)
 
         if customer or cod_cli:
             cust_filter = (
@@ -2180,7 +2206,7 @@ def _enrich_items_with_bi_metrics(
                 cust_filter,
                 HorusBISale.ean.in_(isbns),
                 HorusBISale.sale_date >= dt_365,
-                HorusBISale.cfop.in_(list(CFOP_VENDA_LIST) + list(CFOP_ACERTO_LIST))
+                HorusBISale.cfop.in_(all_sales_cfops_list)
             ).group_by(HorusBISale.ean).all()
             for r in cli_365_rows:
                 k = _clean_key(r.ean)
@@ -2195,7 +2221,7 @@ def _enrich_items_with_bi_metrics(
                 cust_filter,
                 HorusBISale.ean.in_(isbns),
                 HorusBISale.sale_date >= dt_cli_window,
-                HorusBISale.cfop.in_(list(CFOP_VENDA_LIST) + list(CFOP_ACERTO_LIST))
+                HorusBISale.cfop.in_(all_sales_cfops_list)
             ).group_by(HorusBISale.ean).all()
             for r in cli_win_rows:
                 k = _clean_key(r.ean)
@@ -2210,19 +2236,21 @@ def _enrich_items_with_bi_metrics(
         c_per = cli_period_map.get(isbn, cli_period_map.get(sku, 0))
         c_365 = cli_365_map.get(isbn, cli_365_map.get(sku, 0))
         g_per = gen_period_map.get(isbn, gen_period_map.get(sku, 0))
+        g_365 = gen_365_map.get(isbn, gen_365_map.get(sku, 0))
         cs_bal = consig_map.get(isbn, consig_map.get(sku, 0))
 
-        if not it.get("clientSalesPeriod"):
+        if c_per > 0 or not it.get("clientSalesPeriod"):
             it["clientSalesPeriod"] = c_per
-        if not it.get("clientSalesX"):
+        if c_per > 0 or not it.get("clientSalesX"):
             it["clientSalesX"] = c_per
-        if not it.get("clientSales365d"):
+        if c_365 > 0 or not it.get("clientSales365d"):
             it["clientSales365d"] = c_365
-        if not it.get("generalSales365"):
-            it["generalSales365"] = c_365
-        if not it.get("generalSalesPeriod"):
+        # VDS365 = Vendas GERAIS do item nos últimos 365 dias (todos os clientes)
+        if g_365 > 0 or not it.get("generalSales365"):
+            it["generalSales365"] = g_365
+        if g_per > 0 or not it.get("generalSalesPeriod"):
             it["generalSalesPeriod"] = g_per
-        if not it.get("generalSalesX"):
+        if g_per > 0 or not it.get("generalSalesX"):
             it["generalSalesX"] = g_per
         if not it.get("consignedBalance") and cs_bal > 0:
             it["consignedBalance"] = cs_bal
