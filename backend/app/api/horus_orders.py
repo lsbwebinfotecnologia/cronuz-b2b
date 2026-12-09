@@ -80,6 +80,7 @@ async def list_horus_orders(
     data_inicio: Optional[str] = Query(None),
     data_fim: Optional[str] = Query(None),
     dias_alerta_expedicao: int = Query(3, ge=1, description="Dias limite em expedição para disparar alerta"),
+    only_logistics_errors: bool = Query(False, description="Filtra exclusivamente pedidos com problemas ativos de logística (ignora período e aba de status)"),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -87,6 +88,8 @@ async def list_horus_orders(
     [ALTA PERFORMANCE & SEM LOCKS]
     Lista paginada de pedidos no Horus ERP (PEDIDOS_VENDA) usando NOLOCK,
     paginação em dois estágios (CTE) e joins tardios apenas para as 20 linhas da página.
+    Quando only_logistics_errors=True, reconcilia e filtra no servidor exclusivamente
+    os pedidos com problemas ativos de logística, independente do período ou status.
     """
     _assert_ownership(current_user, company_id)
     settings = _get_settings_or_404(db, company_id)
@@ -99,189 +102,222 @@ async def list_horus_orders(
     cod_filial = str(filial or settings.horus_sql_cod_filial or settings.horus_branch or "1").strip()
     target_metodo = (cod_metodo or settings.horus_vendas_metodo or "").strip()
 
+    from app.api.logistics import (
+        get_active_logistics_error_candidates,
+        evaluate_logistics_error_candidates_against_horus,
+        apply_logistics_reconcile_updates,
+    )
+
+    # Coleta candidatos de erro no PostgreSQL (thread principal, seguro para SQLAlchemy)
+    error_candidates = get_active_logistics_error_candidates(db, company_id)
+
     def _execute_query():
-        where_clauses = ["PV.COD_FILIAL = %s"]
-        params: List[Any] = [cod_filial]
+        # 0. Concilia candidatos a erro de logística diretamente com o status real no Horus (WITH NOLOCK)
+        active_error_ids, reconcile_updates = evaluate_logistics_error_candidates_against_horus(
+            sql_client, cod_filial, error_candidates
+        )
 
-        # 1. Filtro de Status
-        status_clean = (status or "").strip().upper()
-        if not status_clean or status_clean == "DEFAULT":
-            # Padrão: diferente de FAT (Faturado) e CAN (Cancelado)
-            where_clauses.append("ISNULL(PV.STATUS_PEDIDO_VENDA, '') NOT IN ('FAT', 'CAN', 'CA')")
-        elif status_clean != "TODOS":
-            where_clauses.append("PV.STATUS_PEDIDO_VENDA = %s")
-            params.append(status_clean)
+        items: List[Dict[str, Any]] = []
+        total_records = 0
 
-        # 2. Filtro de Método de Venda (se fornecido)
-        if target_metodo and target_metodo.upper() != "TODOS":
-            where_clauses.append("PV.COD_METODO = %s")
-            params.append(target_metodo)
-
-        # 3. Filtro de Busca Textual Ampla
-        has_search = bool(search and search.strip())
-        if has_search:
-            s = search.strip().replace("#", "")
-            where_clauses.append("""(
-                PV.COD_PEDIDO_ORIGEM LIKE %s
-                OR CAST(PV.COD_PED_VENDA AS VARCHAR(30)) LIKE %s
-                OR CAST(PV.COD_CLI AS VARCHAR(30)) LIKE %s
-                OR ISNULL(CLI.NOM_CLI, '') LIKE %s
-            )""")
-            like_term = f"%{s}%"
-            params.extend([like_term, like_term, like_term, like_term])
-
-        # 4. Filtro por Período de Data de Criação (usa estilo 120 para conversão canônica independente do idioma)
-        if data_inicio:
-            where_clauses.append("PV.DAT_PEDIDO >= CONVERT(DATETIME, %s, 120)")
-            params.append(f"{data_inicio[:10]} 00:00:00")
-        if data_fim:
-            where_clauses.append("PV.DAT_PEDIDO <= CONVERT(DATETIME, %s, 120)")
-            params.append(f"{data_fim[:10]} 23:59:59")
-
-        where_sql = " AND ".join(where_clauses)
-        offset = (page - 1) * page_size
-
-        # 1. Query de Contagem Ultra Rápida (sem joins desnecessários)
-        if has_search:
-            count_sql = f"""
-                SELECT COUNT(1) AS total_count
-                FROM PEDIDOS_VENDA PV WITH (NOLOCK)
-                LEFT JOIN CLIENTES CLI WITH (NOLOCK) ON CLI.COD_CLI = PV.COD_CLI
-                WHERE {where_sql}
-            """
+        if only_logistics_errors and not active_error_ids:
+            # Nenhum erro ativo pendente para esta filial — evita query desnecessária em PEDIDOS_VENDA
+            pass
         else:
-            count_sql = f"""
-                SELECT COUNT(1) AS total_count
-                FROM PEDIDOS_VENDA PV WITH (NOLOCK)
-                WHERE {where_sql}
-            """
-        count_rows = sql_client.query(count_sql, tuple(params), max_rows=1)
-        total_records = int(count_rows[0].get("total_count", 0)) if count_rows else 0
+            where_clauses = ["PV.COD_FILIAL = %s"]
+            params: List[Any] = [cod_filial]
 
-        # 2. Query Paginada de Alta Performance (Paginação via CTE + Joins apenas nos 20 registros retornados)
-        if has_search:
-            query_sql = f"""
-                WITH PagedKeys AS (
-                    SELECT PV.COD_PED_VENDA, PV.COD_FILIAL
+            if only_logistics_errors:
+                # Filtra estritamente pelos pedidos com problema ativo de logística (ignora status e período)
+                ids_slice = active_error_ids[:500]
+                placeholders = ", ".join(["%s"] * len(ids_slice))
+                where_clauses.append(f"PV.COD_PED_VENDA IN ({placeholders})")
+                params.extend(ids_slice)
+
+                # Só aplica filtro de método se explicitamente selecionado pelo usuário
+                explicit_metodo = (cod_metodo or "").strip()
+                if explicit_metodo and explicit_metodo.upper() != "TODOS":
+                    where_clauses.append("PV.COD_METODO = %s")
+                    params.append(explicit_metodo)
+            else:
+                # 1. Filtro de Status
+                status_clean = (status or "").strip().upper()
+                if not status_clean or status_clean == "DEFAULT":
+                    # Padrão: diferente de FAT (Faturado) e CAN (Cancelado)
+                    where_clauses.append("ISNULL(PV.STATUS_PEDIDO_VENDA, '') NOT IN ('FAT', 'CAN', 'CA')")
+                elif status_clean != "TODOS":
+                    where_clauses.append("PV.STATUS_PEDIDO_VENDA = %s")
+                    params.append(status_clean)
+
+                # 2. Filtro de Método de Venda (se fornecido)
+                if target_metodo and target_metodo.upper() != "TODOS":
+                    where_clauses.append("PV.COD_METODO = %s")
+                    params.append(target_metodo)
+
+                # 4. Filtro por Período de Data de Criação (usa estilo 120 para conversão canônica independente do idioma)
+                if data_inicio:
+                    where_clauses.append("PV.DAT_PEDIDO >= CONVERT(DATETIME, %s, 120)")
+                    params.append(f"{data_inicio[:10]} 00:00:00")
+                if data_fim:
+                    where_clauses.append("PV.DAT_PEDIDO <= CONVERT(DATETIME, %s, 120)")
+                    params.append(f"{data_fim[:10]} 23:59:59")
+
+            # 3. Filtro de Busca Textual Ampla (vale tanto para visão normal quanto para erros)
+            has_search = bool(search and search.strip())
+            if has_search:
+                s = search.strip().replace("#", "")
+                where_clauses.append("""(
+                    PV.COD_PEDIDO_ORIGEM LIKE %s
+                    OR CAST(PV.COD_PED_VENDA AS VARCHAR(30)) LIKE %s
+                    OR CAST(PV.COD_CLI AS VARCHAR(30)) LIKE %s
+                    OR ISNULL(CLI.NOM_CLI, '') LIKE %s
+                )""")
+                like_term = f"%{s}%"
+                params.extend([like_term, like_term, like_term, like_term])
+
+            where_sql = " AND ".join(where_clauses)
+            offset = (page - 1) * page_size
+
+            # 1. Query de Contagem Ultra Rápida (sem joins desnecessários)
+            if has_search:
+                count_sql = f"""
+                    SELECT COUNT(1) AS total_count
                     FROM PEDIDOS_VENDA PV WITH (NOLOCK)
                     LEFT JOIN CLIENTES CLI WITH (NOLOCK) ON CLI.COD_CLI = PV.COD_CLI
                     WHERE {where_sql}
-                    ORDER BY PV.COD_PED_VENDA DESC
-                    OFFSET {offset} ROWS
-                    FETCH NEXT {page_size} ROWS ONLY
-                )
-                SELECT 
-                    PV.COD_PED_VENDA,
-                    PV.COD_FILIAL,
-                    PV.COD_EMPRESA,
-                    PV.COD_PEDIDO_ORIGEM AS PEDIDO_WEB,
-                    PV.COD_CLI,
-                    ISNULL(CLI.NOM_CLI, '') AS NOM_CLI,
-                    PV.COD_METODO,
-                    ISNULL(MV.DESC_METODO, CAST(PV.COD_METODO AS VARCHAR(50))) AS DESC_METODO,
-                    PV.COD_PARAM_FISCAL,
-                    ISNULL(PF.DESC_PARAM_FISCAL, '') AS NATUREZA_OPERACAO,
-                    PV.STATUS_PEDIDO_VENDA AS STA_PEDIDO_VENDA,
-                    PV.DAT_PEDIDO AS DATA_CRIACAO,
-                    PV.DAT_LEX AS DATA_EXPEDICAO,
-                    PV.DAT_LFT AS DATA_LFT,
-                    DATEDIFF(day, PV.DAT_LEX, GETDATE()) AS DIAS_EXPEDICAO,
-                    PV.VLR_TOTAL_PEDIDO,
-                    PV.VLR_TOTAL_LIQUIDO,
-                    PV.PER_TOTAL_DESCONTO AS VLR_TOTAL_DESCONTO,
-                    PV.QTD_ITENS,
-                    NF.NRO_NOTA_FISCAL,
-                    NF.SERIE_FISCAL AS SERIE_NOTA_FISCAL,
-                    NF.DAT_EMISSAO_NF AS DATA_EMISSAO_NF,
-                    NF.CHAVE_ACESSO_NFE AS CHAVE_NFE
-                FROM PagedKeys PK
-                INNER JOIN PEDIDOS_VENDA PV WITH (NOLOCK) 
-                    ON PV.COD_PED_VENDA = PK.COD_PED_VENDA 
-                   AND PV.COD_FILIAL = PK.COD_FILIAL
-                LEFT JOIN CLIENTES CLI WITH (NOLOCK) 
-                    ON CLI.COD_CLI = PV.COD_CLI
-                LEFT JOIN METODO_VENDA MV WITH (NOLOCK) 
-                    ON MV.COD_METODO = PV.COD_METODO
-                LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK) 
-                    ON PF.COD_PARAM_FISCAL = PV.COD_PARAM_FISCAL 
-                   AND PF.COD_FILIAL = PV.COD_FILIAL
-                OUTER APPLY (
-                    SELECT TOP 1 NRO_NOTA_FISCAL, SERIE_FISCAL, DAT_EMISSAO_NF, CHAVE_ACESSO_NFE
-                    FROM NF_MESTRE WITH (NOLOCK)
-                    WHERE NF_MESTRE.COD_PED_VENDA = PV.COD_PED_VENDA
-                      AND NF_MESTRE.COD_FILIAL = PV.COD_FILIAL
-                ) NF
-                ORDER BY PV.COD_PED_VENDA DESC
-            """
-        else:
-            query_sql = f"""
-                WITH PagedKeys AS (
-                    SELECT PV.COD_PED_VENDA, PV.COD_FILIAL
+                """
+            else:
+                count_sql = f"""
+                    SELECT COUNT(1) AS total_count
                     FROM PEDIDOS_VENDA PV WITH (NOLOCK)
                     WHERE {where_sql}
-                    ORDER BY PV.COD_PED_VENDA DESC
-                    OFFSET {offset} ROWS
-                    FETCH NEXT {page_size} ROWS ONLY
-                )
-                SELECT 
-                    PV.COD_PED_VENDA,
-                    PV.COD_FILIAL,
-                    PV.COD_EMPRESA,
-                    PV.COD_PEDIDO_ORIGEM AS PEDIDO_WEB,
-                    PV.COD_CLI,
-                    ISNULL(CLI.NOM_CLI, '') AS NOM_CLI,
-                    PV.COD_METODO,
-                    ISNULL(MV.DESC_METODO, CAST(PV.COD_METODO AS VARCHAR(50))) AS DESC_METODO,
-                    PV.COD_PARAM_FISCAL,
-                    ISNULL(PF.DESC_PARAM_FISCAL, '') AS NATUREZA_OPERACAO,
-                    PV.STATUS_PEDIDO_VENDA AS STA_PEDIDO_VENDA,
-                    PV.DAT_PEDIDO AS DATA_CRIACAO,
-                    PV.DAT_LEX AS DATA_EXPEDICAO,
-                    PV.DAT_LFT AS DATA_LFT,
-                    DATEDIFF(day, PV.DAT_LEX, GETDATE()) AS DIAS_EXPEDICAO,
-                    PV.VLR_TOTAL_PEDIDO,
-                    PV.VLR_TOTAL_LIQUIDO,
-                    PV.PER_TOTAL_DESCONTO AS VLR_TOTAL_DESCONTO,
-                    PV.QTD_ITENS,
-                    NF.NRO_NOTA_FISCAL,
-                    NF.SERIE_FISCAL AS SERIE_NOTA_FISCAL,
-                    NF.DAT_EMISSAO_NF AS DATA_EMISSAO_NF,
-                    NF.CHAVE_ACESSO_NFE AS CHAVE_NFE
-                FROM PagedKeys PK
-                INNER JOIN PEDIDOS_VENDA PV WITH (NOLOCK) 
-                    ON PV.COD_PED_VENDA = PK.COD_PED_VENDA 
-                   AND PV.COD_FILIAL = PK.COD_FILIAL
-                LEFT JOIN CLIENTES CLI WITH (NOLOCK) 
-                    ON CLI.COD_CLI = PV.COD_CLI
-                LEFT JOIN METODO_VENDA MV WITH (NOLOCK) 
-                    ON MV.COD_METODO = PV.COD_METODO
-                LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK) 
-                    ON PF.COD_PARAM_FISCAL = PV.COD_PARAM_FISCAL 
-                   AND PF.COD_FILIAL = PV.COD_FILIAL
-                OUTER APPLY (
-                    SELECT TOP 1 NRO_NOTA_FISCAL, SERIE_FISCAL, DAT_EMISSAO_NF, CHAVE_ACESSO_NFE
-                    FROM NF_MESTRE WITH (NOLOCK)
-                    WHERE NF_MESTRE.COD_PED_VENDA = PV.COD_PED_VENDA
-                      AND NF_MESTRE.COD_FILIAL = PV.COD_FILIAL
-                ) NF
-                ORDER BY PV.COD_PED_VENDA DESC
-            """
+                """
+            count_rows = sql_client.query(count_sql, tuple(params), max_rows=1)
+            total_records = int(count_rows[0].get("total_count", 0)) if count_rows else 0
 
-        raw_items = sql_client.query(query_sql, tuple(params), max_rows=page_size)
-        items = []
-        for r in raw_items:
-            item = _serialize_row(r)
-            sta = str(item.get("sta_pedido_venda") or "").upper().strip()
-            dias_exp = item.get("dias_expedicao")
-            is_alerta = False
-            if sta not in ("FAT", "CAN", "CA", "NOV") and dias_exp is not None:
-                try:
-                    if int(dias_exp) >= dias_alerta_expedicao:
-                        is_alerta = True
-                except (ValueError, TypeError):
-                    pass
-            item["is_alerta_expedicao"] = is_alerta
-            items.append(item)
+            # 2. Query Paginada de Alta Performance (Paginação via CTE + Joins apenas nos 20 registros retornados)
+            if has_search:
+                query_sql = f"""
+                    WITH PagedKeys AS (
+                        SELECT PV.COD_PED_VENDA, PV.COD_FILIAL
+                        FROM PEDIDOS_VENDA PV WITH (NOLOCK)
+                        LEFT JOIN CLIENTES CLI WITH (NOLOCK) ON CLI.COD_CLI = PV.COD_CLI
+                        WHERE {where_sql}
+                        ORDER BY PV.COD_PED_VENDA DESC
+                        OFFSET {offset} ROWS
+                        FETCH NEXT {page_size} ROWS ONLY
+                    )
+                    SELECT 
+                        PV.COD_PED_VENDA,
+                        PV.COD_FILIAL,
+                        PV.COD_EMPRESA,
+                        PV.COD_PEDIDO_ORIGEM AS PEDIDO_WEB,
+                        PV.COD_CLI,
+                        ISNULL(CLI.NOM_CLI, '') AS NOM_CLI,
+                        PV.COD_METODO,
+                        ISNULL(MV.DESC_METODO, CAST(PV.COD_METODO AS VARCHAR(50))) AS DESC_METODO,
+                        PV.COD_PARAM_FISCAL,
+                        ISNULL(PF.DESC_PARAM_FISCAL, '') AS NATUREZA_OPERACAO,
+                        PV.STATUS_PEDIDO_VENDA AS STA_PEDIDO_VENDA,
+                        PV.DAT_PEDIDO AS DATA_CRIACAO,
+                        PV.DAT_LEX AS DATA_EXPEDICAO,
+                        PV.DAT_LFT AS DATA_LFT,
+                        DATEDIFF(day, PV.DAT_LEX, GETDATE()) AS DIAS_EXPEDICAO,
+                        PV.VLR_TOTAL_PEDIDO,
+                        PV.VLR_TOTAL_LIQUIDO,
+                        PV.PER_TOTAL_DESCONTO AS VLR_TOTAL_DESCONTO,
+                        PV.QTD_ITENS,
+                        NF.NRO_NOTA_FISCAL,
+                        NF.SERIE_FISCAL AS SERIE_NOTA_FISCAL,
+                        NF.DAT_EMISSAO_NF AS DATA_EMISSAO_NF,
+                        NF.CHAVE_ACESSO_NFE AS CHAVE_NFE
+                    FROM PagedKeys PK
+                    INNER JOIN PEDIDOS_VENDA PV WITH (NOLOCK) 
+                        ON PV.COD_PED_VENDA = PK.COD_PED_VENDA 
+                       AND PV.COD_FILIAL = PK.COD_FILIAL
+                    LEFT JOIN CLIENTES CLI WITH (NOLOCK) 
+                        ON CLI.COD_CLI = PV.COD_CLI
+                    LEFT JOIN METODO_VENDA MV WITH (NOLOCK) 
+                        ON MV.COD_METODO = PV.COD_METODO
+                    LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK) 
+                        ON PF.COD_PARAM_FISCAL = PV.COD_PARAM_FISCAL 
+                       AND PF.COD_FILIAL = PV.COD_FILIAL
+                    OUTER APPLY (
+                        SELECT TOP 1 NRO_NOTA_FISCAL, SERIE_FISCAL, DAT_EMISSAO_NF, CHAVE_ACESSO_NFE
+                        FROM NF_MESTRE WITH (NOLOCK)
+                        WHERE NF_MESTRE.COD_PED_VENDA = PV.COD_PED_VENDA
+                          AND NF_MESTRE.COD_FILIAL = PV.COD_FILIAL
+                    ) NF
+                    ORDER BY PV.COD_PED_VENDA DESC
+                """
+            else:
+                query_sql = f"""
+                    WITH PagedKeys AS (
+                        SELECT PV.COD_PED_VENDA, PV.COD_FILIAL
+                        FROM PEDIDOS_VENDA PV WITH (NOLOCK)
+                        WHERE {where_sql}
+                        ORDER BY PV.COD_PED_VENDA DESC
+                        OFFSET {offset} ROWS
+                        FETCH NEXT {page_size} ROWS ONLY
+                    )
+                    SELECT 
+                        PV.COD_PED_VENDA,
+                        PV.COD_FILIAL,
+                        PV.COD_EMPRESA,
+                        PV.COD_PEDIDO_ORIGEM AS PEDIDO_WEB,
+                        PV.COD_CLI,
+                        ISNULL(CLI.NOM_CLI, '') AS NOM_CLI,
+                        PV.COD_METODO,
+                        ISNULL(MV.DESC_METODO, CAST(PV.COD_METODO AS VARCHAR(50))) AS DESC_METODO,
+                        PV.COD_PARAM_FISCAL,
+                        ISNULL(PF.DESC_PARAM_FISCAL, '') AS NATUREZA_OPERACAO,
+                        PV.STATUS_PEDIDO_VENDA AS STA_PEDIDO_VENDA,
+                        PV.DAT_PEDIDO AS DATA_CRIACAO,
+                        PV.DAT_LEX AS DATA_EXPEDICAO,
+                        PV.DAT_LFT AS DATA_LFT,
+                        DATEDIFF(day, PV.DAT_LEX, GETDATE()) AS DIAS_EXPEDICAO,
+                        PV.VLR_TOTAL_PEDIDO,
+                        PV.VLR_TOTAL_LIQUIDO,
+                        PV.PER_TOTAL_DESCONTO AS VLR_TOTAL_DESCONTO,
+                        PV.QTD_ITENS,
+                        NF.NRO_NOTA_FISCAL,
+                        NF.SERIE_FISCAL AS SERIE_NOTA_FISCAL,
+                        NF.DAT_EMISSAO_NF AS DATA_EMISSAO_NF,
+                        NF.CHAVE_ACESSO_NFE AS CHAVE_NFE
+                    FROM PagedKeys PK
+                    INNER JOIN PEDIDOS_VENDA PV WITH (NOLOCK) 
+                        ON PV.COD_PED_VENDA = PK.COD_PED_VENDA 
+                       AND PV.COD_FILIAL = PK.COD_FILIAL
+                    LEFT JOIN CLIENTES CLI WITH (NOLOCK) 
+                        ON CLI.COD_CLI = PV.COD_CLI
+                    LEFT JOIN METODO_VENDA MV WITH (NOLOCK) 
+                        ON MV.COD_METODO = PV.COD_METODO
+                    LEFT JOIN PARAMETROS_FISCAIS PF WITH (NOLOCK) 
+                        ON PF.COD_PARAM_FISCAL = PV.COD_PARAM_FISCAL 
+                       AND PF.COD_FILIAL = PV.COD_FILIAL
+                    OUTER APPLY (
+                        SELECT TOP 1 NRO_NOTA_FISCAL, SERIE_FISCAL, DAT_EMISSAO_NF, CHAVE_ACESSO_NFE
+                        FROM NF_MESTRE WITH (NOLOCK)
+                        WHERE NF_MESTRE.COD_PED_VENDA = PV.COD_PED_VENDA
+                          AND NF_MESTRE.COD_FILIAL = PV.COD_FILIAL
+                    ) NF
+                    ORDER BY PV.COD_PED_VENDA DESC
+                """
+
+            raw_items = sql_client.query(query_sql, tuple(params), max_rows=page_size)
+            for r in raw_items:
+                item = _serialize_row(r)
+                sta = str(item.get("sta_pedido_venda") or "").upper().strip()
+                dias_exp = item.get("dias_expedicao")
+                is_alerta = False
+                if sta not in ("FAT", "CAN", "CA", "NOV") and dias_exp is not None:
+                    try:
+                        if int(dias_exp) >= dias_alerta_expedicao:
+                            is_alerta = True
+                    except (ValueError, TypeError):
+                        pass
+                item["is_alerta_expedicao"] = is_alerta
+                items.append(item)
 
         # 3. Contadores de resumo (executa com NOLOCK rápido)
         summary_sql = f"""
@@ -316,6 +352,7 @@ async def list_horus_orders(
                 "faturados_count": int(summary_data.get("faturados_count") or 0),
                 "cancelados_count": int(summary_data.get("cancelados_count") or 0),
                 "alertas_expedicao_count": int(summary_data.get("alertas_expedicao_count") or 0),
+                "logistics_errors_count": len(active_error_ids),
                 "abertos_valor_bruto": float(summary_data.get("abertos_valor_bruto") or 0.0),
                 "abertos_valor_liquido": float(summary_data.get("abertos_valor_liquido") or 0.0),
                 "abertos_valor": float(summary_data.get("abertos_valor_liquido") or summary_data.get("abertos_valor_bruto") or 0.0),
@@ -325,11 +362,16 @@ async def list_horus_orders(
                 "filial_consultada": cod_filial,
                 "dias_alerta_expedicao": dias_alerta_expedicao,
             }
-        }
+        }, reconcile_updates
 
     try:
         loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, _execute_query)
+        result, reconcile_updates = await loop.run_in_executor(None, _execute_query)
+        if reconcile_updates:
+            try:
+                apply_logistics_reconcile_updates(db, company_id, reconcile_updates)
+            except Exception as e_up:
+                logger.warning("[HorusOrdersList] Falha ao persistir conciliação logística company=%s: %s", company_id, e_up)
         return result
     except Exception as e:
         logger.error("[HorusOrdersList] Erro ao consultar pedidos no Horus SQL company=%s: %s", company_id, e)

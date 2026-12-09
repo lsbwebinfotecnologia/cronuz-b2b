@@ -258,6 +258,7 @@ async def send_single_invoice_to_wms(
             order.nfe_number = nro_nfe
             order.invoiced_at = now_dt
             order.error_log = None
+            order.cep_error_detail = None
             db.commit()
 
         logger.info(f"[LogisticsInvoiceJob] Pedido #{ped_num} faturado com sucesso no WMS! NF {nro_nfe}")
@@ -420,6 +421,8 @@ async def _do_process_company_logistics_invoice(db: Session, company_id: int, li
             if status_erp == "CAN":
                 order.situation = "CANCELLED"
                 order.status_horus = "CAN"
+                order.error_log = None
+                order.cep_error_detail = None
                 db.commit()
                 stats["skipped"] += 1
                 continue
