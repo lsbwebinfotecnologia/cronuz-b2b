@@ -222,6 +222,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
   const [horusSqlRelatoriosDinamicos, setHorusSqlRelatoriosDinamicos] = useState(false);
   const [horusSqlConsignacaoFornecedores, setHorusSqlConsignacaoFornecedores] = useState(false);
   const [horusSqlFinanceiroDia, setHorusSqlFinanceiroDia] = useState(false);
+  const [horusSqlFechamentoEventos, setHorusSqlFechamentoEventos] = useState(false);
   const [paymentProvidersEnabled, setPaymentProvidersEnabled] = useState<string[]>([]);
   const [moduloAutoresAtivo, setModuloAutoresAtivo] = useState(false);
   const [hasInventoryModule, setHasInventoryModule] = useState(false);
@@ -390,6 +391,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
                setHorusSqlRelatoriosDinamicos(data.horus_sql_feature_relatorios_dinamicos || false);
                setHorusSqlConsignacaoFornecedores(data.horus_sql_feature_consignacao_fornecedores || false);
                setHorusSqlFinanceiroDia(data.horus_sql_feature_financeiro_dia || false);
+               setHorusSqlFechamentoEventos(data.horus_sql_feature_fechamento_eventos || false);
                setPaymentProvidersEnabled(Array.isArray(data.payment_providers_enabled) ? data.payment_providers_enabled : []);
                setModuloAutoresAtivo(data.modulo_autores_ativo || false);
                setHasInventoryModule(data.has_inventory_module || false);
@@ -618,6 +620,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
     const canHorusRelatorios = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_relatorios_dinamicos'));
     const canHorusConsignacao = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_consignacao_fornecedores'));
     const canFinanceiroDia = !hasRestricted || user?.allowed_modules?.includes('horus_financeiro_dia') || user?.allowed_modules?.includes('horus_financeiro_dia_baixar') || user?.allowed_modules?.includes('horus_financeiro_dia_editar') || user?.allowed_modules?.includes('horus_sql');
+    const canFechamentoEventos = canHorusSql || Boolean(user?.allowed_modules?.includes('horus_fechamento_eventos'));
     const canDbm = !hasRestricted || user?.allowed_modules?.includes('dbm') || user?.allowed_modules?.includes('horus_sql');
     const subItems: { name: string; href: string; icon?: any }[] = [];
     if (horusSqlPedidos && canHorusPedidos) {
@@ -645,10 +648,13 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
     if (horusSqlFinanceiroDia && canFinanceiroDia) {
       subItems.push({ name: 'Financeiro do Dia', href: '/horus-direct/financeiro-dia', icon: Wallet });
     }
+    if (horusSqlFechamentoEventos && canFechamentoEventos) {
+      subItems.push({ name: 'Fechamento de Eventos', href: '/horus-direct/fechamento-eventos', icon: Ticket });
+    }
     if (horusSqlDbm && canDbm) {
       subItems.push({ name: 'DBM (Painel & CRM)', href: '/dbm', icon: LayoutGrid });
     }
-    if (subItems.length === 0 && canHorusSql && !horusSqlPedidos && !horusSqlVindiBaixa && !horusSqlConciliadorPadrao && !horusSqlDbm && !horusSqlAnaliseItens && !horusSqlCompras && !horusSqlRelatoriosDinamicos && !horusSqlConsignacaoFornecedores && !horusSqlFinanceiroDia) {
+    if (subItems.length === 0 && canHorusSql && !horusSqlPedidos && !horusSqlVindiBaixa && !horusSqlConciliadorPadrao && !horusSqlDbm && !horusSqlAnaliseItens && !horusSqlCompras && !horusSqlRelatoriosDinamicos && !horusSqlConsignacaoFornecedores && !horusSqlFinanceiroDia && !horusSqlFechamentoEventos) {
       subItems.push({ name: 'Pedidos (Horus)', href: '/horus-direct/pedidos', icon: ShoppingBag });
     }
     if (subItems.length > 0) {
@@ -852,7 +858,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
         if (nav.name === 'Propostas' || nav.href === '/proposals') return userAllowedModules.includes('proposals');
         if (nav.name === 'Configurações' || nav.href === '/settings') return userAllowedModules.includes('settings');
         if (nav.name === 'Dropship' || nav.href.startsWith('/orders/dropship')) return userAllowedModules.includes('dropship');
-        if (nav.name === 'Horus Direct' || nav.href.startsWith('/horus-direct') || nav.name === 'DBM' || nav.href.startsWith('/dbm')) return userAllowedModules.includes('horus_pedidos') || userAllowedModules.includes('horus_vindi_baixa') || userAllowedModules.includes('horus_conciliador_padrao') || userAllowedModules.includes('horus_analise_itens') || userAllowedModules.includes('horus_compras') || userAllowedModules.includes('horus_relatorios_dinamicos') || userAllowedModules.includes('horus_consignacao_fornecedores') || userAllowedModules.includes('horus_financeiro_dia') || userAllowedModules.includes('horus_financeiro_dia_baixar') || userAllowedModules.includes('horus_financeiro_dia_editar') || userAllowedModules.includes('horus_sql') || userAllowedModules.includes('dbm') || userAllowedModules.includes('logistics');
+        if (nav.name === 'Horus Direct' || nav.href.startsWith('/horus-direct') || nav.name === 'DBM' || nav.href.startsWith('/dbm')) return userAllowedModules.includes('horus_pedidos') || userAllowedModules.includes('horus_vindi_baixa') || userAllowedModules.includes('horus_conciliador_padrao') || userAllowedModules.includes('horus_analise_itens') || userAllowedModules.includes('horus_compras') || userAllowedModules.includes('horus_relatorios_dinamicos') || userAllowedModules.includes('horus_consignacao_fornecedores') || userAllowedModules.includes('horus_financeiro_dia') || userAllowedModules.includes('horus_financeiro_dia_baixar') || userAllowedModules.includes('horus_financeiro_dia_editar') || userAllowedModules.includes('horus_fechamento_eventos') || userAllowedModules.includes('horus_sql') || userAllowedModules.includes('dbm') || userAllowedModules.includes('logistics');
         if (nav.href.startsWith('/horus-api-docs')) return userAllowedModules.includes('horus_api_bridge') || userAllowedModules.includes('settings');
         if (nav.name === 'Assinaturas' || nav.href === '/subscriptions') return userAllowedModules.includes('subscriptions');
         if (nav.name === 'Notificações' || nav.href === '/notifications') return userAllowedModules.includes('notifications');

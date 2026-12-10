@@ -148,6 +148,7 @@ class CompanySettings(Base):
     horus_sql_feature_relatorios_dinamicos = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Relatórios Dinâmicos Multi-Filial + Copiloto IA (Gemini API)
     horus_sql_feature_consignacao_fornecedores = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Acertos de Consignação com Fornecedores (Cálculo SPA Multi-Filial/Local)
     horus_sql_feature_financeiro_dia = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Financeiro do Dia (Contas a Receber × Contas a Pagar em Tela Única)
+    horus_sql_feature_fechamento_eventos = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Fechamento de Eventos (Pré-Venda NFC-e/PDV no Horus Direct)
 
     # ── Horus SQL — Parâmetros Bancários para Borderô Financeiro ─────────────
     horus_banco_forma_pagto = Column(String(50), nullable=True)  # Código forma de pagamento (ex: 01, DIN, CAR)

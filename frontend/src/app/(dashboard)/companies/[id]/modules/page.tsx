@@ -84,6 +84,7 @@ export default function CompanyModulesPage() {
     relatorios_dinamicos?: boolean;
     consignacao_fornecedores?: boolean;
     financeiro_dia?: boolean;
+    fechamento_eventos?: boolean;
   }
   const [horusSQLData, setHorusSQLData] = useState<{
     sql_configured: boolean;
@@ -1400,6 +1401,28 @@ export default function CompanyModulesPage() {
                                     onClick={() => handleToggleHorusSQLFeature('financeiro_dia')}
                                     disabled={togglingHorusFeature !== null}
                                     colorClass="bg-indigo-600"
+                                  />
+                                </div>
+
+                                <div className="p-4 flex items-center justify-between gap-3 bg-emerald-50/30 dark:bg-emerald-950/20">
+                                  <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-xs font-bold text-emerald-900 dark:text-emerald-300">
+                                        Horus Direct — Fechamento de Eventos (Pré-Venda NFC-e/PDV)
+                                      </p>
+                                      <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-emerald-600 text-white">
+                                        PDV HORUS
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                      Importa vendas do PDV Cronuz ou planilhas de sistemas terceirizados (com modelos salvos), aponta e corrige divergências de ISBN/preço/saldo, divide cupons por teto (R$ 10k) ou quantidade fixa, rateia o financeiro pela data da venda e pré-salva diretamente no PDV do Horus (NF_SERIE / PDVNOV).
+                                    </p>
+                                  </div>
+                                  <Switch
+                                    active={horusSQLData?.features.fechamento_eventos ?? false}
+                                    onClick={() => handleToggleHorusSQLFeature('fechamento_eventos')}
+                                    disabled={togglingHorusFeature !== null}
+                                    colorClass="bg-emerald-600"
                                   />
                                 </div>
                               </div>

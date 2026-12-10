@@ -1,0 +1,2792 @@
+'use client';
+
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import {
+  Ticket,
+  Upload,
+  MonitorSmartphone,
+  FileSpreadsheet,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Search,
+  Plus,
+  Trash2,
+  RefreshCw,
+  ArrowRight,
+  ArrowLeft,
+  Save,
+  Send,
+  Layers,
+  UserPlus,
+  Building2,
+  CreditCard,
+  History,
+  ChevronDown,
+  ChevronUp,
+  Sparkles,
+  Check,
+  Loader2,
+  FileCheck2,
+  Calendar,
+  FlaskConical,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { getToken, getUser } from '@/lib/auth';
+import { CurrencyInput } from '@/components/CurrencyInput';
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+interface BranchInfo {
+  id: number;
+  nome: string;
+  cnpj?: string | null;
+  cod_empresa: number;
+  cod_filial: number;
+  cod_local?: string | null;
+  uf?: string | null;
+}
+
+interface HorusPDVConfig {
+  cod_empresa: number;
+  cod_filial: number;
+  nom_filial: string;
+  cod_pdve: number;
+  nom_pdve: string;
+  num_caixa: number;
+  tpo_conf: string;
+  cod_pdv: number | null;
+  desc_pdv: string;
+  nf_serieparam: number | null;
+  desc_serieparam: string;
+  cod_local: number | null;
+  nom_local: string;
+  default_cod_cli: number;
+  default_nom_cli: string;
+  cod_natureza: string;
+  valida_saldo: boolean;
+  sta_ger_crec: boolean;
+  ready: boolean;
+}
+
+interface HorusPaymentMethod {
+  cod_forma: number;
+  nom_forma: string;
+  habilita_pdv: boolean;
+  habilita_tef: boolean;
+  canonical: string;
+}
+
+interface EventTemplate {
+  id: number;
+  name: string;
+  mode: string;
+  sheet_name?: string | null;
+  payment_sheet_name?: string | null;
+  header_row: number;
+  column_mapping: Record<string, any>;
+  payment_mapping: Record<string, any>;
+  rules_config?: Record<string, any>;
+  default_pdve_code?: number | null;
+  default_customer_code?: number | null;
+}
+
+interface POSSessionSummary {
+  id: number;
+  code: string;
+  title: string;
+  status: string;
+  total_sales_count: number;
+  total_sales_amount: number;
+  opened_at?: string | null;
+  closed_at?: string | null;
+}
+
+interface HorusCustomer {
+  cod_cli: number;
+  nom_cli: string;
+  cpf?: string | null;
+  cnpj?: string | null;
+  email?: string | null;
+}
+
+interface ItemDivergence {
+  level: 'ERROR' | 'WARNING';
+  code: string;
+  message: string;
+}
+
+interface ValidatedItem {
+  row_id: string;
+  row_number: number;
+  isbn: string;
+  description: string;
+  source_description?: string;
+  cod_item: number | null;
+  quantity: number;
+  horus_cover_price: number;
+  gross_unit: number;
+  unit_net: number;
+  gross_total: number;
+  discount_total: number;
+  net_total: number;
+  saldo_local: number;
+  saldo_filial: number;
+  coupon_ref?: string | null;
+  sale_date?: string | null;
+  payment_method?: string | null;
+  installments?: number | null;
+  source_pos_sale_id?: number | null;
+  status: 'OK' | 'WARNING' | 'ERROR';
+  divergences: ItemDivergence[];
+}
+
+interface PaymentSummaryEntry {
+  id: string;
+  cod_forma: number;
+  nom_forma: string;
+  amount: number;
+  installments: number;
+  first_due_days: number;
+  interval_days: number;
+  base_date: string;
+}
+
+interface PlannedPayment {
+  cod_forma: number;
+  nom_forma: string;
+  installment: number;
+  installments_total: number;
+  due_date: string;
+  amount: number;
+}
+
+interface PlannedCouponItem {
+  cod_item: number;
+  isbn: string;
+  description: string;
+  quantity: number;
+  vlr_bruto_item: number;
+  vlr_desconto_item: number;
+  vlr_liquido_item: number;
+  vlr_total_liquido: number;
+}
+
+interface PlannedCoupon {
+  coupon_seq: number;
+  source_coupon_ref?: string | null;
+  source_pos_sale_id?: number | null;
+  sale_date: string;
+  items: PlannedCouponItem[];
+  items_count: number;
+  total_qty: number;
+  subtotal_gross: number;
+  total_discount: number;
+  total_net: number;
+  payments: PlannedPayment[];
+  payments_total: number;
+}
+
+// ── Formatters ───────────────────────────────────────────────────────────────
+
+function fmtBRL(val: number | undefined | null): string {
+  return (val ?? 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+function fmtDateBR(iso?: string | null): string {
+  if (!iso) return '—';
+  const clean = iso.slice(0, 10);
+  const parts = clean.split('-');
+  if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  return iso;
+}
+
+function todayISO(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export default function HorusFechamentoEventosPage() {
+  const [mainTab, setMainTab] = useState<'wizard' | 'history'>('wizard');
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+
+  // Contexto do Horus & Cronuz
+  const [loadingContext, setLoadingContext] = useState(true);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [branches, setBranches] = useState<BranchInfo[]>([]);
+  const [pdvs, setPdvs] = useState<HorusPDVConfig[]>([]);
+  const [paymentMethods, setPaymentMethods] = useState<HorusPaymentMethod[]>([]);
+  const [templates, setTemplates] = useState<EventTemplate[]>([]);
+  const [posSessions, setPosSessions] = useState<POSSessionSummary[]>([]);
+
+  // Barra de carregamento por etapa
+  const [progressActive, setProgressActive] = useState(false);
+  const [progressPercent, setProgressPercent] = useState(0);
+  const [progressLabel, setProgressLabel] = useState('');
+
+  // Etapa 1: Origem
+  const [sourceType, setSourceType] = useState<'CRONUZ_POS' | 'SPREADSHEET_CONSOLIDATED' | 'SPREADSHEET_INDIVIDUAL'>('SPREADSHEET_CONSOLIDATED');
+  const [eventTitle, setEventTitle] = useState('');
+  const [eventBaseDate, setEventBaseDate] = useState(todayISO());
+
+  // Origem A: PDV Cronuz
+  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const [posDateFrom, setPosDateFrom] = useState('');
+  const [posDateTo, setPosDateTo] = useState('');
+  const [includeAlreadySent, setIncludeAlreadySent] = useState(false);
+
+  // Origem B/C: Planilha
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [inspectData, setInspectData] = useState<any | null>(null);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
+  const [sheetName, setSheetName] = useState<string>('');
+  const [paymentSheetName, setPaymentSheetName] = useState<string>('');
+  const [headerRow, setHeaderRow] = useState<number>(1);
+  const [colMapping, setColMapping] = useState<Record<string, any>>({
+    isbn: '',
+    quantity: '',
+    net_value: '',
+    net_value_type: 'TOTAL',
+    gross_value: '',
+    gross_value_type: 'TOTAL',
+    description: '',
+    returned_qty: '',
+    coupon_ref: '',
+    sale_date: '',
+    payment_method: '',
+    installments: '',
+  });
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [newTemplateName, setNewTemplateName] = useState('');
+  const [showSaveTemplateBox, setShowSaveTemplateBox] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Etapa 2: Itens validados e divergências
+  const [items, setItems] = useState<ValidatedItem[]>([]);
+  const [individualSales, setIndividualSales] = useState<any[]>([]);
+  const [itemFilter, setItemFilter] = useState<'ALL' | 'ERROR' | 'WARNING' | 'OK'>('ALL');
+  const [itemSearch, setItemSearch] = useState('');
+  const [itemsDirty, setItemsDirty] = useState(false);
+
+  // Etapa 3: Destino Horus (PDV, Cliente) + Divisão + Financeiro
+  const [selectedPdveCode, setSelectedPdveCode] = useState<number | null>(null);
+  const [selectedCustomer, setSelectedCustomer] = useState<HorusCustomer | null>(null);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customerResults, setCustomerResults] = useState<HorusCustomer[]>([]);
+  const [searchingCustomers, setSearchingCustomers] = useState(false);
+  const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
+
+  // Modal criar cliente rápido (modelo cod 1)
+  const [showQuickCustomerModal, setShowQuickCustomerModal] = useState(false);
+  const [quickCliName, setQuickCliName] = useState('');
+  const [quickCliCpf, setQuickCliCpf] = useState('');
+  const [quickCliEmail, setQuickCliEmail] = useState('');
+  const [creatingQuickCli, setCreatingQuickCli] = useState(false);
+
+  // Regras de divisão e financeiro
+  const [maxCouponAmount, setMaxCouponAmount] = useState<number>(10000);
+  const [splitMode, setSplitMode] = useState<'AUTO_CAP' | 'FIXED_COUNT' | 'INDIVIDUAL'>('AUTO_CAP');
+  const [requestedCouponCount, setRequestedCouponCount] = useState<number>(3);
+  const [paymentsSummary, setPaymentsSummary] = useState<PaymentSummaryEntry[]>([]);
+  const [paymentMethodMap, setPaymentMethodMap] = useState<Record<string, number>>({});
+  const [creditFirstDueDays, setCreditFirstDueDays] = useState<number>(30);
+  const [creditIntervalDays, setCreditIntervalDays] = useState<number>(30);
+
+  // Etapa 4: Preview dos Cupons & Resultado
+  const [plannedCoupons, setPlannedCoupons] = useState<PlannedCoupon[]>([]);
+  const [expandedCouponSeq, setExpandedCouponSeq] = useState<number | null>(1);
+  const [commitResult, setCommitResult] = useState<any | null>(null);
+  const [committing, setCommitting] = useState(false);
+
+  // Histórico
+  const [batches, setBatches] = useState<any[]>([]);
+  const [loadingBatches, setLoadingBatches] = useState(false);
+  const [expandedBatchId, setExpandedBatchId] = useState<number | null>(null);
+
+  const authHeaders = useCallback(() => {
+    const token = getToken();
+    return { Authorization: `Bearer ${token}` };
+  }, []);
+
+  const selectedPdv = useMemo(
+    () => pdvs.find((p) => p.cod_pdve === selectedPdveCode) || null,
+    [pdvs, selectedPdveCode]
+  );
+
+  const pdvPaymentMethods = useMemo(() => {
+    const enabled = paymentMethods.filter((m) => m.habilita_pdv);
+    return enabled.length > 0 ? enabled : paymentMethods;
+  }, [paymentMethods]);
+
+  const runWithProgress = async <T,>(steps: { pct: number; label: string }[], fn: () => Promise<T>): Promise<T> => {
+    setProgressActive(true);
+    setProgressPercent(steps[0]?.pct ?? 15);
+    setProgressLabel(steps[0]?.label ?? 'Processando...');
+    let idx = 1;
+    const timer = setInterval(() => {
+      if (idx < steps.length) {
+        setProgressPercent(steps[idx].pct);
+        setProgressLabel(steps[idx].label);
+        idx += 1;
+      }
+    }, 650);
+    try {
+      const res = await fn();
+      setProgressPercent(100);
+      setProgressLabel('Concluído!');
+      return res;
+    } finally {
+      clearInterval(timer);
+      setTimeout(() => {
+        setProgressActive(false);
+        setProgressPercent(0);
+        setProgressLabel('');
+      }, 450);
+    }
+  };
+
+  // ── Carrega contexto inicial ───────────────────────────────────────────────
+
+  const loadContext = useCallback(async () => {
+    setLoadingContext(true);
+    setContextError(null);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/context`, {
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.detail || 'Erro ao carregar contexto do Horus Direct.');
+      }
+      const data = await res.json();
+      setBranches(data.branches || []);
+      setPdvs(data.pdvs || []);
+      setPaymentMethods(data.payment_methods || []);
+      setTemplates(data.templates || []);
+      setPosSessions(data.pos_sessions || []);
+
+      // Pré-seleciona o primeiro PDV pronto
+      const firstReady = (data.pdvs || []).find((p: HorusPDVConfig) => p.ready) || (data.pdvs || [])[0];
+      if (firstReady) {
+        setSelectedPdveCode(firstReady.cod_pdve);
+        setSelectedCustomer({
+          cod_cli: firstReady.default_cod_cli || 1,
+          nom_cli: firstReady.default_nom_cli || 'CONSUMIDORES DIVERSOS',
+        });
+      }
+
+      // Auto-mapeia formas canônicas (CREDITO, DEBITO, DINHEIRO, PIX)
+      const methods: HorusPaymentMethod[] = data.payment_methods || [];
+      const autoMap: Record<string, number> = {};
+      for (const canon of ['CREDITO', 'DEBITO', 'DINHEIRO', 'PIX', 'LINK', 'VOUCHER']) {
+        const hit =
+          methods.find((m) => m.habilita_pdv && m.canonical === canon) ||
+          methods.find((m) => m.canonical === canon);
+        if (hit) autoMap[canon] = hit.cod_forma;
+      }
+      if (!autoMap.OUTROS && methods.length > 0) {
+        autoMap.OUTROS = (methods.find((m) => m.habilita_pdv) || methods[0]).cod_forma;
+      }
+      setPaymentMethodMap(autoMap);
+    } catch (e: any) {
+      setContextError(e?.message || 'Erro de conexão');
+    } finally {
+      setLoadingContext(false);
+    }
+  }, [authHeaders]);
+
+  const loadBatches = useCallback(async () => {
+    setLoadingBatches(true);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/batches`, {
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setBatches(data.batches || []);
+      }
+    } catch {
+      // silencioso
+    } finally {
+      setLoadingBatches(false);
+    }
+  }, [authHeaders]);
+
+  useEffect(() => {
+    loadContext();
+  }, [loadContext]);
+
+  useEffect(() => {
+    if (mainTab === 'history') {
+      loadBatches();
+    }
+  }, [mainTab, loadBatches]);
+
+  // Busca de clientes Horus com debounce
+  useEffect(() => {
+    if (!showCustomerDropdown) return;
+    const t = setTimeout(async () => {
+      setSearchingCustomers(true);
+      try {
+        const res = await fetch(
+          `${API_URL}/horus-event-closing/customers/search?q=${encodeURIComponent(customerSearch)}`,
+          { headers: authHeaders() }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          setCustomerResults(data.customers || []);
+        }
+      } finally {
+        setSearchingCustomers(false);
+      }
+    }, 280);
+    return () => clearTimeout(t);
+  }, [customerSearch, showCustomerDropdown, authHeaders]);
+
+  // ── Helper: Converte pagamentos detectados em lista editável ───────────────
+
+  const applyDetectedPayments = useCallback(
+    (detected: { label: string; canonical: string; amount: number }[], baseDateStr: string) => {
+      if (!detected || detected.length === 0) return;
+      const entries: PaymentSummaryEntry[] = detected
+        .filter((d) => d.amount > 0)
+        .map((d, i) => {
+          const codForma =
+            paymentMethodMap[d.canonical] ||
+            pdvPaymentMethods.find((m) => m.canonical === d.canonical)?.cod_forma ||
+            pdvPaymentMethods[0]?.cod_forma ||
+            2;
+          const mObj = paymentMethods.find((m) => m.cod_forma === codForma);
+          const isCredit = d.canonical === 'CREDITO';
+          return {
+            id: `pay-${Date.now()}-${i}`,
+            cod_forma: codForma,
+            nom_forma: mObj?.nom_forma || d.label,
+            amount: Number(d.amount.toFixed(2)),
+            installments: 1,
+            first_due_days: isCredit ? 30 : 0,
+            interval_days: 30,
+            base_date: baseDateStr,
+          };
+        });
+      setPaymentsSummary(entries);
+    },
+    [paymentMethodMap, pdvPaymentMethods, paymentMethods]
+  );
+
+  // ── Etapa 1: Upload & Inspeção de Planilha ─────────────────────────────────
+
+  const handleFileSelected = async (file: File | null, customSheet?: string, customHeaderRow?: number) => {
+    if (!file) return;
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      toast.error('O arquivo excede o limite máximo permitido de 10 MB para planilhas de eventos.');
+      return;
+    }
+    setUploadedFile(file);
+    if (!eventTitle.trim()) {
+      setEventTitle(file.name.replace(/\.[^.]+$/, ''));
+    }
+
+    await runWithProgress(
+      [
+        { pct: 25, label: 'Etapa 1/2: Lendo estrutura e abas da planilha...' },
+        { pct: 75, label: 'Etapa 2/2: Identificando colunas de ISBN, quantidade, valores e pagamentos...' },
+      ],
+      async () => {
+        const fd = new FormData();
+        fd.append('file', file);
+        if (customSheet) fd.append('sheet_name', customSheet);
+        fd.append('header_row', String(customHeaderRow || headerRow || 1));
+
+        const res = await fetch(`${API_URL}/horus-event-closing/spreadsheet/inspect`, {
+          method: 'POST',
+          headers: authHeaders(),
+          body: fd,
+        });
+        if (!res.ok) {
+          const b = await res.json().catch(() => ({}));
+          toast.error(b?.detail || 'Erro ao inspecionar planilha.');
+          return;
+        }
+        const data = await res.json();
+        setInspectData(data);
+        setSheetName(data.active_sheet || '');
+        if (!customSheet && data.detected_payment_sheet) {
+          setPaymentSheetName(data.detected_payment_sheet);
+        }
+        // Só sobrescreve o mapeamento se nenhum template salvo estiver selecionado
+        if (!selectedTemplateId) {
+          setColMapping((prev) => ({ ...prev, ...(data.suggested_mapping || {}) }));
+        }
+        if (data.detected_payments?.length) {
+          applyDetectedPayments(data.detected_payments, eventBaseDate);
+        }
+        toast.success(`Planilha carregada: ${data.total_rows} linha(s) na aba "${data.active_sheet}".`);
+      }
+    );
+  };
+
+  const handleApplyTemplate = (tplIdStr: string) => {
+    setSelectedTemplateId(tplIdStr);
+    const tpl = templates.find((t) => String(t.id) === tplIdStr);
+    if (!tpl) return;
+    if (tpl.mode === 'INDIVIDUAL_COUPONS') {
+      setSourceType('SPREADSHEET_INDIVIDUAL');
+    } else {
+      setSourceType('SPREADSHEET_CONSOLIDATED');
+    }
+    if (tpl.sheet_name) setSheetName(tpl.sheet_name);
+    if (tpl.payment_sheet_name) setPaymentSheetName(tpl.payment_sheet_name);
+    if (tpl.header_row) setHeaderRow(tpl.header_row);
+    if (tpl.column_mapping) setColMapping((prev) => ({ ...prev, ...tpl.column_mapping }));
+    if (tpl.payment_mapping && Object.keys(tpl.payment_mapping).length > 0) {
+      setPaymentMethodMap((prev) => ({ ...prev, ...tpl.payment_mapping }));
+    }
+    if (tpl.default_pdve_code) setSelectedPdveCode(tpl.default_pdve_code);
+    toast.success(`Modelo "${tpl.name}" aplicado!`);
+  };
+
+  const handleSaveTemplate = async () => {
+    if (!newTemplateName.trim()) {
+      toast.error('Informe um nome para salvar o modelo.');
+      return;
+    }
+    setSavingTemplate(true);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/templates`, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newTemplateName.trim(),
+          mode: sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL_COUPONS' : 'CONSOLIDATED',
+          sheet_name: sheetName || null,
+          payment_sheet_name: paymentSheetName || null,
+          header_row: headerRow,
+          column_mapping: colMapping,
+          payment_mapping: paymentMethodMap,
+          default_pdve_code: selectedPdveCode,
+          default_customer_code: selectedCustomer?.cod_cli || null,
+        }),
+      });
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({}));
+        throw new Error(b?.detail || 'Erro ao salvar modelo.');
+      }
+      const created = await res.json();
+      toast.success(`Modelo "${created.name}" salvo para futuros fechamentos!`);
+      setNewTemplateName('');
+      setShowSaveTemplateBox(false);
+      await loadContext();
+      setSelectedTemplateId(String(created.id));
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao salvar modelo');
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  // ── Etapa 1 -> Etapa 2: Processar Origem e Cruzar no Horus ─────────────────
+
+  const handleLoadAndValidateSource = async () => {
+    if (sourceType === 'CRONUZ_POS') {
+      if (!selectedSessionId) {
+        toast.error('Selecione uma sessão do PDV Cronuz.');
+        return;
+      }
+      await runWithProgress(
+        [
+          { pct: 20, label: 'Etapa 1/3: Carregando vendas da sessão no PDV Cronuz...' },
+          { pct: 55, label: 'Etapa 2/3: Cruzando ISBNs e preços de capa no Horus...' },
+          { pct: 85, label: 'Etapa 3/3: Conferindo saldo do local e divergências...' },
+        ],
+        async () => {
+          const qs = new URLSearchParams();
+          if (posDateFrom) qs.set('date_from', posDateFrom);
+          if (posDateTo) qs.set('date_to', posDateTo);
+          if (includeAlreadySent) qs.set('include_already_sent', 'true');
+          if (selectedPdv) {
+            qs.set('cod_empresa', String(selectedPdv.cod_empresa));
+            qs.set('cod_filial', String(selectedPdv.cod_filial));
+            if (selectedPdv.cod_local) qs.set('cod_local', String(selectedPdv.cod_local));
+            if (selectedPdv.valida_saldo) qs.set('valida_saldo', 'true');
+          }
+          const res = await fetch(`${API_URL}/horus-event-closing/pos-sessions/${selectedSessionId}/sales?${qs.toString()}`, {
+            headers: authHeaders(),
+          });
+          if (!res.ok) {
+            const b = await res.json().catch(() => ({}));
+            toast.error(b?.detail || 'Erro ao carregar vendas do PDV Cronuz.');
+            return;
+          }
+          const data = await res.json();
+          if (!eventTitle.trim() && data.session?.title) {
+            setEventTitle(`PDV Cronuz — ${data.session.title}`);
+          }
+          setItems(data.items || []);
+          setIndividualSales(data.sales || []);
+          setSplitMode('INDIVIDUAL');
+          if (data.detected_payments?.length) {
+            applyDetectedPayments(data.detected_payments, eventBaseDate);
+          }
+          setItemsDirty(false);
+          setStep(2);
+          if (data.skipped_already_sent_count > 0) {
+            toast.info(`${data.skipped_already_sent_count} venda(s) já enviada(s) anteriormente foram ocultadas por segurança.`);
+          }
+          toast.success(`${data.items?.length || 0} item(ns) de ${data.sales?.length || 0} venda(s) validado(s) no Horus!`);
+        }
+      );
+      return;
+    }
+
+    // Planilha Consolidada ou Individual
+    if (!uploadedFile) {
+      toast.error('Envie a planilha (.xlsx ou .csv) antes de continuar.');
+      return;
+    }
+    if (!colMapping.isbn || !colMapping.quantity || !colMapping.net_value) {
+      toast.error('Mapeie obrigatoriamente ISBN/EAN, Quantidade e Valor Vendido.');
+      return;
+    }
+    if (sourceType === 'SPREADSHEET_INDIVIDUAL' && !colMapping.coupon_ref) {
+      toast.error('No modo Cupons Individuais, mapeie a coluna de Nº/ID do Cupom.');
+      return;
+    }
+
+    await runWithProgress(
+      [
+        { pct: 20, label: 'Etapa 1/3: Lendo linhas e normalizando valores da planilha...' },
+        { pct: 60, label: 'Etapa 2/3: Cruzando ISBNs em lote no Horus (ITENS_ESTOQUE_GERAL)...' },
+        { pct: 88, label: 'Etapa 3/3: Apontando divergências de ISBN, preço e saldo...' },
+      ],
+      async () => {
+        const fd = new FormData();
+        fd.append('file', uploadedFile);
+        fd.append('mode', sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL_COUPONS' : 'CONSOLIDATED');
+        if (sheetName) fd.append('sheet_name', sheetName);
+        if (paymentSheetName) fd.append('payment_sheet_name', paymentSheetName);
+        fd.append('header_row', String(headerRow || 1));
+        fd.append('column_mapping_json', JSON.stringify(colMapping));
+        if (selectedPdv) {
+          fd.append('cod_empresa', String(selectedPdv.cod_empresa));
+          fd.append('cod_filial', String(selectedPdv.cod_filial));
+          if (selectedPdv.cod_local) fd.append('cod_local', String(selectedPdv.cod_local));
+          fd.append('valida_saldo', String(selectedPdv.valida_saldo));
+        }
+
+        const res = await fetch(`${API_URL}/horus-event-closing/spreadsheet/parse`, {
+          method: 'POST',
+          headers: authHeaders(),
+          body: fd,
+        });
+        if (!res.ok) {
+          const b = await res.json().catch(() => ({}));
+          toast.error(b?.detail || 'Erro ao processar planilha.');
+          return;
+        }
+        const data = await res.json();
+        setItems(data.items || []);
+        setIndividualSales(data.individual_sales || []);
+        setSplitMode(sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL' : 'AUTO_CAP');
+        if (data.detected_payments?.length) {
+          applyDetectedPayments(data.detected_payments, eventBaseDate);
+        }
+        setItemsDirty(false);
+        setStep(2);
+        toast.success(`Levantamento validado: ${data.summary?.valid_rows || 0} OK, ${data.summary?.errors_count || 0} divergência(s).`);
+      }
+    );
+  };
+
+  // ── Etapa 2: Edição Inline e Revalidação no Horus ──────────────────────────
+
+  const handleRevalidateItems = async (overridePdv?: HorusPDVConfig | null, overrideItems?: ValidatedItem[]) => {
+    const targetItems = overrideItems || items;
+    const pdv = overridePdv !== undefined ? overridePdv : selectedPdv;
+    if (targetItems.length === 0) return;
+
+    await runWithProgress(
+      [
+        { pct: 35, label: 'Etapa 1/2: Reconsultando ISBNs e preços de capa no Horus...' },
+        { pct: 80, label: 'Etapa 2/2: Atualizando saldos do local e recalculando divergências...' },
+      ],
+      async () => {
+        const res = await fetch(`${API_URL}/horus-event-closing/validate-items`, {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cod_empresa: pdv?.cod_empresa || null,
+            cod_filial: pdv?.cod_filial || null,
+            cod_local: pdv?.cod_local || null,
+            valida_saldo: pdv?.valida_saldo || false,
+            items: targetItems,
+          }),
+        });
+        if (!res.ok) {
+          const b = await res.json().catch(() => ({}));
+          toast.error(b?.detail || 'Erro ao revalidar itens no Horus.');
+          return;
+        }
+        const data = await res.json();
+        setItems(data.items || []);
+        setItemsDirty(false);
+        toast.success(`Revalidação concluída: ${data.summary?.errors_count || 0} erro(s), ${data.summary?.warnings_count || 0} alerta(s).`);
+      }
+    );
+  };
+
+  const updateItemField = (rowId: string, field: 'isbn' | 'quantity' | 'net_total', val: any) => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.row_id !== rowId) return it;
+        const next = { ...it, [field]: val };
+        if (field === 'quantity' || field === 'net_total') {
+          const q = Number(next.quantity || 0);
+          const nt = Number(next.net_total || 0);
+          next.unit_net = q > 0 ? Number((nt / q).toFixed(4)) : 0;
+        }
+        return next;
+      })
+    );
+    setItemsDirty(true);
+  };
+
+  const removeItemRow = (rowId: string) => {
+    setItems((prev) => prev.filter((it) => it.row_id !== rowId));
+  };
+
+  const removeAllErrorRows = () => {
+    const count = items.filter((i) => i.status === 'ERROR').length;
+    if (count === 0) return;
+    setItems((prev) => prev.filter((i) => i.status !== 'ERROR'));
+    toast.success(`${count} linha(s) com erro bloqueante removida(s).`);
+  };
+
+  const itemStats = useMemo(() => {
+    let errors = 0;
+    let warnings = 0;
+    let ok = 0;
+    let totalQty = 0;
+    let totalGross = 0;
+    let totalNet = 0;
+    for (const it of items) {
+      if (it.status === 'ERROR') errors += 1;
+      else if (it.status === 'WARNING') warnings += 1;
+      else ok += 1;
+      if (it.status !== 'ERROR') {
+        totalQty += Number(it.quantity || 0);
+        totalGross += Number(it.gross_total || 0);
+        totalNet += Number(it.net_total || 0);
+      }
+    }
+    return {
+      totalRows: items.length,
+      errors,
+      warnings,
+      ok,
+      totalQty,
+      totalGross: Number(totalGross.toFixed(2)),
+      totalNet: Number(totalNet.toFixed(2)),
+    };
+  }, [items]);
+
+  const filteredItems = useMemo(() => {
+    const q = itemSearch.trim().toLowerCase();
+    return items.filter((it) => {
+      if (itemFilter !== 'ALL' && it.status !== itemFilter) return false;
+      if (q) {
+        return (
+          it.isbn.toLowerCase().includes(q) ||
+          (it.description || '').toLowerCase().includes(q) ||
+          (it.coupon_ref || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [items, itemFilter, itemSearch]);
+
+  // ── Etapa 3: PDV, Cliente, Rateio Financeiro ───────────────────────────────
+
+  const handleSelectPdv = (pdveCode: number) => {
+    setSelectedPdveCode(pdveCode);
+    const pdv = pdvs.find((p) => p.cod_pdve === pdveCode);
+    if (pdv) {
+      setSelectedCustomer({
+        cod_cli: pdv.default_cod_cli || 1,
+        nom_cli: pdv.default_nom_cli || 'CONSUMIDORES DIVERSOS',
+      });
+      if (items.length > 0) {
+        handleRevalidateItems(pdv);
+      }
+    }
+  };
+
+  const handleQuickCreateCustomer = async () => {
+    if (quickCliName.trim().length < 3) {
+      toast.error('Informe o nome do cliente (mín. 3 caracteres).');
+      return;
+    }
+    setCreatingQuickCli(true);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/customers/quick-create`, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nom_cli: quickCliName.trim(),
+          cpf: quickCliCpf.trim() || null,
+          email: quickCliEmail.trim() || null,
+        }),
+      });
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({}));
+        throw new Error(b?.detail || 'Erro ao cadastrar cliente.');
+      }
+      const created: HorusCustomer = await res.json();
+      setSelectedCustomer(created);
+      setShowQuickCustomerModal(false);
+      setQuickCliName('');
+      setQuickCliCpf('');
+      setQuickCliEmail('');
+      toast.success(`Cliente ${created.cod_cli} - ${created.nom_cli} criado no Horus!`);
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao criar cliente');
+    } finally {
+      setCreatingQuickCli(false);
+    }
+  };
+
+  const paymentsSummaryTotal = useMemo(
+    () => Number(paymentsSummary.reduce((acc, p) => acc + Number(p.amount || 0), 0).toFixed(2)),
+    [paymentsSummary]
+  );
+
+  const financialDiff = useMemo(
+    () => Number((itemStats.totalNet - paymentsSummaryTotal).toFixed(2)),
+    [itemStats.totalNet, paymentsSummaryTotal]
+  );
+
+  const addPaymentSummaryRow = () => {
+    const defM = pdvPaymentMethods[0];
+    const remaining = Math.max(0, Number((itemStats.totalNet - paymentsSummaryTotal).toFixed(2)));
+    setPaymentsSummary((prev) => [
+      ...prev,
+      {
+        id: `pay-${Date.now()}`,
+        cod_forma: defM?.cod_forma || 2,
+        nom_forma: defM?.nom_forma || 'C CREDITO',
+        amount: remaining,
+        installments: 1,
+        first_due_days: defM?.canonical === 'CREDITO' ? 30 : 0,
+        interval_days: 30,
+        base_date: eventBaseDate,
+      },
+    ]);
+  };
+
+  const handlePlanCoupons = async () => {
+    if (!selectedPdv || !selectedPdv.ready) {
+      toast.error('Selecione uma parametrização de PDV válida no Horus.');
+      return;
+    }
+    if (!selectedCustomer) {
+      toast.error('Selecione o cliente do Horus para vincular às vendas.');
+      return;
+    }
+    if (itemStats.errors > 0) {
+      toast.error(`Corrija ou remova as ${itemStats.errors} divergência(s) bloqueante(s) na Etapa 2 antes de planejar.`);
+      return;
+    }
+    if (splitMode !== 'INDIVIDUAL') {
+      if (paymentsSummary.length === 0) {
+        toast.error('Informe ao menos uma forma de pagamento para o fechamento.');
+        return;
+      }
+      if (Math.abs(financialDiff) > 0.01) {
+        toast.error(`O total das formas de pagamento (${fmtBRL(paymentsSummaryTotal)}) precisa bater com o total dos itens (${fmtBRL(itemStats.totalNet)}).`);
+        return;
+      }
+    }
+
+    await runWithProgress(
+      [
+        { pct: 35, label: 'Etapa 1/2: Calculando divisão de cupons respeitando teto máximo...' },
+        { pct: 80, label: 'Etapa 2/2: Rateando formas de pagamento e vencimentos pela data da venda...' },
+      ],
+      async () => {
+        const payNames: Record<number, string> = {};
+        paymentMethods.forEach((m) => {
+          payNames[m.cod_forma] = m.nom_forma;
+        });
+        const res = await fetch(`${API_URL}/horus-event-closing/plan-coupons`, {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source_type: sourceType,
+            split_mode: splitMode,
+            max_coupon_amount: maxCouponAmount,
+            requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
+            event_base_date: eventBaseDate,
+            items,
+            payments_summary: paymentsSummary,
+            individual_sales: individualSales,
+            payment_method_map: paymentMethodMap,
+            payment_method_names: payNames,
+            credit_first_due_days: creditFirstDueDays,
+            credit_interval_days: creditIntervalDays,
+          }),
+        });
+        if (!res.ok) {
+          const b = await res.json().catch(() => ({}));
+          toast.error(b?.detail || 'Erro ao gerar prévia dos cupons.');
+          return;
+        }
+        const data = await res.json();
+        setPlannedCoupons(data.coupons || []);
+        setExpandedCouponSeq(data.coupons?.[0]?.coupon_seq || 1);
+        setCommitResult(null);
+        setStep(4);
+        toast.success(`${data.coupons_count} cupom(ns) planejado(s) com batimento exato!`);
+      }
+    );
+  };
+
+  // ── Etapa 4: Ajuste Manual de Pagamentos por Cupom & Envio ao Horus ────────
+
+  const updateCouponPayment = (
+    couponSeq: number,
+    payIdx: number,
+    field: 'cod_forma' | 'amount' | 'due_date',
+    val: any
+  ) => {
+    setPlannedCoupons((prev) =>
+      prev.map((c) => {
+        if (c.coupon_seq !== couponSeq) return c;
+        const nextPays = c.payments.map((p, idx) => {
+          if (idx !== payIdx) return p;
+          if (field === 'cod_forma') {
+            const m = paymentMethods.find((x) => x.cod_forma === Number(val));
+            return { ...p, cod_forma: Number(val), nom_forma: m?.nom_forma || p.nom_forma };
+          }
+          return { ...p, [field]: val };
+        });
+        const pTotal = Number(nextPays.reduce((acc, p) => acc + Number(p.amount || 0), 0).toFixed(2));
+        return { ...c, payments: nextPays, payments_total: pTotal };
+      })
+    );
+  };
+
+  const addCouponPaymentLine = (couponSeq: number) => {
+    const defM = pdvPaymentMethods[0];
+    setPlannedCoupons((prev) =>
+      prev.map((c) => {
+        if (c.coupon_seq !== couponSeq) return c;
+        const diff = Math.max(0, Number((c.total_net - c.payments_total).toFixed(2)));
+        const nextPays = [
+          ...c.payments,
+          {
+            cod_forma: defM?.cod_forma || 2,
+            nom_forma: defM?.nom_forma || 'C CREDITO',
+            installment: 1,
+            installments_total: 1,
+            due_date: c.sale_date || eventBaseDate,
+            amount: diff,
+          },
+        ];
+        const pTotal = Number(nextPays.reduce((acc, p) => acc + Number(p.amount || 0), 0).toFixed(2));
+        return { ...c, payments: nextPays, payments_total: pTotal };
+      })
+    );
+  };
+
+  const removeCouponPaymentLine = (couponSeq: number, payIdx: number) => {
+    setPlannedCoupons((prev) =>
+      prev.map((c) => {
+        if (c.coupon_seq !== couponSeq) return c;
+        const nextPays = c.payments.filter((_, idx) => idx !== payIdx);
+        const pTotal = Number(nextPays.reduce((acc, p) => acc + Number(p.amount || 0), 0).toFixed(2));
+        return { ...c, payments: nextPays, payments_total: pTotal };
+      })
+    );
+  };
+
+  const handleCommitToHorus = async (onlyFirstAsTest = false) => {
+    if (!selectedPdv || !selectedCustomer) return;
+    const targetCoupons = onlyFirstAsTest ? plannedCoupons.slice(0, 1) : plannedCoupons;
+    if (targetCoupons.length === 0) return;
+
+    // Checa batimento de cada cupom
+    for (const c of targetCoupons) {
+      if (Math.abs(c.total_net - c.payments_total) > 0.01) {
+        toast.error(`Cupom #${c.coupon_seq} tem diferença financeira (${fmtBRL(c.total_net - c.payments_total)}). Ajuste antes de enviar.`);
+        return;
+      }
+      if (c.total_net > maxCouponAmount) {
+        toast.error(`Cupom #${c.coupon_seq} ultrapassa o teto de ${fmtBRL(maxCouponAmount)}.`);
+        return;
+      }
+    }
+
+    const confirmMsg = onlyFirstAsTest
+      ? `Enviar APENAS o Cupom #1 (${fmtBRL(targetCoupons[0].total_net)}) como VENDA TESTE pré-salva no PDV "${selectedPdv.nom_pdve}" (Caixa ${selectedPdv.num_caixa})?`
+      : `Confirmar pré-salvamento de ${targetCoupons.length} cupom(ns) totalizando ${fmtBRL(targetCoupons.reduce((a, b) => a + b.total_net, 0))} no PDV "${selectedPdv.nom_pdve}" (Caixa ${selectedPdv.num_caixa})?`;
+
+    if (!window.confirm(confirmMsg)) return;
+
+    setCommitting(true);
+    try {
+      await runWithProgress(
+        [
+          { pct: 20, label: 'Etapa 1/4: Reservando códigos sequenciais (COD_SERIE) no Horus...' },
+          { pct: 45, label: 'Etapa 2/4: Gravando cabeçalhos NF_SERIE (PDVNOV)...' },
+          { pct: 70, label: 'Etapa 3/4: Gravando itens (NF_SERIE_ITENS) e tributos IBPT...' },
+          { pct: 90, label: 'Etapa 4/4: Gravando financeiro e vencimentos (NF_SERIE_LANCTOS)...' },
+        ],
+        async () => {
+          const res = await fetch(`${API_URL}/horus-event-closing/commit`, {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: eventTitle.trim() || `Fechamento Evento ${fmtDateBR(eventBaseDate)}`,
+              source_type: sourceType,
+              source_reference:
+                sourceType === 'CRONUZ_POS'
+                  ? `Sessão PDV #${selectedSessionId}`
+                  : uploadedFile?.name || null,
+              pos_session_id: sourceType === 'CRONUZ_POS' && selectedSessionId ? Number(selectedSessionId) : null,
+              template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
+              event_base_date: eventBaseDate,
+              cod_empresa: selectedPdv.cod_empresa,
+              cod_filial: selectedPdv.cod_filial,
+              cod_pdve: selectedPdv.cod_pdve,
+              nom_pdve: selectedPdv.nom_pdve,
+              cod_pdv: selectedPdv.cod_pdv,
+              nf_serieparam: selectedPdv.nf_serieparam,
+              cod_local: selectedPdv.cod_local,
+              nro_caixa: selectedPdv.num_caixa,
+              tpo_nf: selectedPdv.tpo_conf || 'NFCe',
+              cod_natureza: selectedPdv.cod_natureza || '5.102',
+              cod_cli: selectedCustomer.cod_cli,
+              nom_cli: selectedCustomer.nom_cli,
+              max_coupon_amount: maxCouponAmount,
+              split_mode: splitMode,
+              requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
+              coupons: targetCoupons,
+              is_test_coupon: onlyFirstAsTest,
+            }),
+          });
+          if (!res.ok) {
+            const b = await res.json().catch(() => ({}));
+            throw new Error(b?.detail || 'Erro ao gravar cupons no Horus.');
+          }
+          const data = await res.json();
+          setCommitResult(data);
+          if (data.sent_err === 0) {
+            toast.success(`${data.sent_ok} cupom(ns) pré-salvo(s) no PDV do Horus com sucesso!`);
+          } else {
+            toast.warning(`${data.sent_ok} enviado(s), ${data.sent_err} com erro. Verifique os detalhes.`);
+          }
+        }
+      );
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao gravar no Horus');
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const resetWizard = () => {
+    setStep(1);
+    setItems([]);
+    setIndividualSales([]);
+    setPlannedCoupons([]);
+    setCommitResult(null);
+    setPaymentsSummary([]);
+    setUploadedFile(null);
+    setInspectData(null);
+    setEventTitle('');
+  };
+
+  // ── Renderização ───────────────────────────────────────────────────────────
+
+  if (loadingContext) {
+    return (
+      <div className="p-6 flex flex-col items-center justify-center min-h-[60vh] gap-3">
+        <Loader2 className="w-8 h-8 animate-spin text-emerald-600" />
+        <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+          Conectando ao Horus Direct e carregando parametrizações de PDV das filiais...
+        </p>
+      </div>
+    );
+  }
+
+  if (contextError) {
+    return (
+      <div className="p-4 md:p-6 max-w-3xl mx-auto">
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 p-6 space-y-3">
+          <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300">
+            <XCircle className="w-5 h-5" />
+            <h2 className="text-base font-bold">Não foi possível abrir o Fechamento de Eventos</h2>
+          </div>
+          <p className="text-sm text-rose-700/90 dark:text-rose-300/90">{contextError}</p>
+          <button
+            type="button"
+            onClick={loadContext}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Tentar novamente
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-3 sm:p-5 md:p-6 max-w-[1440px] mx-auto space-y-5">
+      {/* Header Principal */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="p-2 rounded-xl bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">
+              <Ticket className="w-5 h-5" />
+            </div>
+            <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+              Fechamento de Eventos — PDV Horus Direct
+            </h1>
+            <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+              NFC-e / PDVNOV
+            </span>
+          </div>
+          <p className="text-[13px] text-slate-600 dark:text-slate-400 mt-1">
+            Importe vendas de eventos (PDV Cronuz ou planilha terceirizada), valide divergências, rateie o financeiro pela data da venda e pré-salve direto no PDV do Horus.
+          </p>
+        </div>
+
+        {/* Seletor de Aba: Novo Fechamento vs Histórico */}
+        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setMainTab('wizard')}
+            className={`px-3.5 py-2 rounded-lg text-[13px] font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+              mainTab === 'wizard'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            Novo Fechamento
+          </button>
+          <button
+            type="button"
+            onClick={() => setMainTab('history')}
+            className={`px-3.5 py-2 rounded-lg text-[13px] font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+              mainTab === 'history'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            Histórico & Status Horus
+          </button>
+        </div>
+      </div>
+
+      {/* Barra de Progresso Real por Etapa */}
+      {progressActive && (
+        <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/80 dark:bg-emerald-950/40 p-4 space-y-2 shadow-sm">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200 text-[13px] font-semibold">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+              <span>{progressLabel}</span>
+            </div>
+            <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 font-mono">
+              {progressPercent}%
+            </span>
+          </div>
+          <div className="w-full h-2.5 rounded-full bg-emerald-200/70 dark:bg-emerald-900/60 overflow-hidden">
+            <div
+              className="h-full bg-emerald-600 rounded-full transition-all duration-300"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {mainTab === 'wizard' ? (
+        <div className="space-y-5">
+          {/* Stepper Horizontal */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+            {[
+              { n: 1, title: '1. Origem das Vendas', sub: 'PDV Cronuz ou Planilha' },
+              { n: 2, title: '2. Conferência & Divergências', sub: 'ISBN, Capa, Saldo e Ajustes' },
+              { n: 3, title: '3. PDV Horus & Rateio', sub: 'Caixa, Cliente, Teto e Pagto' },
+              { n: 4, title: '4. Prévia & Gravação', sub: 'Pré-Salvar no Horus (PDVNOV)' },
+            ].map((st) => {
+              const isCurrent = step === st.n;
+              const isDone = step > st.n;
+              const canJump = st.n < step || (st.n === 2 && items.length > 0) || (st.n === 3 && items.length > 0) || (st.n === 4 && plannedCoupons.length > 0);
+              return (
+                <button
+                  key={st.n}
+                  type="button"
+                  disabled={!canJump && !isCurrent}
+                  onClick={() => canJump && setStep(st.n as 1 | 2 | 3 | 4)}
+                  className={`text-left rounded-2xl border p-3 sm:p-3.5 transition-all ${
+                    isCurrent
+                      ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 shadow-sm'
+                      : isDone
+                      ? 'border-emerald-200 dark:border-emerald-900/70 bg-white dark:bg-slate-900 cursor-pointer hover:border-emerald-400'
+                      : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 opacity-65'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-[13px] font-bold ${isCurrent ? 'text-emerald-800 dark:text-emerald-300' : 'text-slate-800 dark:text-slate-200'}`}>
+                      {st.title}
+                    </span>
+                    {isDone && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{st.sub}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* ================= ETAPA 1: ORIGEM ================= */}
+          {step === 1 && (
+            <div className="space-y-5">
+              {/* Seleção da Origem */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {[
+                  {
+                    id: 'SPREADSHEET_CONSOLIDATED' as const,
+                    icon: FileSpreadsheet,
+                    title: 'Planilha Consolidada (Evento)',
+                    desc: 'Relatório Excel/CSV de sistema terceirizado (ex: Feira POA) com resumo de itens + formas de pagamento para rateio.',
+                  },
+                  {
+                    id: 'SPREADSHEET_INDIVIDUAL' as const,
+                    icon: Layers,
+                    title: 'Planilha de Cupons Individuais',
+                    desc: 'Planilha contendo coluna de Nº do Cupom, Data da Venda e Forma de Pagamento para gerar cupons 1 a 1.',
+                  },
+                  {
+                    id: 'CRONUZ_POS' as const,
+                    icon: MonitorSmartphone,
+                    title: 'PDV do Cronuz (Sessão)',
+                    desc: 'Importa direto as vendas registradas no PDV Cronuz com todas as formas, splits, parcelas e datas exatas.',
+                  },
+                ].map((opt) => {
+                  const Icon = opt.icon;
+                  const active = sourceType === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSourceType(opt.id)}
+                      className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+                        active
+                          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <div className={`p-2 rounded-xl ${active ? 'bg-emerald-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
+                          <Icon className="w-5 h-5" />
+                        </div>
+                        <span className="text-sm font-bold text-slate-900 dark:text-white">{opt.title}</span>
+                      </div>
+                      <p className="text-[13px] text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">
+                        {opt.desc}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Identificação do Fechamento */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Nome / Identificação do Evento
+                    </label>
+                    <input
+                      type="text"
+                      value={eventTitle}
+                      onChange={(e) => setEventTitle(e.target.value)}
+                      placeholder="Ex: Feira do Livro POA — 30/10 a 15/11"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Data Base da Venda no Evento
+                    </label>
+                    <input
+                      type="date"
+                      value={eventBaseDate}
+                      onChange={(e) => setEventBaseDate(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </div>
+
+                {/* Origem: PDV Cronuz */}
+                {sourceType === 'CRONUZ_POS' ? (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                      <div className="md:col-span-2">
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Sessão / Evento do PDV Cronuz *
+                        </label>
+                        <select
+                          value={selectedSessionId}
+                          onChange={(e) => setSelectedSessionId(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white"
+                        >
+                          <option value="">Selecione uma sessão do PDV...</option>
+                          {posSessions.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              #{s.id} — {s.title} ({s.total_sales_count} vendas • {fmtBRL(s.total_sales_amount)}) [{s.status}]
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Data Inicial (Opcional)
+                        </label>
+                        <input
+                          type="date"
+                          value={posDateFrom}
+                          onChange={(e) => setPosDateFrom(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Data Final (Opcional)
+                        </label>
+                        <input
+                          type="date"
+                          value={posDateTo}
+                          onChange={(e) => setPosDateTo(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-[13px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeAlreadySent}
+                        onChange={(e) => setIncludeAlreadySent(e.target.checked)}
+                        className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      Incluir vendas já enviadas anteriormente ao Horus (desmarcado = proteção anti-duplicidade)
+                    </label>
+                  </div>
+                ) : (
+                  /* Origem: Planilha Excel / CSV */
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Modelo de Mapeamento Salvo (Opcional)
+                        </label>
+                        <select
+                          value={selectedTemplateId}
+                          onChange={(e) => handleApplyTemplate(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                        >
+                          <option value="">Detecção automática (novo modelo)</option>
+                          {templates.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name} ({t.mode === 'INDIVIDUAL_COUPONS' ? 'Cupons Individuais' : 'Consolidado'})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept=".xlsx,.xlsm,.xls,.csv"
+                          onChange={(e) => handleFileSelected(e.target.files?.[0] || null)}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="w-full px-4 py-2.5 rounded-xl border-2 border-dashed border-emerald-400 dark:border-emerald-700 bg-emerald-50/50 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300 text-[13px] font-semibold inline-flex items-center justify-center gap-2 hover:bg-emerald-100/60 transition-colors cursor-pointer"
+                        >
+                          <Upload className="w-4 h-4" />
+                          {uploadedFile
+                            ? `Arquivo: ${uploadedFile.name} (${(uploadedFile.size / 1024).toFixed(0)} KB)`
+                            : 'Selecionar Planilha (.xlsx ou .csv — máx. 10 MB)'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Mapeamento de Colunas após inspeção */}
+                    {inspectData && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            Mapeamento de Colunas — Vínculo Obrigatório por ISBN
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setShowSaveTemplateBox((v) => !v)}
+                            className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                          >
+                            <Save className="w-4 h-4" />
+                            Salvar como modelo padrão
+                          </button>
+                        </div>
+
+                        {showSaveTemplateBox && (
+                          <div className="flex flex-col sm:flex-row gap-2 p-3 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900">
+                            <input
+                              type="text"
+                              value={newTemplateName}
+                              onChange={(e) => setNewTemplateName(e.target.value)}
+                              placeholder="Nome do modelo (ex: Feira POA - Terceirizado)"
+                              className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-[13px] bg-white dark:bg-slate-950"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingTemplate}
+                              onClick={handleSaveTemplate}
+                              className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-[13px] font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              {savingTemplate ? 'Salvando...' : 'Salvar Modelo'}
+                            </button>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Aba de Itens
+                            </label>
+                            <select
+                              value={sheetName}
+                              onChange={(e) => {
+                                setSheetName(e.target.value);
+                                if (uploadedFile) handleFileSelected(uploadedFile, e.target.value, headerRow);
+                              }}
+                              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                            >
+                              {(inspectData.sheet_names || []).map((sn: string) => (
+                                <option key={sn} value={sn}>{sn}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Aba de Pagamentos (Opcional)
+                            </label>
+                            <select
+                              value={paymentSheetName}
+                              onChange={(e) => setPaymentSheetName(e.target.value)}
+                              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                            >
+                              <option value="">Nenhuma (informar manualmente)</option>
+                              {(inspectData.sheet_names || []).map((sn: string) => (
+                                <option key={sn} value={sn}>{sn}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Linha do Cabeçalho
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={30}
+                              value={headerRow}
+                              onChange={(e) => {
+                                const v = Math.max(1, Number(e.target.value) || 1);
+                                setHeaderRow(v);
+                                if (uploadedFile) handleFileSelected(uploadedFile, sheetName, v);
+                              }}
+                              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                          {[
+                            { key: 'isbn', label: 'ISBN / EAN (Obrigatório) *' },
+                            { key: 'quantity', label: 'Quantidade Vendida *' },
+                            { key: 'net_value', label: 'Valor Líquido Vendido *' },
+                            { key: 'gross_value', label: 'Valor Bruto / Capa (Opc.)' },
+                            { key: 'description', label: 'Descrição / Título (Opc.)' },
+                            { key: 'returned_qty', label: 'Qtd. Devolvida (Opc.)' },
+                            ...(sourceType === 'SPREADSHEET_INDIVIDUAL'
+                              ? [
+                                  { key: 'coupon_ref', label: 'Nº / ID do Cupom *' },
+                                  { key: 'sale_date', label: 'Data da Venda' },
+                                  { key: 'payment_method', label: 'Forma de Pagamento' },
+                                  { key: 'installments', label: 'Parcelas (Nx)' },
+                                ]
+                              : []),
+                          ].map((f) => (
+                            <div key={f.key}>
+                              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                                {f.label}
+                              </label>
+                              <select
+                                value={colMapping[f.key] || ''}
+                                onChange={(e) => setColMapping((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                              >
+                                <option value="">— Não mapeado —</option>
+                                {(inspectData.headers || []).map((h: string) => (
+                                  <option key={h} value={h}>{h}</option>
+                                ))}
+                              </select>
+                            </div>
+                          ))}
+
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Tipo do Valor Vendido
+                            </label>
+                            <select
+                              value={colMapping.net_value_type || 'TOTAL'}
+                              onChange={(e) => setColMapping((prev) => ({ ...prev, net_value_type: e.target.value }))}
+                              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                            >
+                              <option value="TOTAL">Valor Total da Linha (Qtd × Unit.)</option>
+                              <option value="UNIT">Valor Unitário</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {/* Preview rápido das 5 primeiras linhas */}
+                        {inspectData.preview_rows?.length > 0 && (
+                          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                            <table className="w-full text-left border-collapse">
+                              <thead className="bg-slate-100 dark:bg-slate-800">
+                                <tr>
+                                  {(inspectData.headers || []).slice(0, 8).map((h: string) => (
+                                    <th key={h} className="px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                      {h}
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                {inspectData.preview_rows.slice(0, 5).map((r: any, idx: number) => (
+                                  <tr key={idx}>
+                                    {(inspectData.headers || []).slice(0, 8).map((h: string) => (
+                                      <td key={h} className="px-3 py-1.5 text-[13px] text-slate-700 dark:text-slate-300 whitespace-nowrap max-w-[220px] truncate">
+                                        {r[h]}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="button"
+                    disabled={progressActive}
+                    onClick={handleLoadAndValidateSource}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    Carregar e Validar no Horus
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================= ETAPA 2: CONFERÊNCIA & DIVERGÊNCIAS ================= */}
+          {step === 2 && (
+            <div className="space-y-4">
+              {/* KPIs de Conferência */}
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
+                  <p className="text-xs font-semibold text-slate-500">Total de Linhas</p>
+                  <p className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">{itemStats.totalRows}</p>
+                </div>
+                <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/60 dark:bg-rose-950/20 p-3.5">
+                  <p className="text-xs font-semibold text-rose-700 dark:text-rose-300">Divergências (Erros)</p>
+                  <p className="text-lg font-bold text-rose-700 dark:text-rose-300 mt-0.5">{itemStats.errors}</p>
+                </div>
+                <div className="rounded-2xl border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/20 p-3.5">
+                  <p className="text-xs font-semibold text-amber-700 dark:text-amber-300">Alertas Informativos</p>
+                  <p className="text-lg font-bold text-amber-700 dark:text-amber-300 mt-0.5">{itemStats.warnings}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
+                  <p className="text-xs font-semibold text-slate-500">Exemplares Válidos</p>
+                  <p className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">{itemStats.totalQty}</p>
+                </div>
+                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/20 p-3.5 col-span-2 lg:col-span-1">
+                  <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">Total Líquido Válido</p>
+                  <p className="text-lg font-bold text-emerald-800 dark:text-emerald-300 mt-0.5">{fmtBRL(itemStats.totalNet)}</p>
+                </div>
+              </div>
+
+              {/* Barra de Filtros e Ações de Correção */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      { id: 'ALL' as const, label: `Todos (${itemStats.totalRows})` },
+                      { id: 'ERROR' as const, label: `Erros (${itemStats.errors})` },
+                      { id: 'WARNING' as const, label: `Alertas (${itemStats.warnings})` },
+                      { id: 'OK' as const, label: `OK (${itemStats.ok})` },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setItemFilter(tab.id)}
+                        className={`px-3 py-1.5 rounded-lg text-[13px] font-semibold transition-colors cursor-pointer ${
+                          itemFilter === tab.id
+                            ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={itemSearch}
+                        onChange={(e) => setItemSearch(e.target.value)}
+                        placeholder="Filtrar ISBN ou título..."
+                        className="pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] w-56"
+                      />
+                    </div>
+                    {itemStats.errors > 0 && (
+                      <button
+                        type="button"
+                        onClick={removeAllErrorRows}
+                        className="px-3 py-1.5 rounded-lg bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300 text-[13px] font-semibold hover:bg-rose-200 cursor-pointer"
+                      >
+                        Remover linhas com erro
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={progressActive}
+                      onClick={() => handleRevalidateItems()}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[13px] font-semibold cursor-pointer ${
+                        itemsDirty
+                          ? 'bg-amber-500 text-white hover:bg-amber-600'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200'
+                      }`}
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      {itemsDirty ? 'Revalidar Alterações no Horus' : 'Revalidar Horus'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tabela Editável Estilo Planilha */}
+                <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700">
+                      <tr>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300">Status</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300">ISBN (Editável)</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300">Título / Cód. Horus</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Qtd</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Capa Horus</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Valor Líq. Total</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Unit. Líq.</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Saldo Local</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300">Divergências</th>
+                        <th className="px-3 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 text-center">Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {filteredItems.map((it) => (
+                        <tr
+                          key={it.row_id}
+                          className={
+                            it.status === 'ERROR'
+                              ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                              : it.status === 'WARNING'
+                              ? 'bg-amber-50/40 dark:bg-amber-950/10'
+                              : 'bg-white dark:bg-slate-900'
+                          }
+                        >
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {it.status === 'ERROR' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-700">
+                                <XCircle className="w-3.5 h-3.5" /> Erro
+                              </span>
+                            ) : it.status === 'WARNING' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                                <AlertTriangle className="w-3.5 h-3.5" /> Alerta
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-700">
+                                <CheckCircle2 className="w-3.5 h-3.5" /> OK
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              value={it.isbn}
+                              onChange={(e) => updateItemField(it.row_id, 'isbn', e.target.value)}
+                              className="w-36 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[13px]"
+                            />
+                          </td>
+                          <td className="px-3 py-2 max-w-[260px]">
+                            <p className="text-[13px] font-semibold text-slate-900 dark:text-white truncate">
+                              {it.description || it.source_description || '—'}
+                            </p>
+                            <p className="text-xs text-slate-500 font-mono">
+                              {it.cod_item ? `Cód. Horus: ${it.cod_item}` : 'Sem vínculo no Horus'}
+                              {it.coupon_ref ? ` • Ref: ${it.coupon_ref}` : ''}
+                            </p>
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <input
+                              type="number"
+                              min={0}
+                              value={it.quantity}
+                              onChange={(e) => updateItemField(it.row_id, 'quantity', Math.max(0, Number(e.target.value) || 0))}
+                              className="w-16 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-right font-mono text-[13px]"
+                            />
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[13px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {fmtBRL(it.horus_cover_price)}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <CurrencyInput
+                              value={it.net_total}
+                              onChangeValue={(v) => updateItemField(it.row_id, 'net_total', v)}
+                              prefixStr="R$ "
+                              className="w-28 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-right font-mono text-[13px]"
+                            />
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[13px] text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                            {fmtBRL(it.unit_net)}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-[13px] whitespace-nowrap">
+                            <span className={it.saldo_local < it.quantity ? 'text-amber-700 font-bold' : 'text-slate-700 dark:text-slate-300'}>
+                              {it.saldo_local}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 max-w-[280px]">
+                            {it.divergences.length === 0 ? (
+                              <span className="text-xs text-slate-400">—</span>
+                            ) : (
+                              <div className="space-y-1">
+                                {it.divergences.map((d, di) => (
+                                  <p
+                                    key={di}
+                                    className={`text-xs leading-snug ${
+                                      d.level === 'ERROR' ? 'text-rose-700 dark:text-rose-300 font-semibold' : 'text-amber-700 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    • {d.message}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => removeItemRow(it.row_id)}
+                              title="Remover linha"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Rodapé Etapa 2 */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setStep(1)}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    Voltar à Origem
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={itemStats.errors > 0 || items.length === 0 || itemsDirty}
+                    onClick={() => {
+                      if (paymentsSummary.length === 0 && splitMode !== 'INDIVIDUAL') {
+                        const defM = pdvPaymentMethods[0];
+                        setPaymentsSummary([
+                          {
+                            id: `pay-${Date.now()}`,
+                            cod_forma: defM?.cod_forma || 2,
+                            nom_forma: defM?.nom_forma || 'C CREDITO',
+                            amount: itemStats.totalNet,
+                            installments: 1,
+                            first_due_days: defM?.canonical === 'CREDITO' ? 30 : 0,
+                            interval_days: 30,
+                            base_date: eventBaseDate,
+                          },
+                        ]);
+                      }
+                      setStep(3);
+                    }}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    {itemsDirty
+                      ? 'Clique em Revalidar antes de avançar'
+                      : itemStats.errors > 0
+                      ? `Resolva ${itemStats.errors} erro(s) para avançar`
+                      : 'Avançar para PDV Horus & Rateio'}
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================= ETAPA 3: DESTINO HORUS & RATEIO ================= */}
+          {step === 3 && (
+            <div className="space-y-5">
+              {/* Card 1: Parametrização do PDV + Cliente do Horus */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-5">
+                <div className="flex items-center gap-2">
+                  <Building2 className="w-5 h-5 text-emerald-600" />
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    Destino no Horus ERP (Filtrado pelas Filiais do Seller)
+                  </h2>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  {/* Seletor de PDV */}
+                  <div className="space-y-2.5">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                      Configuração do Caixa / PDV (CONFIGURACAO_PDVE) *
+                    </label>
+                    <select
+                      value={selectedPdveCode ?? ''}
+                      onChange={(e) => handleSelectPdv(Number(e.target.value))}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-semibold"
+                    >
+                      <option value="">Selecione o PDV do Horus...</option>
+                      {pdvs.map((p) => (
+                        <option key={p.cod_pdve} value={p.cod_pdve}>
+                          {p.nom_pdve} — Emp {p.cod_empresa}/Fil {p.cod_filial} • Caixa {p.num_caixa} ({p.tpo_conf})
+                        </option>
+                      ))}
+                    </select>
+
+                    {selectedPdv && (
+                      <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 grid grid-cols-2 gap-2 text-xs">
+                        <div>
+                          <span className="text-slate-500">Filial:</span>{' '}
+                          <span className="font-bold text-slate-800 dark:text-slate-200">{selectedPdv.nom_filial}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Local Estoque:</span>{' '}
+                          <span className="font-bold text-slate-800 dark:text-slate-200">
+                            {selectedPdv.cod_local} — {selectedPdv.nom_local}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Série Fiscal:</span>{' '}
+                          <span className="font-bold text-slate-800 dark:text-slate-200">
+                            {selectedPdv.nf_serieparam} ({selectedPdv.desc_serieparam})
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">CFOP / Saldo:</span>{' '}
+                          <span className="font-bold text-slate-800 dark:text-slate-200">
+                            {selectedPdv.cod_natureza} • {selectedPdv.valida_saldo ? 'Exige Saldo' : 'Livre'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Seletor / Pesquisa de Cliente */}
+                  <div className="space-y-2.5 relative">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Cliente vinculado às Vendas no Horus *
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowQuickCustomerModal(true)}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        Novo Cliente (Modelo Cód. 1)
+                      </button>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={customerSearch}
+                        onFocus={() => setShowCustomerDropdown(true)}
+                        onChange={(e) => {
+                          setCustomerSearch(e.target.value);
+                          setShowCustomerDropdown(true);
+                        }}
+                        placeholder="Pesquisar cliente no Horus por nome, código ou CPF..."
+                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                      />
+                    </div>
+
+                    {showCustomerDropdown && (
+                      <div className="absolute z-30 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
+                        {searchingCustomers ? (
+                          <div className="p-3 text-center text-xs text-slate-500">Pesquisando no Horus...</div>
+                        ) : customerResults.length === 0 ? (
+                          <div className="p-3 text-center text-xs text-slate-500">Nenhum cliente encontrado.</div>
+                        ) : (
+                          customerResults.map((c) => (
+                            <button
+                              key={c.cod_cli}
+                              type="button"
+                              onClick={() => {
+                                setSelectedCustomer(c);
+                                setCustomerSearch('');
+                                setShowCustomerDropdown(false);
+                              }}
+                              className="w-full text-left px-3.5 py-2.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center justify-between gap-2 cursor-pointer"
+                            >
+                              <div>
+                                <p className="text-[13px] font-semibold text-slate-900 dark:text-white">
+                                  {c.cod_cli} — {c.nom_cli}
+                                </p>
+                                <p className="text-xs text-slate-500">
+                                  {c.cpf || c.cnpj || 'Sem CPF/CNPJ (Consumidor)'}
+                                </p>
+                              </div>
+                              {selectedCustomer?.cod_cli === c.cod_cli && (
+                                <Check className="w-4 h-4 text-emerald-600" />
+                              )}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+
+                    {selectedCustomer && (
+                      <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3 flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Cliente Selecionado</p>
+                          <p className="text-[13px] font-bold text-emerald-950 dark:text-emerald-200">
+                            {selectedCustomer.cod_cli} — {selectedCustomer.nom_cli}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCustomer({ cod_cli: 1, nom_cli: 'CONSUMIDORES DIVERSOS' })}
+                          className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 underline cursor-pointer"
+                        >
+                          Usar Cód. 1
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Card 2: Regras de Divisão de Cupons & Financeiro */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-5">
+                <div className="flex items-center gap-2">
+                  <CreditCard className="w-5 h-5 text-emerald-600" />
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    Divisão de Cupons (Teto R$ 10.000) & Rateio Financeiro
+                  </h2>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Estratégia de Geração
+                    </label>
+                    <select
+                      value={splitMode}
+                      onChange={(e) => setSplitMode(e.target.value as any)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-semibold"
+                    >
+                      <option value="AUTO_CAP">Automático (respeitar teto)</option>
+                      <option value="FIXED_COUNT">Quantidade Fixa de Vendas</option>
+                      {(sourceType === 'CRONUZ_POS' || sourceType === 'SPREADSHEET_INDIVIDUAL') && (
+                        <option value="INDIVIDUAL">Cupons Individuais (1 para 1)</option>
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Teto Máximo por Cupom
+                    </label>
+                    <CurrencyInput
+                      value={maxCouponAmount}
+                      onChangeValue={(v) => setMaxCouponAmount(v || 10000)}
+                      prefixStr="R$ "
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-mono font-bold"
+                    />
+                  </div>
+
+                  {splitMode === 'FIXED_COUNT' && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                        Quantas Vendas Gerar?
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={requestedCouponCount}
+                        onChange={(e) => setRequestedCouponCount(Math.max(1, Number(e.target.value) || 1))}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-mono font-bold"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Data Base da Venda (Evento)
+                    </label>
+                    <input
+                      type="date"
+                      value={eventBaseDate}
+                      onChange={(e) => {
+                        setEventBaseDate(e.target.value);
+                        setPaymentsSummary((prev) => prev.map((p) => ({ ...p, base_date: e.target.value })));
+                      }}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                    />
+                  </div>
+                </div>
+
+                {/* Financeiro Consolidado vs De-Para Individual */}
+                {splitMode === 'INDIVIDUAL' ? (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                          De-Para de Formas de Pagamento → Horus (Modo Individual)
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          À vista (Dinheiro/PIX/Débito) usa sempre a data real da venda. Crédito parcelado calcula +30/+60/+90d a partir da data da venda.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      {['CREDITO', 'DEBITO', 'DINHEIRO', 'PIX'].map((canon) => (
+                        <div key={canon}>
+                          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                            {canon} → Forma no Horus
+                          </label>
+                          <select
+                            value={paymentMethodMap[canon] || ''}
+                            onChange={(e) =>
+                              setPaymentMethodMap((prev) => ({ ...prev, [canon]: Number(e.target.value) }))
+                            }
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                          >
+                            {pdvPaymentMethods.map((m) => (
+                              <option key={m.cod_forma} value={m.cod_forma}>
+                                {m.cod_forma} — {m.nom_forma}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                          Crédito — 1º Vencimento (dias após venda)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={creditFirstDueDays}
+                          onChange={(e) => setCreditFirstDueDays(Math.max(0, Number(e.target.value) || 0))}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                          Crédito — Intervalo entre Parcelas (dias)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={creditIntervalDays}
+                          onChange={(e) => setCreditIntervalDays(Math.max(1, Number(e.target.value) || 30))}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                          Resumo Financeiro do Evento (Rateado entre os Cupons)
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Total dos Itens: <strong>{fmtBRL(itemStats.totalNet)}</strong> • Total Pagamentos:{' '}
+                          <strong>{fmtBRL(paymentsSummaryTotal)}</strong> •{' '}
+                          <span className={Math.abs(financialDiff) <= 0.01 ? 'text-emerald-600 font-bold' : 'text-rose-600 font-bold'}>
+                            Diferença: {fmtBRL(financialDiff)}
+                          </span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={addPaymentSummaryRow}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[13px] font-semibold cursor-pointer self-start"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Adicionar Forma
+                      </button>
+                    </div>
+
+                    <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                      <table className="w-full text-left border-collapse">
+                        <thead className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700">
+                          <tr>
+                            <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Forma no Horus</th>
+                            <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Valor Total</th>
+                            <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Parcelas</th>
+                            <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">1º Venc. (dias)</th>
+                            <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Data da Venda</th>
+                            <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-center">Remover</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {paymentsSummary.map((p) => (
+                            <tr key={p.id}>
+                              <td className="px-3 py-2">
+                                <select
+                                  value={p.cod_forma}
+                                  onChange={(e) => {
+                                    const cf = Number(e.target.value);
+                                    const m = paymentMethods.find((x) => x.cod_forma === cf);
+                                    setPaymentsSummary((prev) =>
+                                      prev.map((x) =>
+                                        x.id === p.id
+                                          ? {
+                                              ...x,
+                                              cod_forma: cf,
+                                              nom_forma: m?.nom_forma || x.nom_forma,
+                                              first_due_days: m?.canonical === 'CREDITO' ? 30 : 0,
+                                            }
+                                          : x
+                                      )
+                                    );
+                                  }}
+                                  className="w-48 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                                >
+                                  {pdvPaymentMethods.map((m) => (
+                                    <option key={m.cod_forma} value={m.cod_forma}>
+                                      {m.cod_forma} — {m.nom_forma}
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+                              <td className="px-3 py-2">
+                                <CurrencyInput
+                                  value={p.amount}
+                                  onChangeValue={(v) =>
+                                    setPaymentsSummary((prev) =>
+                                      prev.map((x) => (x.id === p.id ? { ...x, amount: v } : x))
+                                    )
+                                  }
+                                  prefixStr="R$ "
+                                  className="w-36 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[13px] text-right"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={12}
+                                  value={p.installments}
+                                  onChange={(e) => {
+                                    const inst = Math.max(1, Math.min(12, Number(e.target.value) || 1));
+                                    setPaymentsSummary((prev) =>
+                                      prev.map((x) =>
+                                        x.id === p.id
+                                          ? { ...x, installments: inst, first_due_days: inst > 1 && x.first_due_days === 0 ? 30 : x.first_due_days }
+                                          : x
+                                      )
+                                    );
+                                  }}
+                                  className="w-16 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[13px] text-center"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={p.first_due_days}
+                                  onChange={(e) =>
+                                    setPaymentsSummary((prev) =>
+                                      prev.map((x) => (x.id === p.id ? { ...x, first_due_days: Math.max(0, Number(e.target.value) || 0) } : x))
+                                    )
+                                  }
+                                  className="w-20 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[13px] text-center"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="date"
+                                  value={p.base_date}
+                                  onChange={(e) =>
+                                    setPaymentsSummary((prev) =>
+                                      prev.map((x) => (x.id === p.id ? { ...x, base_date: e.target.value } : x))
+                                    )
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                                />
+                              </td>
+                              <td className="px-3 py-2 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => setPaymentsSummary((prev) => prev.filter((x) => x.id !== p.id))}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setStep(2)}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    Voltar às Divergências
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={progressActive}
+                    onClick={handlePlanCoupons}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    Gerar Prévia dos Cupons & Rateio
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================= ETAPA 4: PRÉVIA & GRAVAÇÃO NO HORUS ================= */}
+          {step === 4 && (
+            <div className="space-y-5">
+              {/* Resultado pós-envio */}
+              {commitResult && (
+                <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <FileCheck2 className="w-6 h-6 text-emerald-600" />
+                      <div>
+                        <h3 className="text-base font-bold text-emerald-900 dark:text-emerald-200">
+                          Lote #{commitResult.batch_id} gravado no Horus ({commitResult.sent_ok} cupom(ns) pré-salvo(s))
+                        </h3>
+                        <p className="text-[13px] text-emerald-800/90 dark:text-emerald-300/90">
+                          Abra o PDV do Horus na configuração <strong>{selectedPdv?.nom_pdve}</strong> (Caixa {selectedPdv?.num_caixa}) para finalizar com <strong>F12</strong>.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMainTab('history')}
+                        className="px-4 py-2 rounded-xl bg-emerald-700 text-white text-[13px] font-semibold hover:bg-emerald-800 cursor-pointer"
+                      >
+                        Acompanhar Status
+                      </button>
+                      <button
+                        type="button"
+                        onClick={resetWizard}
+                        className="px-4 py-2 rounded-xl border border-emerald-400 text-emerald-900 dark:text-emerald-200 text-[13px] font-semibold hover:bg-emerald-100 cursor-pointer"
+                      >
+                        Novo Fechamento
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {(commitResult.coupons || []).map((rc: any) => (
+                      <div
+                        key={rc.coupon_seq}
+                        className={`rounded-xl border p-3 bg-white dark:bg-slate-900 ${
+                          rc.status === 'SENT' ? 'border-emerald-200' : 'border-rose-300'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-slate-500">Cupom #{rc.coupon_seq}</span>
+                          <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${rc.status === 'SENT' ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'}`}>
+                            {rc.status === 'SENT' ? `COD_SERIE ${rc.horus_cod_serie}` : 'FALHOU'}
+                          </span>
+                        </div>
+                        <p className="text-sm font-bold text-slate-900 dark:text-white mt-1">{fmtBRL(rc.total_net)}</p>
+                        <p className="text-xs text-slate-500 font-mono">Etiqueta: {rc.horus_nf_serie_label}</p>
+                        {rc.error_message && <p className="text-xs text-rose-600 mt-1">{rc.error_message}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Resumo do Lote Planejado */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                      Prévia Final — {plannedCoupons.length} Cupom(ns) para Pré-Salvamento no Horus
+                    </h2>
+                    <p className="text-[13px] text-slate-600 dark:text-slate-400">
+                      PDV: <strong>{selectedPdv?.nom_pdve}</strong> (Caixa {selectedPdv?.num_caixa} • Local {selectedPdv?.cod_local}) • Cliente:{' '}
+                      <strong>{selectedCustomer?.cod_cli} — {selectedCustomer?.nom_cli}</strong>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={committing || progressActive}
+                      onClick={() => handleCommitToHorus(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-400 bg-amber-50 text-amber-900 text-[13px] font-semibold hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <FlaskConical className="w-4 h-4" />
+                      Enviar 1º Cupom (Teste no PDV)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={committing || progressActive}
+                      onClick={() => handleCommitToHorus(false)}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Send className="w-4 h-4" />
+                      Pré-Salvar {plannedCoupons.length} Cupom(ns) no Horus
+                    </button>
+                  </div>
+                </div>
+
+                {/* Lista de Cupons Planejados (expansível + pagamentos editáveis) */}
+                <div className="space-y-3">
+                  {plannedCoupons.map((c) => {
+                    const isOpen = expandedCouponSeq === c.coupon_seq;
+                    const diff = Number((c.total_net - c.payments_total).toFixed(2));
+                    const isBalanced = Math.abs(diff) <= 0.01;
+                    return (
+                      <div
+                        key={c.coupon_seq}
+                        className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setExpandedCouponSeq(isOpen ? null : c.coupon_seq)}
+                          className="w-full px-4 py-3 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3 text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3 flex-wrap">
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold">
+                              Cupom #{c.coupon_seq}
+                            </span>
+                            <span className="text-[13px] font-semibold text-slate-800 dark:text-slate-200">
+                              {c.source_coupon_ref || `Lote ${c.coupon_seq}`} • {c.items_count} item(ns) ({c.total_qty} un.)
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                              <Calendar className="w-3.5 h-3.5" /> Venda: {fmtDateBR(c.sale_date)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white font-mono">
+                              {fmtBRL(c.total_net)}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                isBalanced
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : 'bg-rose-100 text-rose-700'
+                              }`}
+                            >
+                              {isBalanced ? 'Financeiro Batido' : `Dif: ${fmtBRL(diff)}`}
+                            </span>
+                            {isOpen ? <ChevronUp className="w-4 h-4 text-slate-500" /> : <ChevronDown className="w-4 h-4 text-slate-500" />}
+                          </div>
+                        </button>
+
+                        {isOpen && (
+                          <div className="p-4 space-y-4 bg-white dark:bg-slate-900">
+                            {/* Financeiro Editável do Cupom */}
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between">
+                                <h4 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                                  Lançamentos Financeiros (NF_SERIE_LANCTOS)
+                                </h4>
+                                <button
+                                  type="button"
+                                  onClick={() => addCouponPaymentLine(c.coupon_seq)}
+                                  className="text-xs font-bold text-emerald-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5" /> Adicionar lançamento
+                                </button>
+                              </div>
+                              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                                <table className="w-full text-left border-collapse">
+                                  <thead className="bg-slate-50 dark:bg-slate-800/70">
+                                    <tr>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">#</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Forma Horus</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Parcela</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Vencimento (DAT_VENCIMENTO)</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Valor</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-center">Ação</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {c.payments.map((p, pIdx) => (
+                                      <tr key={pIdx}>
+                                        <td className="px-3 py-1.5 text-xs font-mono text-slate-500">{pIdx + 1}</td>
+                                        <td className="px-3 py-1.5">
+                                          <select
+                                            value={p.cod_forma}
+                                            onChange={(e) => updateCouponPayment(c.coupon_seq, pIdx, 'cod_forma', Number(e.target.value))}
+                                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                                          >
+                                            {pdvPaymentMethods.map((m) => (
+                                              <option key={m.cod_forma} value={m.cod_forma}>
+                                                {m.cod_forma} — {m.nom_forma}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </td>
+                                        <td className="px-3 py-1.5 text-xs text-slate-600 font-mono">
+                                          {p.installment}/{p.installments_total}
+                                        </td>
+                                        <td className="px-3 py-1.5">
+                                          <input
+                                            type="date"
+                                            value={p.due_date}
+                                            onChange={(e) => updateCouponPayment(c.coupon_seq, pIdx, 'due_date', e.target.value)}
+                                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                                          />
+                                        </td>
+                                        <td className="px-3 py-1.5 text-right">
+                                          <CurrencyInput
+                                            value={p.amount}
+                                            onChangeValue={(v) => updateCouponPayment(c.coupon_seq, pIdx, 'amount', v)}
+                                            prefixStr="R$ "
+                                            className="w-32 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[13px] text-right"
+                                          />
+                                        </td>
+                                        <td className="px-3 py-1.5 text-center">
+                                          <button
+                                            type="button"
+                                            onClick={() => removeCouponPaymentLine(c.coupon_seq, pIdx)}
+                                            className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+
+                            {/* Itens do Cupom */}
+                            <div className="space-y-2">
+                              <h4 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                                Itens do Cupom (NF_SERIE_ITENS)
+                              </h4>
+                              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 max-h-64">
+                                <table className="w-full text-left border-collapse">
+                                  <thead className="bg-slate-50 dark:bg-slate-800/70 sticky top-0">
+                                    <tr>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">ISBN</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Item</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Qtd</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Bruto Unit.</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Líq. Unit. (4c)</th>
+                                      <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Total Líq.</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {c.items.map((it, idx) => (
+                                      <tr key={idx}>
+                                        <td className="px-3 py-1.5 font-mono text-[13px] text-slate-700 dark:text-slate-300">{it.isbn}</td>
+                                        <td className="px-3 py-1.5 text-[13px] text-slate-900 dark:text-white max-w-[300px] truncate">{it.description}</td>
+                                        <td className="px-3 py-1.5 text-right font-mono text-[13px]">{it.quantity}</td>
+                                        <td className="px-3 py-1.5 text-right font-mono text-[13px] text-slate-500">{fmtBRL(it.vlr_bruto_item)}</td>
+                                        <td className="px-3 py-1.5 text-right font-mono text-[13px]">R$ {it.vlr_liquido_item.toFixed(4)}</td>
+                                        <td className="px-3 py-1.5 text-right font-mono text-[13px] font-bold">{fmtBRL(it.vlr_total_liquido)}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex justify-start pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setStep(3)}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    Voltar ao Rateio e PDV
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* ================= ABA HISTÓRICO & STATUS AO VIVO NO HORUS ================= */
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Histórico de Fechamentos & Status ao Vivo no Horus
+              </h2>
+              <p className="text-xs text-slate-500">
+                Consulta em tempo real na tabela NF_SERIE do Horus para acompanhar a finalização (F12) no PDV.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadBatches}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-[13px] font-semibold hover:bg-slate-200 cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${loadingBatches ? 'animate-spin' : ''}`} />
+              Atualizar Status
+            </button>
+          </div>
+
+          {loadingBatches ? (
+            <div className="py-10 text-center text-sm text-slate-500">Consultando status ao vivo no Horus...</div>
+          ) : batches.length === 0 ? (
+            <div className="py-10 text-center text-sm text-slate-500">Nenhum fechamento de evento enviado ainda.</div>
+          ) : (
+            <div className="space-y-3">
+              {batches.map((b) => {
+                const open = expandedBatchId === b.id;
+                return (
+                  <div key={b.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedBatchId(open ? null : b.id)}
+                      className="w-full px-4 py-3.5 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3 text-left cursor-pointer"
+                    >
+                      <div>
+                        <p className="text-sm font-bold text-slate-900 dark:text-white">
+                          Lote #{b.id} — {b.title}
+                        </p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {b.nom_pdve} (Caixa {b.nro_caixa}) • Cliente: {b.cod_cli} - {b.nom_cli} • {fmtDateBR(b.created_at)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                          {fmtBRL(b.total_net_amount)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                          Aguardando PDV: {b.pending_count}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
+                          Emitidos: {b.finalized_count}
+                        </span>
+                        {b.cancelled_count > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-700">
+                            Cancelados: {b.cancelled_count}
+                          </span>
+                        )}
+                        {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      </div>
+                    </button>
+
+                    {open && (
+                      <div className="p-4 overflow-x-auto bg-white dark:bg-slate-900">
+                        <table className="w-full text-left border-collapse">
+                          <thead className="bg-slate-50 dark:bg-slate-800">
+                            <tr>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Seq</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">COD_SERIE Horus</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Etiqueta</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Itens/Qtd</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Valor Líq.</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Status ao Vivo (Horus)</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">NFC-e / COO</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {(b.coupons || []).map((cp: any) => (
+                              <tr key={cp.id}>
+                                <td className="px-3 py-2 text-[13px] font-mono">#{cp.coupon_seq}</td>
+                                <td className="px-3 py-2 text-[13px] font-mono font-bold">{cp.horus_cod_serie || '—'}</td>
+                                <td className="px-3 py-2 text-[13px] font-mono text-slate-600">{cp.horus_nf_serie_label}</td>
+                                <td className="px-3 py-2 text-[13px] text-right font-mono">{cp.items_count} / {cp.total_qty} un.</td>
+                                <td className="px-3 py-2 text-[13px] text-right font-mono font-bold">{fmtBRL(cp.total_net)}</td>
+                                <td className="px-3 py-2">
+                                  {cp.live_state === 'FINALIZED' ? (
+                                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
+                                      NFC-e Emitida (PDVFIM)
+                                    </span>
+                                  ) : cp.live_state === 'PENDING_PDV' ? (
+                                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                                      Pré-Salvo no PDV (PDVNOV)
+                                    </span>
+                                  ) : cp.live_state === 'CANCELLED' ? (
+                                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-700">
+                                      Cancelado no Horus
+                                    </span>
+                                  ) : (
+                                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-slate-100 text-slate-700">
+                                      {cp.live_state}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-[13px] font-mono text-slate-600">
+                                  {cp.horus_live?.nro_coo ? `COO ${cp.horus_live.nro_coo} (${cp.horus_live.nf_serie})` : '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modal: Cadastro Rápido de Cliente sem CPF (Modelo COD_CLI = 1) */}
+      {showQuickCustomerModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-2xl">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Novo Cliente de Evento no Horus
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                Cadastra diretamente na tabela CLIENTES usando o modelo do Cód. 1 (CONSUMIDORES DIVERSOS — sem obrigatoriedade de CPF ou endereço).
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Nome do Cliente *
+                </label>
+                <input
+                  type="text"
+                  value={quickCliName}
+                  onChange={(e) => setQuickCliName(e.target.value)}
+                  placeholder="Ex: CONSUMIDOR FEIRA DO LIVRO SP"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  CPF (Opcional — pode deixar em branco)
+                </label>
+                <input
+                  type="text"
+                  value={quickCliCpf}
+                  onChange={(e) => setQuickCliCpf(e.target.value)}
+                  placeholder="Opcional"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  E-mail (Opcional)
+                </label>
+                <input
+                  type="email"
+                  value={quickCliEmail}
+                  onChange={(e) => setQuickCliEmail(e.target.value)}
+                  placeholder="Opcional"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowQuickCustomerModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-[13px] font-semibold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={creatingQuickCli}
+                onClick={handleQuickCreateCustomer}
+                className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-[13px] font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+              >
+                {creatingQuickCli ? 'Cadastrando...' : 'Cadastrar no Horus'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

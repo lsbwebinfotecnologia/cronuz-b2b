@@ -1,0 +1,2624 @@
+"""
+horus_event_closing.py
+----------------------
+Módulo Horus Direct — Fechamento de Eventos (Pré-Venda NFC-e / PDV).
+
+Permite fechar vendas de feiras e eventos a partir de:
+  1. PDV do Cronuz (pos_session / pos_sale — individual ou consolidado)
+  2. Planilha consolidada de sistema terceirizado (com modelos reutilizáveis por seller)
+  3. Planilha de cupons individuais (com coluna de número de cupom, data e pagamento)
+
+Fluxo no Horus SQL Server:
+  - Filtra parametrizações de PDV (`CONFIGURACAO_PDVE` -> `NF_SERIEPARAM_PDV` -> `NF_SERIEPARAM`)
+    estritamente pelas empresas/filiais cadastradas para o seller em `cmp_seller_branch`.
+  - Cruza itens em lote via ISBN/EAN (`ITENS_ESTOQUE_GERAL`, `ITENS_ESTPRECO_GERAL`, `TABELA_SALDO_ITENS`).
+  - Aponta divergências (ISBN não encontrado, valor zerado, acima da capa, saldo insuficiente)
+    permitindo correção inline antes do envio.
+  - Divide automaticamente os cupons respeitando o teto (padrão R$ 10.000,00) ou quantidade
+    fixa definida pelo usuário, rateando as formas de pagamento com precisão de centavos
+    e vencimentos baseados na data real da venda do evento (+30/+60/+90d para parcelado;
+    data da venda para pagamentos à vista).
+  - Grava atomicamente (transação dedicada com UPDLOCK/HOLDLOCK) em:
+      NF_SERIE (TPO_SERIE='PDVNOV', STA_LANCTO='N')
+      NF_SERIE_ITENS (precisão 4 casas decimais + IBPTAX)
+      NF_SERIE_LANCTOS (formas de pagamento + parcelas + DAT_VENCIMENTO)
+  - Acompanha em tempo real o status no Horus (PDVNOV -> PDVFIM/NFC-e emitida -> Cancelado).
+"""
+
+import csv
+import io
+import json
+import logging
+import math
+import re
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import text as sql_text
+from sqlalchemy.orm import Session
+
+from app.core.dependencies import get_current_user
+from app.db.session import get_db
+from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
+from app.models.company_settings import CompanySettings
+from app.models.horus_event_closing import (
+    HorusEventClosingBatch,
+    HorusEventClosingCoupon,
+    HorusEventClosingTemplate,
+)
+from app.models.pos import POSSale, POSSaleItem, POSSession
+from app.models.seller_branch import SellerBranch
+
+router = APIRouter(prefix="/horus-event-closing", tags=["Horus Direct - Fechamento de Eventos"])
+log = logging.getLogger(__name__)
+
+MAX_SPREADSHEET_BYTES = 10 * 1024 * 1024  # 10 MB (Regra Mandatória AGENTS.md)
+BRT_TZ = timezone(timedelta(hours=-3))
+
+
+# ── Helpers de Governança e Acesso ───────────────────────────────────────────
+
+def _resolve_company_id(current_user: Any, company_id: Optional[int] = None) -> int:
+    user_type = str(getattr(current_user, "type", "") or "").upper()
+    if user_type == "MASTER" or user_type.endswith("MASTER"):
+        if company_id:
+            return int(company_id)
+        if getattr(current_user, "company_id", None):
+            return int(current_user.company_id)
+        raise HTTPException(status_code=400, detail="Informe company_id para operar como Master.")
+    if not getattr(current_user, "company_id", None):
+        raise HTTPException(status_code=403, detail="Usuário sem empresa vinculada.")
+    if company_id and int(company_id) != int(current_user.company_id):
+        raise HTTPException(status_code=403, detail="Acesso negado a outra empresa.")
+    return int(current_user.company_id)
+
+
+def _ensure_feature_enabled(db: Session, current_user: Any, company_id: int) -> CompanySettings:
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
+    if not settings or not settings.horus_sql_enabled:
+        raise HTTPException(status_code=403, detail="Horus SQL Direct não está habilitado para esta empresa.")
+    user_type = str(getattr(current_user, "type", "") or "").upper()
+    is_master = user_type == "MASTER" or user_type.endswith("MASTER")
+    if not is_master and not getattr(settings, "horus_sql_feature_fechamento_eventos", False):
+        raise HTTPException(
+            status_code=403,
+            detail="O módulo Fechamento de Eventos (Horus Direct) não está habilitado para esta empresa.",
+        )
+    return settings
+
+
+def _get_allowed_branch_pairs(db: Session, company_id: int, settings: CompanySettings) -> Tuple[List[Dict[str, Any]], List[Tuple[int, int]]]:
+    branches = (
+        db.query(SellerBranch)
+        .filter(SellerBranch.company_id == company_id, SellerBranch.active == True)
+        .order_by(SellerBranch.id.asc())
+        .all()
+    )
+    branch_list: List[Dict[str, Any]] = []
+    pairs: List[Tuple[int, int]] = []
+    seen = set()
+    for b in branches:
+        try:
+            emp = int(str(b.cod_empresa).strip())
+            fil = int(str(b.cod_filial).strip())
+        except Exception:
+            continue
+        branch_list.append({
+            "id": b.id,
+            "nome": b.nome,
+            "cnpj": b.cnpj,
+            "cod_empresa": emp,
+            "cod_filial": fil,
+            "cod_local": b.cod_local,
+            "uf": b.uf,
+        })
+        if (emp, fil) not in seen:
+            seen.add((emp, fil))
+            pairs.append((emp, fil))
+
+    if not pairs:
+        try:
+            emp = int(str(settings.horus_sql_cod_empresa or "1").strip())
+            fil = int(str(settings.horus_sql_cod_filial or "1").strip())
+            pairs.append((emp, fil))
+            branch_list.append({
+                "id": 0,
+                "nome": f"Filial Padrão ({emp}/{fil})",
+                "cnpj": None,
+                "cod_empresa": emp,
+                "cod_filial": fil,
+                "cod_local": None,
+                "uf": "SP",
+            })
+        except Exception:
+            pass
+    return branch_list, pairs
+
+
+def _horus_user_tag(current_user: Any) -> str:
+    raw = getattr(current_user, "email", None) or getattr(current_user, "name", None) or "cronuz"
+    tag = re.sub(r"[^a-zA-Z0-9._-]", "", str(raw).split("@")[0])[:20]
+    return tag or "cronuz"
+
+
+# ── Helpers de Parsing e Normalização ────────────────────────────────────────
+
+def _norm_text(s: Any) -> str:
+    if s is None:
+        return ""
+    txt = unicodedata.normalize("NFKD", str(s))
+    txt = "".join(ch for ch in txt if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", txt).strip().lower()
+
+
+def _clean_isbn(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, float):
+        if math.isnan(raw) or math.isinf(raw):
+            return ""
+        s = f"{raw:.0f}"
+    elif isinstance(raw, int):
+        s = str(raw)
+    else:
+        s = str(raw).strip()
+        # Trata notação científica vinda de CSV/Excel (ex: 9.78858E+12)
+        if re.match(r"^\d+([.,]\d+)?[eE][+-]?\d+$", s):
+            try:
+                s = f"{float(s.replace(',', '.')):.0f}"
+            except Exception:
+                pass
+    s = re.sub(r"[^0-9Xx]", "", s)
+    return s.upper()
+
+
+def _parse_br_us_number(raw: Any) -> float:
+    """
+    Parser blindado para números mistos BR/US como vistos em planilhas reais:
+      - 2210.07 -> 2210.07
+      - 2138,72 -> 2138.72
+      - 1,392.00 -> 1392.00
+      - 1.392,00 -> 1392.00
+      - R$ 30,229.56 -> 30229.56
+      - .0000 / - / "" -> 0.0
+    """
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        if isinstance(raw, float) and (math.isnan(raw) or math.isinf(raw)):
+            return 0.0
+        return float(raw)
+    if isinstance(raw, Decimal):
+        return float(raw)
+    s = str(raw).strip()
+    if not s or s in ("-", "--", "R$-", "R$ -", "null", "None", "N/A"):
+        return 0.0
+    s = re.sub(r"[R$\s\u00a0*]", "", s)
+    # Remove qualquer caractere que não seja dígito, ponto, vírgula ou sinal negativo
+    s = re.sub(r"[^0-9.,-]", "", s)
+    if not s or s in ("-", ".", ","):
+        return 0.0
+
+    has_dot = "." in s
+    has_comma = "," in s
+
+    if has_dot and has_comma:
+        # O separador que aparece por último é o decimal
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif has_comma and not has_dot:
+        # Se houver mais de uma vírgula (ex: 1,234,567), são milhares
+        if s.count(",") > 1:
+            s = s.replace(",", "")
+        else:
+            # Verifica quantos dígitos após a vírgula
+            parts = s.split(",")
+            if len(parts[1]) == 3 and len(parts[0].lstrip("-")) >= 1 and len(parts[0].lstrip("-")) <= 3:
+                # Pode ser milhar US (ex: 1,392) ou decimal com 3 casas; em planilhas de vendas monetárias BR,
+                # 2 casas é moeda. Mas se for exatamente 3 casas e valor >= 1, checar:
+                # 66,128 -> decimal 3 casas; na prática substituir vírgula por ponto funciona para ambos decimais.
+                s = s.replace(",", ".")
+            else:
+                s = s.replace(",", ".")
+    elif has_dot and not has_comma:
+        if s.count(".") > 1:
+            # Múltiplos pontos => separador de milhar
+            s = s.replace(".", "")
+
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def _parse_date_flexible(raw: Any, fallback: Optional[date] = None) -> Optional[date]:
+    if raw is None or str(raw).strip() == "":
+        return fallback
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    s = str(raw).strip()[:19]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%y", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except Exception:
+            continue
+    return fallback
+
+
+def _dec2(val: Any) -> Decimal:
+    return Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _dec4(val: Any) -> Decimal:
+    return Decimal(str(val or 0)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def _suggest_column_mapping(headers: List[str]) -> Dict[str, Any]:
+    """Sugere automaticamente o mapeamento das colunas com base nos cabeçalhos reais."""
+    mapping: Dict[str, Any] = {
+        "isbn": None,
+        "quantity": None,
+        "net_value": None,
+        "net_value_type": "TOTAL",
+        "gross_value": None,
+        "gross_value_type": "TOTAL",
+        "description": None,
+        "returned_qty": None,
+        "coupon_ref": None,
+        "sale_date": None,
+        "payment_method": None,
+        "installments": None,
+    }
+    norm_headers = [(h, _norm_text(h)) for h in headers if h is not None and str(h).strip()]
+
+    def _pick(patterns: List[str], exclude: Optional[List[str]] = None) -> Optional[str]:
+        for pat in patterns:
+            for orig, norm in norm_headers:
+                if exclude and any(ex in norm for ex in exclude):
+                    continue
+                if re.search(pat, norm):
+                    return orig
+        return None
+
+    mapping["isbn"] = _pick([r"^ean$", r"^isbn$", r"ean", r"isbn", r"cod.*bar", r"barras"])
+    mapping["quantity"] = _pick(
+        [r"qtd\.?\s*aten", r"qtd\.?\s*vend", r"quant.*vend", r"^qtd$", r"^qtde$", r"^quantidade$", r"qtd\.?\s*ped", r"qtd"],
+        exclude=["devol", "cancel", "estoq"],
+    )
+    mapping["returned_qty"] = _pick([r"qtd.*devol", r"devolvida", r"devolucao"])
+    mapping["net_value"] = _pick(
+        [r"vlr\.?\s*saldo", r"vlr\.?\s*total\s*liq", r"valor\s*total\s*liq", r"total\s*liq", r"vlr\.?\s*liq", r"valor\s*vend", r"total\s*vend", r"valor\s*total", r"^valor$", r"preco\s*vend"],
+        exclude=["%", "conv", "custo", "lucro", "desc", "dev"],
+    )
+    if mapping["net_value"] and re.search(r"unit", _norm_text(mapping["net_value"])):
+        mapping["net_value_type"] = "UNIT"
+
+    mapping["gross_value"] = _pick(
+        [r"vlr\.?\s*bruto\s*itens", r"vlr\.?\s*total\s*bruto", r"valor\s*bruto", r"preco\s*capa", r"vlr\.?\s*capa", r"capa"],
+        exclude=["desc", "liq"],
+    )
+    if mapping["gross_value"] and re.search(r"unit|capa", _norm_text(mapping["gross_value"])):
+        mapping["gross_value_type"] = "UNIT"
+
+    mapping["description"] = _pick([r"^descricao$", r"titulo", r"produto", r"item", r"livro", r"nome", r"desc"])
+    mapping["coupon_ref"] = _pick([r"cupom", r"coo", r"nfce", r"num.*venda", r"id.*venda", r"pedido", r"documento", r"recibo"])
+    mapping["sale_date"] = _pick([r"data.*venda", r"dt.*venda", r"data.*emiss", r"^data$"])
+    mapping["payment_method"] = _pick([r"forma.*pag", r"pagamento", r"meio.*pag", r"modalidade"])
+    mapping["installments"] = _pick([r"parcela", r"qtd.*parc", r"vezes"])
+
+    return mapping
+
+
+def _extract_payment_summary_from_sheet(rows: List[List[Any]]) -> List[Dict[str, Any]]:
+    """
+    Detecta automaticamente uma aba de resumo financeiro como a Planilha2 da Feira POA:
+      | Crédito | Débito | Dinheiro | PIX |
+      | R$ 50,00 | ... | R$ 2.910,00 | ... |
+      | R$ 30.229,56 | R$ 11.639,13 | ... | ... |
+      | TOTAL ... |
+    """
+    if not rows:
+        return []
+
+    payment_keywords = {
+        "CREDITO": ["credito", "c credito", "cartao de credito", "cartao credito", "crédito"],
+        "DEBITO": ["debito", "c debito", "cartao de debito", "cartao debito", "débito"],
+        "DINHEIRO": ["dinheiro", "especie", "cash"],
+        "PIX": ["pix"],
+        "LINK": ["link", "link de pagto"],
+        "VOUCHER": ["vale", "voucher", "cultura"],
+    }
+
+    # Caso 1: Formas nas colunas (horizontal, igual Planilha2 da Feira POA)
+    for r_idx, row in enumerate(rows[:10]):
+        col_matches: List[Tuple[int, str, str]] = []
+        for c_idx, cell in enumerate(row):
+            n = _norm_text(cell)
+            if not n:
+                continue
+            for key, kws in payment_keywords.items():
+                if any(kw == n or kw in n for kw in kws):
+                    col_matches.append((c_idx, str(cell).strip(), key))
+                    break
+        if len(col_matches) >= 2:
+            # Coleta valores nas linhas abaixo
+            data_rows = rows[r_idx + 1:]
+            # Verifica se a última linha preenchida parece ser soma das anteriores
+            results: List[Dict[str, Any]] = []
+            for c_idx, label, canonical in col_matches:
+                vals = []
+                for dr in data_rows:
+                    if c_idx < len(dr):
+                        v = _parse_br_us_number(dr[c_idx])
+                        if v > 0:
+                            vals.append(round(v, 2))
+                if not vals:
+                    continue
+                # Se o último valor for aproximadamente a soma dos anteriores, usa o último (linha de total)
+                if len(vals) >= 2 and abs(vals[-1] - sum(vals[:-1])) <= 0.05:
+                    total_val = vals[-1]
+                elif len(vals) >= 3 and abs(vals[-1] - sum(vals[:-2])) <= 0.05:
+                    # Caso especial: na Planilha2 do print, linha 5 soma linhas 2:3 enquanto linha 4 é outra maquininha;
+                    # se a última linha não inclui a linha 4, somar todas as linhas que não são subtotais!
+                    # Preferimos somar linhas individuais (ou usar o maior entre último e soma) — deixamos editável na tela!
+                    total_val = round(sum(vals[:-1]), 2)
+                else:
+                    total_val = round(sum(vals), 2)
+                results.append({
+                    "label": label,
+                    "canonical": canonical,
+                    "amount": total_val,
+                    "raw_values": vals,
+                })
+            if results:
+                return results
+
+    # Caso 2: Formas nas linhas (vertical: Coluna A = Forma, Coluna B = Valor)
+    vertical_results: List[Dict[str, Any]] = []
+    for row in rows[:50]:
+        if len(row) < 2:
+            continue
+        n = _norm_text(row[0])
+        if not n:
+            continue
+        matched_key = None
+        for key, kws in payment_keywords.items():
+            if any(kw in n for kw in kws):
+                matched_key = key
+                break
+        if matched_key:
+            val = 0.0
+            for cell in row[1:]:
+                v = _parse_br_us_number(cell)
+                if v > 0:
+                    val = round(v, 2)
+                    break
+            if val > 0:
+                vertical_results.append({
+                    "label": str(row[0]).strip(),
+                    "canonical": matched_key,
+                    "amount": val,
+                    "raw_values": [val],
+                })
+    return vertical_results
+
+
+def _read_uploaded_spreadsheet(file_bytes: bytes, filename: str) -> Dict[str, List[List[Any]]]:
+    """Lê XLSX ou CSV para dict {sheet_name: rows} com proteção de tamanho."""
+    if len(file_bytes) > MAX_SPREADSHEET_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="O arquivo excede o limite máximo permitido de 10 MB para planilhas de eventos.",
+        )
+
+    lower = (filename or "").lower()
+    if lower.endswith(".csv") or lower.endswith(".txt"):
+        text_content = None
+        for enc in ("utf-8-sig", "utf-8", "latin-1", "cp1252"):
+            try:
+                text_content = file_bytes.decode(enc)
+                break
+            except Exception:
+                continue
+        if text_content is None:
+            raise HTTPException(status_code=400, detail="Não foi possível decodificar o arquivo CSV.")
+        sample = text_content[:4096]
+        delimiter = ";" if sample.count(";") >= sample.count(",") else ","
+        if sample.count("\t") > max(sample.count(";"), sample.count(",")):
+            delimiter = "\t"
+        reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
+        rows = [list(r) for r in reader]
+        return {"CSV": rows}
+
+    if lower.endswith(".xlsx") or lower.endswith(".xlsm"):
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        sheets: Dict[str, List[List[Any]]] = {}
+        try:
+            for name in wb.sheetnames:
+                ws = wb[name]
+                s_rows: List[List[Any]] = []
+                for r in ws.iter_rows(values_only=True):
+                    s_rows.append(list(r))
+                sheets[name] = s_rows
+        finally:
+            wb.close()
+        return sheets
+
+    if lower.endswith(".xls"):
+        try:
+            import xlrd
+            wb = xlrd.open_workbook(file_contents=file_bytes)
+            sheets = {}
+            for name in wb.sheet_names():
+                sh = wb.sheet_by_name(name)
+                sheets[name] = [sh.row_values(r) for r in range(sh.nrows)]
+            return sheets
+        except ImportError:
+            raise HTTPException(
+                status_code=400,
+                detail="Arquivo .xls antigo não suportado neste servidor. Salve como .xlsx ou .csv.",
+            )
+
+    raise HTTPException(status_code=400, detail="Formato não suportado. Envie arquivo .xlsx ou .csv.")
+
+
+# ── Helpers de Consulta Horus ────────────────────────────────────────────────
+
+def _fetch_horus_pdvs(client: HorusSQLClient, branch_pairs: List[Tuple[int, int]]) -> List[Dict[str, Any]]:
+    """
+    Carrega as parametrizações de PDV (`CONFIGURACAO_PDVE`) filtradas pelas filiais do seller,
+    resolvendo a cadeia completa:
+      CONFIGURACAO_PDVE.NF_SERIEPARAM -> NF_SERIEPARAM_PDV.COD_PDV -> NF_SERIEPARAM.NF_SERIEPARAM
+    """
+    if not branch_pairs:
+        return []
+    conds = " OR ".join([f"(c.COD_EMPRESA = {int(e)} AND c.COD_FILIAL = {int(f)})" for e, f in branch_pairs])
+    sql = f"""
+        SELECT
+            c.COD_EMPRESA,
+            c.COD_FILIAL,
+            c.COD_PDVE,
+            c.NOM_PDVE,
+            c.NUM_CAIXA,
+            c.TPO_CONF,
+            c.AMBIENTE,
+            c.NF_SERIEPARAM AS COD_PDV_LINK,
+            p.COD_PDV,
+            p.DESC_PDV,
+            p.NF_SERIEPARAM AS REAL_NF_SERIEPARAM,
+            p.COD_CLI AS DEFAULT_COD_CLI,
+            p.COD_LOCAL AS DEFAULT_COD_LOCAL,
+            p.COD_USU_RESP,
+            sp.DESC_SERIEPARAM,
+            sp.COD_NATUREZA,
+            sp.COD_NATUREZA_EDIT,
+            sp.VALIDA_SALDO,
+            sp.STA_GER_CREC,
+            sp.COD_MOVTO,
+            fg.NOM_FILIAL,
+            fg.CNPJ AS FILIAL_CNPJ,
+            fg.COD_UF,
+            lg.NOM_LOCAL,
+            cli.NOM_CLI AS DEFAULT_NOM_CLI
+        FROM CONFIGURACAO_PDVE c
+        LEFT JOIN NF_SERIEPARAM_PDV p
+            ON p.COD_EMPRESA = c.COD_EMPRESA
+           AND p.COD_FILIAL = c.COD_FILIAL
+           AND p.COD_PDV = c.NF_SERIEPARAM
+        LEFT JOIN NF_SERIEPARAM sp
+            ON sp.COD_EMPRESA = c.COD_EMPRESA
+           AND sp.COD_FILIAL = c.COD_FILIAL
+           AND sp.NF_SERIEPARAM = p.NF_SERIEPARAM
+        LEFT JOIN FILIAL_GERAL fg
+            ON fg.COD_EMPRESA = c.COD_EMPRESA
+           AND fg.COD_FILIAL = c.COD_FILIAL
+        LEFT JOIN LOCAL_ESTOQUE_GERAL lg
+            ON lg.COD_EMPRESA = c.COD_EMPRESA
+           AND lg.COD_FILIAL = c.COD_FILIAL
+           AND lg.COD_LOCAL = p.COD_LOCAL
+        LEFT JOIN CLIENTES cli
+            ON cli.COD_CLI = p.COD_CLI
+        WHERE ({conds})
+        ORDER BY c.COD_EMPRESA, c.COD_FILIAL, c.NOM_PDVE
+    """
+    rows = client.query(sql, max_rows=300)
+    result = []
+    for r in rows:
+        cod_pdv = r.get("COD_PDV") or r.get("COD_PDV_LINK")
+        real_sp = r.get("REAL_NF_SERIEPARAM")
+        result.append({
+            "cod_empresa": int(r["COD_EMPRESA"]),
+            "cod_filial": int(r["COD_FILIAL"]),
+            "nom_filial": (r.get("NOM_FILIAL") or "").strip(),
+            "filial_cnpj": (r.get("FILIAL_CNPJ") or "").strip() or None,
+            "cod_uf": int(r["COD_UF"]) if r.get("COD_UF") is not None else None,
+            "cod_pdve": int(r["COD_PDVE"]),
+            "nom_pdve": (r.get("NOM_PDVE") or "").strip(),
+            "num_caixa": int(r["NUM_CAIXA"]) if r.get("NUM_CAIXA") is not None else 1,
+            "tpo_conf": (r.get("TPO_CONF") or "NFCe").strip(),
+            "ambiente": (r.get("AMBIENTE") or "").strip(),
+            "cod_pdv": int(cod_pdv) if cod_pdv is not None else None,
+            "desc_pdv": (r.get("DESC_PDV") or "").strip(),
+            "nf_serieparam": int(real_sp) if real_sp is not None else None,
+            "desc_serieparam": (r.get("DESC_SERIEPARAM") or "").strip(),
+            "cod_local": int(r["DEFAULT_COD_LOCAL"]) if r.get("DEFAULT_COD_LOCAL") is not None else None,
+            "nom_local": (r.get("NOM_LOCAL") or "").strip(),
+            "default_cod_cli": int(r["DEFAULT_COD_CLI"]) if r.get("DEFAULT_COD_CLI") is not None else 1,
+            "default_nom_cli": (r.get("DEFAULT_NOM_CLI") or "").strip(),
+            "cod_natureza": (r.get("COD_NATUREZA") or "5.102").strip(),
+            "cod_natureza_edit": (r.get("COD_NATUREZA_EDIT") or "5.101").strip(),
+            "valida_saldo": str(r.get("VALIDA_SALDO") or "N").strip().upper() == "S",
+            "sta_ger_crec": str(r.get("STA_GER_CREC") or "S").strip().upper() == "S",
+            "ready": bool(cod_pdv and real_sp and r.get("DEFAULT_COD_LOCAL")),
+        })
+    return result
+
+
+def _fetch_horus_payment_methods(client: HorusSQLClient) -> List[Dict[str, Any]]:
+    rows = client.query(
+        """
+        SELECT COD_FORMA, NOM_FORMA, HABILITA_PDV, HABILITA_TEF, TIPO_FORMA
+        FROM FORMA_PAGTO
+        ORDER BY CASE WHEN HABILITA_PDV = 'S' THEN 0 ELSE 1 END, COD_FORMA
+        """,
+        max_rows=200,
+    )
+    out = []
+    for r in rows:
+        nom = (r.get("NOM_FORMA") or "").strip()
+        n = _norm_text(nom)
+        canonical = "OUTROS"
+        if "credito" in n or "crédito" in n:
+            canonical = "CREDITO"
+        elif "debito" in n or "débito" in n:
+            canonical = "DEBITO"
+        elif "dinheiro" in n:
+            canonical = "DINHEIRO"
+        elif "pix" in n:
+            canonical = "PIX"
+        elif "tef" in n:
+            canonical = "TEF"
+        elif "link" in n:
+            canonical = "LINK"
+        elif "vale" in n or "voucher" in n:
+            canonical = "VOUCHER"
+        out.append({
+            "cod_forma": int(r["COD_FORMA"]),
+            "nom_forma": nom,
+            "habilita_pdv": str(r.get("HABILITA_PDV") or "N").strip().upper() == "S",
+            "habilita_tef": str(r.get("HABILITA_TEF") or "N").strip().upper() == "S",
+            "tipo_forma": (r.get("TIPO_FORMA") or "").strip() or None,
+            "canonical": canonical,
+        })
+    return out
+
+
+def _lookup_horus_items_by_isbn(
+    client: HorusSQLClient,
+    isbns: List[str],
+    cod_empresa: Optional[int] = None,
+    cod_filial: Optional[int] = None,
+    cod_local: Optional[int] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Cruza uma lista de ISBNs/EANs em lote contra o Horus (ITENS_ESTOQUE_GERAL +
+    preço de capa vigente em ITENS_ESTPRECO_GERAL + saldo no COD_LOCAL em TABELA_SALDO_ITENS).
+    """
+    clean_set = sorted({c for c in (_clean_isbn(x) for x in isbns) if c})
+    if not clean_set:
+        return {}
+
+    isbn_map: Dict[str, Dict[str, Any]] = {}
+    cod_items_found: List[int] = []
+
+    CHUNK = 350
+    for i in range(0, len(clean_set), CHUNK):
+        chunk = clean_set[i : i + CHUNK]
+        placeholders = ",".join(["%s"] * len(chunk))
+        sql = f"""
+            SELECT
+                e.COD_ITEM,
+                e.NOM_ITEM,
+                e.COD_BARRA_ITEM,
+                e.COD_ISBN_ITEM,
+                e.COD_BARRA_ITEM_ALT,
+                e.STATUS_ITEM,
+                e.SITUACAO_ITEM,
+                e.COD_EDITORA,
+                p.VLR_CAPA
+            FROM ITENS_ESTOQUE_GERAL e
+            OUTER APPLY (
+                SELECT TOP 1 ep.VLR_CAPA
+                FROM ITENS_ESTPRECO_GERAL ep
+                WHERE ep.COD_ITEM = e.COD_ITEM
+                ORDER BY ep.DAT_VIGENCIA DESC, ep.DAT_ULT_ATL DESC
+            ) p
+            WHERE e.COD_BARRA_ITEM IN ({placeholders})
+               OR e.COD_ISBN_ITEM IN ({placeholders})
+               OR e.COD_BARRA_ITEM_ALT IN ({placeholders})
+        """
+        rows = client.query(sql, tuple(chunk * 3), max_rows=2000)
+        for r in rows:
+            cod_item = int(r["COD_ITEM"])
+            cod_items_found.append(cod_item)
+            info = {
+                "cod_item": cod_item,
+                "nom_item": (r.get("NOM_ITEM") or "").strip(),
+                "cod_barra": _clean_isbn(r.get("COD_BARRA_ITEM")),
+                "cod_isbn": _clean_isbn(r.get("COD_ISBN_ITEM")),
+                "vlr_capa": round(float(r.get("VLR_CAPA") or 0.0), 2),
+                "status_item": (r.get("STATUS_ITEM") or "").strip(),
+                "situacao_item": (r.get("SITUACAO_ITEM") or "").strip(),
+                "saldo_local": 0.0,
+                "saldo_filial": 0.0,
+            }
+            for key_field in ("COD_BARRA_ITEM", "COD_ISBN_ITEM", "COD_BARRA_ITEM_ALT"):
+                k = _clean_isbn(r.get(key_field))
+                if k and k not in isbn_map:
+                    isbn_map[k] = info
+
+    # Buscar saldo no local específico do PDV + saldo vendável da filial
+    unique_items = sorted(set(cod_items_found))
+    if unique_items and cod_empresa and cod_filial:
+        stock_by_item: Dict[int, Tuple[float, float]] = {}
+        for i in range(0, len(unique_items), CHUNK):
+            chunk = unique_items[i : i + CHUNK]
+            placeholders = ",".join(["%s"] * len(chunk))
+            if cod_local is not None:
+                rows_loc = client.query(
+                    f"""
+                    SELECT COD_ITEM, SUM(ISNULL(SALDO_TOTAL, 0)) AS SALDO_LOCAL
+                    FROM TABELA_SALDO_ITENS
+                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
+                      AND COD_ITEM IN ({placeholders})
+                    GROUP BY COD_ITEM
+                    """,
+                    tuple([int(cod_empresa), int(cod_filial), int(cod_local)] + chunk),
+                    max_rows=2000,
+                )
+                for rl in rows_loc:
+                    ci = int(rl["COD_ITEM"])
+                    stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
+
+            rows_gen = client.query(
+                f"""
+                SELECT COD_ITEM, ISNULL(SALDO_VENDAVEL, 0) AS SALDO_FILIAL
+                FROM TABELA_SALDO_ITENS_GERAL
+                WHERE COD_EMPRESA = %s AND COD_FILIAL = %s
+                  AND COD_ITEM IN ({placeholders})
+                """,
+                tuple([int(cod_empresa), int(cod_filial)] + chunk),
+                max_rows=2000,
+            )
+            for rg in rows_gen:
+                ci = int(rg["COD_ITEM"])
+                prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
+                stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
+
+        for info in isbn_map.values():
+            sl, sf = stock_by_item.get(info["cod_item"], (0.0, 0.0))
+            info["saldo_local"] = sl
+            info["saldo_filial"] = sf
+
+    return isbn_map
+
+
+def _evaluate_item_divergences(
+    items: List[Dict[str, Any]],
+    isbn_map: Dict[str, Dict[str, Any]],
+    valida_saldo: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Enriquece cada item com dados do Horus e classifica divergências bloqueantes e alertas."""
+    enriched: List[Dict[str, Any]] = []
+    # Soma quantidade demandada por cod_item para checar saldo acumulado
+    qty_by_cod_item: Dict[int, int] = {}
+    for it in items:
+        isbn = _clean_isbn(it.get("isbn"))
+        h = isbn_map.get(isbn)
+        if h:
+            qty_by_cod_item[h["cod_item"]] = qty_by_cod_item.get(h["cod_item"], 0) + int(it.get("quantity") or 0)
+
+    errors_count = 0
+    warnings_count = 0
+    total_qty = 0
+    total_gross = Decimal("0.00")
+    total_net = Decimal("0.00")
+
+    for idx, it in enumerate(items):
+        isbn = _clean_isbn(it.get("isbn"))
+        qty = int(round(float(it.get("quantity") or 0)))
+        net_total = _dec2(it.get("net_total") or 0)
+        unit_net = (net_total / Decimal(qty)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP) if qty > 0 else Decimal("0.0000")
+
+        h = isbn_map.get(isbn)
+        horus_capa = _dec2(h["vlr_capa"]) if h else Decimal("0.00")
+        raw_gross_unit = _dec2(it.get("gross_unit") or 0)
+        # Preço de capa oficial: prioriza o Horus se > 0; senão usa o bruto da planilha; senão o líquido
+        effective_capa = horus_capa if horus_capa > 0 else (raw_gross_unit if raw_gross_unit > 0 else _dec2(unit_net))
+
+        divergences: List[Dict[str, str]] = []
+        if not isbn or not h:
+            divergences.append({
+                "level": "ERROR",
+                "code": "ISBN_NOT_FOUND",
+                "message": "ISBN não encontrado no Horus (ITENS_ESTOQUE_GERAL). Corrija o ISBN ou remova a linha.",
+            })
+        if qty <= 0:
+            divergences.append({
+                "level": "ERROR",
+                "code": "INVALID_QTY",
+                "message": "Quantidade vendida inválida (<= 0).",
+            })
+        if net_total <= Decimal("0.00"):
+            divergences.append({
+                "level": "ERROR",
+                "code": "ZERO_VALUE",
+                "message": "Valor líquido zerado (R$ 0,00 — possível brinde/devolução). Informe um valor ou remova o item.",
+            })
+        if h and effective_capa > 0 and unit_net > effective_capa + Decimal("0.01"):
+            divergences.append({
+                "level": "WARNING",
+                "code": "ABOVE_COVER_PRICE",
+                "message": f"Unitário vendido (R$ {float(unit_net):.2f}) acima da capa Horus (R$ {float(effective_capa):.2f}). O bruto será igualado ao líquido (desconto 0%).",
+            })
+        if h and qty > 0:
+            demand = qty_by_cod_item.get(h["cod_item"], qty)
+            if demand > h["saldo_local"]:
+                divergences.append({
+                    "level": "ERROR" if valida_saldo else "WARNING",
+                    "code": "LOW_LOCAL_STOCK",
+                    "message": f"Saldo no local do PDV ({int(h['saldo_local'])}) menor que a qtd vendida ({demand}). Saldo filial: {int(h['saldo_filial'])}.",
+                })
+
+        has_error = any(d["level"] == "ERROR" for d in divergences)
+        has_warning = any(d["level"] == "WARNING" for d in divergences)
+        if has_error:
+            errors_count += 1
+        elif has_warning:
+            warnings_count += 1
+
+        gross_unit_final = max(effective_capa, _dec2(unit_net)) if qty > 0 else Decimal("0.00")
+        gross_total_final = _dec2(gross_unit_final * Decimal(max(qty, 0)))
+        discount_total = max(Decimal("0.00"), gross_total_final - net_total)
+
+        if not has_error:
+            total_qty += qty
+            total_gross += gross_total_final
+            total_net += net_total
+
+        enriched.append({
+            "row_id": it.get("row_id") or f"row-{idx + 1}",
+            "row_number": it.get("row_number") or (idx + 1),
+            "isbn": isbn,
+            "description": (h["nom_item"] if h else (it.get("description") or "")).strip(),
+            "source_description": (it.get("description") or "").strip(),
+            "cod_item": h["cod_item"] if h else None,
+            "quantity": qty,
+            "horus_cover_price": float(horus_capa),
+            "gross_unit": float(gross_unit_final),
+            "unit_net": float(unit_net),
+            "gross_total": float(gross_total_final),
+            "discount_total": float(discount_total),
+            "net_total": float(net_total),
+            "saldo_local": h["saldo_local"] if h else 0.0,
+            "saldo_filial": h["saldo_filial"] if h else 0.0,
+            "coupon_ref": it.get("coupon_ref"),
+            "sale_date": it.get("sale_date"),
+            "payment_method": it.get("payment_method"),
+            "installments": it.get("installments"),
+            "source_pos_sale_id": it.get("source_pos_sale_id"),
+            "status": "ERROR" if has_error else ("WARNING" if has_warning else "OK"),
+            "divergences": divergences,
+        })
+
+    summary = {
+        "total_rows": len(enriched),
+        "valid_rows": len(enriched) - errors_count,
+        "errors_count": errors_count,
+        "warnings_count": warnings_count,
+        "total_qty": total_qty,
+        "total_gross": float(total_gross),
+        "total_discount": float(max(Decimal("0.00"), total_gross - total_net)),
+        "total_net": float(total_net),
+    }
+    return enriched, summary
+
+
+# ── Motor de Divisão de Cupons & Rateio Financeiro ───────────────────────────
+
+def _expand_item_lines_for_horus(item: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Garante precisão absoluta de R$ 0,00 entre QTD * VLR_LIQUIDO_ITEM (4 casas) e VLR_TOTAL_LIQUIDO.
+    Se um item tiver dízima periódica que divirja 1 centavo mesmo com 4 casas,
+    quebra em 2 linhas (qty - 1 e 1) já que NF_SERIE_ITENS.ID_SERIE_ITENS é IDENTITY.
+    """
+    qty = int(item["quantity"])
+    net_total = _dec2(item["net_total"])
+    gross_unit = _dec2(item.get("gross_unit") or item.get("horus_cover_price") or 0)
+
+    if qty <= 0:
+        return []
+
+    unit_net_4 = (net_total / Decimal(qty)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    recalc = _dec2(unit_net_4 * Decimal(qty))
+
+    if recalc == net_total or qty == 1:
+        bruto_u = max(gross_unit, _dec2(unit_net_4))
+        desc_u = max(Decimal("0.0000"), _dec4(bruto_u) - unit_net_4)
+        return [{
+            "cod_item": int(item["cod_item"]),
+            "isbn": item["isbn"],
+            "description": item["description"],
+            "quantity": qty,
+            "vlr_bruto_item": float(bruto_u),
+            "vlr_desconto_item": float(desc_u),
+            "vlr_liquido_item": float(unit_net_4),
+            "vlr_total_liquido": float(net_total),
+        }]
+
+    # Quebra segura (qty - 1) + 1 para eliminar diferença de 1 centavo
+    qty_main = qty - 1
+    unit_base = (net_total / Decimal(qty)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_main = _dec2(unit_base * Decimal(qty_main))
+    rem_last = _dec2(net_total - total_main)
+
+    bruto_main = max(gross_unit, unit_base)
+    bruto_last = max(gross_unit, rem_last)
+    return [
+        {
+            "cod_item": int(item["cod_item"]),
+            "isbn": item["isbn"],
+            "description": item["description"],
+            "quantity": qty_main,
+            "vlr_bruto_item": float(bruto_main),
+            "vlr_desconto_item": float(max(Decimal("0.00"), bruto_main - unit_base)),
+            "vlr_liquido_item": float(unit_base),
+            "vlr_total_liquido": float(total_main),
+        },
+        {
+            "cod_item": int(item["cod_item"]),
+            "isbn": item["isbn"],
+            "description": item["description"],
+            "quantity": 1,
+            "vlr_bruto_item": float(bruto_last),
+            "vlr_desconto_item": float(max(Decimal("0.00"), bruto_last - rem_last)),
+            "vlr_liquido_item": float(rem_last),
+            "vlr_total_liquido": float(rem_last),
+        },
+    ]
+
+
+def _split_oversized_item(item: Dict[str, Any], cap: Decimal) -> List[Dict[str, Any]]:
+    """Se um único SKU exceder o teto do cupom e tiver qty > 1, fatia a quantidade em partes <= cap."""
+    net = _dec2(item["net_total"])
+    qty = int(item["quantity"])
+    if net <= cap or qty <= 1:
+        return [item]
+
+    unit_approx = net / Decimal(qty)
+    max_qty_per_chunk = max(1, int(cap // unit_approx))
+    if max_qty_per_chunk >= qty:
+        max_qty_per_chunk = qty - 1
+
+    pieces: List[Dict[str, Any]] = []
+    remaining_qty = qty
+    remaining_net = net
+    while remaining_qty > 0:
+        take = min(remaining_qty, max_qty_per_chunk)
+        if take == remaining_qty:
+            piece_net = remaining_net
+        else:
+            piece_net = _dec2((net * Decimal(take)) / Decimal(qty))
+            if piece_net > cap:
+                take = max(1, take - 1)
+                piece_net = _dec2((net * Decimal(take)) / Decimal(qty))
+        cp = dict(item)
+        cp["quantity"] = take
+        cp["net_total"] = float(piece_net)
+        pieces.append(cp)
+        remaining_qty -= take
+        remaining_net -= piece_net
+    return pieces
+
+
+def _expand_installments(
+    cod_forma: int,
+    nom_forma: str,
+    amount: Decimal,
+    installments: int,
+    base_date: date,
+    first_due_days: int,
+    interval_days: int,
+) -> List[Dict[str, Any]]:
+    """
+    Expande um valor de forma de pagamento em 1 ou N parcelas com DAT_VENCIMENTO
+    baseada sempre na data real da venda do evento:
+      - À vista (installments=1, first_due_days=0): base_date
+      - Crédito 1x (first_due_days=30): base_date + 30d
+      - Crédito Nx: base_date + 30d, + 60d, + 90d...
+    """
+    n = max(1, int(installments or 1))
+    if amount <= Decimal("0.00"):
+        return []
+    if n == 1:
+        due = base_date + timedelta(days=int(first_due_days or 0))
+        return [{
+            "cod_forma": int(cod_forma),
+            "nom_forma": nom_forma,
+            "installment": 1,
+            "installments_total": 1,
+            "due_date": due.isoformat(),
+            "amount": float(amount),
+        }]
+
+    base_parcel = (amount / Decimal(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    first_d = int(first_due_days if first_due_days is not None else 30)
+    step_d = int(interval_days or 30)
+    out = []
+    acc = Decimal("0.00")
+    for k in range(1, n + 1):
+        val = (amount - acc) if k == n else base_parcel
+        acc += val
+        due = base_date + timedelta(days=first_d + (k - 1) * step_d)
+        out.append({
+            "cod_forma": int(cod_forma),
+            "nom_forma": nom_forma,
+            "installment": k,
+            "installments_total": n,
+            "due_date": due.isoformat(),
+            "amount": float(val),
+        })
+    return out
+
+
+def _prorate_payments_across_coupons(
+    coupon_totals: List[Decimal],
+    payment_entries: List[Dict[str, Any]],
+    fallback_date: date,
+) -> List[List[Dict[str, Any]]]:
+    """
+    Rateia proporcionalmente o resumo financeiro entre N cupons com precisão absoluta de centavos.
+    Garante que para cada cupom i: SUM(lanctos[i]) == coupon_totals[i] (diferença R$ 0,00).
+    """
+    grand_total = sum(coupon_totals, Decimal("0.00"))
+    if grand_total <= Decimal("0.00") or not payment_entries:
+        return [[] for _ in coupon_totals]
+
+    # Filtra pagamentos > 0
+    active_p = [p for p in payment_entries if _dec2(p.get("amount")) > Decimal("0.00")]
+    if not active_p:
+        return [[] for _ in coupon_totals]
+
+    pay_sum = sum((_dec2(p["amount"]) for p in active_p), Decimal("0.00"))
+    # Se houver pequena diferença entre soma de pagamentos e soma dos itens, ajusta proporcionalmente
+    # (o frontend já alerta e trava diferença > R$ 0,00 antes de gravar)
+    n_coupons = len(coupon_totals)
+    matrix: List[List[Decimal]] = [[Decimal("0.00")] * len(active_p) for _ in range(n_coupons)]
+
+    for c_idx, c_tot in enumerate(coupon_totals):
+        row_acc = Decimal("0.00")
+        for p_idx, p in enumerate(active_p):
+            p_amt = _dec2(p["amount"])
+            if p_idx == len(active_p) - 1:
+                share = c_tot - row_acc
+            else:
+                share = ((c_tot * p_amt) / pay_sum).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                # Garante não passar do total do cupom
+                if row_acc + share > c_tot:
+                    share = c_tot - row_acc
+            if share < Decimal("0.00"):
+                share = Decimal("0.00")
+            matrix[c_idx][p_idx] = share
+            row_acc += share
+
+        # Ajuste fino se ainda faltar centavos na linha do cupom
+        diff_row = c_tot - sum(matrix[c_idx], Decimal("0.00"))
+        if diff_row != Decimal("0.00"):
+            # Aplica no maior pagamento daquele cupom
+            best_j = max(range(len(active_p)), key=lambda j: matrix[c_idx][j])
+            matrix[c_idx][best_j] += diff_row
+
+    # Expande parcelas e vencimentos para cada cupom
+    result: List[List[Dict[str, Any]]] = []
+    for c_idx in range(n_coupons):
+        lanctos: List[Dict[str, Any]] = []
+        for p_idx, p in enumerate(active_p):
+            amt = matrix[c_idx][p_idx]
+            if amt <= Decimal("0.00"):
+                continue
+            b_date = _parse_date_flexible(p.get("base_date"), fallback=fallback_date) or fallback_date
+            inst = int(p.get("installments") or 1)
+            first_days = int(p.get("first_due_days") if p.get("first_due_days") is not None else (30 if inst > 1 else 0))
+            interval = int(p.get("interval_days") or 30)
+            lanctos.extend(
+                _expand_installments(
+                    cod_forma=int(p["cod_forma"]),
+                    nom_forma=str(p.get("nom_forma") or f"Forma {p['cod_forma']}"),
+                    amount=amt,
+                    installments=inst,
+                    base_date=b_date,
+                    first_due_days=first_days,
+                    interval_days=interval,
+                )
+            )
+        result.append(lanctos)
+    return result
+
+
+# ── Schemas Pydantic ─────────────────────────────────────────────────────────
+
+class TemplatePayload(BaseModel):
+    name: str = Field(..., min_length=2, max_length=150)
+    mode: str = Field(default="CONSOLIDATED")
+    sheet_name: Optional[str] = None
+    payment_sheet_name: Optional[str] = None
+    header_row: int = Field(default=1, ge=1, le=50)
+    column_mapping: Dict[str, Any] = Field(default_factory=dict)
+    payment_mapping: Dict[str, Any] = Field(default_factory=dict)
+    rules_config: Dict[str, Any] = Field(default_factory=dict)
+    default_pdve_code: Optional[int] = None
+    default_customer_code: Optional[int] = None
+
+
+class QuickCreateCustomerPayload(BaseModel):
+    nom_cli: str = Field(..., min_length=3, max_length=100)
+    cpf: Optional[str] = None
+    email: Optional[str] = None
+    company_id: Optional[int] = None
+
+
+class ValidateItemsPayload(BaseModel):
+    company_id: Optional[int] = None
+    cod_empresa: Optional[int] = None
+    cod_filial: Optional[int] = None
+    cod_local: Optional[int] = None
+    valida_saldo: bool = False
+    items: List[Dict[str, Any]]
+
+
+class PlanCouponsPayload(BaseModel):
+    company_id: Optional[int] = None
+    source_type: str = "SPREADSHEET_CONSOLIDATED"
+    split_mode: str = "AUTO_CAP"  # AUTO_CAP | FIXED_COUNT | INDIVIDUAL
+    max_coupon_amount: float = Field(default=10000.0, gt=0)
+    requested_coupon_count: Optional[int] = None
+    event_base_date: Optional[str] = None
+    items: List[Dict[str, Any]]
+    # Para modos consolidados: resumo financeiro
+    payments_summary: List[Dict[str, Any]] = Field(default_factory=list)
+    # Para modo INDIVIDUAL (PDV Cronuz ou planilha individual): vendas agrupadas
+    individual_sales: List[Dict[str, Any]] = Field(default_factory=list)
+    # Mapeamento de nome/canonical -> cod_forma Horus (usado no modo INDIVIDUAL)
+    payment_method_map: Dict[str, int] = Field(default_factory=dict)
+    payment_method_names: Dict[int, str] = Field(default_factory=dict)
+    credit_first_due_days: int = 30
+    credit_interval_days: int = 30
+
+
+class CommitClosingPayload(BaseModel):
+    company_id: Optional[int] = None
+    title: str = Field(..., min_length=2, max_length=255)
+    source_type: str
+    source_reference: Optional[str] = None
+    pos_session_id: Optional[int] = None
+    template_id: Optional[int] = None
+    event_base_date: Optional[str] = None
+    cod_empresa: int
+    cod_filial: int
+    cod_pdve: int
+    nom_pdve: Optional[str] = None
+    cod_pdv: int
+    nf_serieparam: int
+    cod_local: int
+    nro_caixa: int
+    tpo_nf: str = "NFCe"
+    cod_natureza: str = "5.102"
+    cod_cli: int
+    nom_cli: Optional[str] = None
+    max_coupon_amount: float = 10000.0
+    split_mode: str = "AUTO_CAP"
+    requested_coupon_count: Optional[int] = None
+    coupons: List[Dict[str, Any]]
+    is_test_coupon: bool = False
+
+
+# ── Endpoints ────────────────────────────────────────────────────────────────
+
+@router.get("/context")
+def get_event_closing_context(
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Carrega contexto completo da tela Fechamento de Eventos:
+      - Filiais autorizadas do seller (cmp_seller_branch)
+      - Parametrizações de PDV do Horus filtradas pelas filiais (CONFIGURACAO_PDVE)
+      - Formas de pagamento do Horus (FORMA_PAGTO)
+      - Modelos de planilha salvos (horus_event_closing_template)
+      - Sessões recentes do PDV Cronuz (pos_session)
+    """
+    cid = _resolve_company_id(current_user, company_id)
+    settings = _ensure_feature_enabled(db, current_user, cid)
+    branches, branch_pairs = _get_allowed_branch_pairs(db, cid, settings)
+
+    try:
+        client = HorusSQLClient(db, cid)
+        pdvs = _fetch_horus_pdvs(client, branch_pairs)
+        payment_methods = _fetch_horus_payment_methods(client)
+    except HorusSQLConfigError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        log.exception("[EventClosing] Erro ao conectar no Horus company=%s: %s", cid, e)
+        raise HTTPException(status_code=502, detail=f"Erro ao consultar Horus SQL: {e}")
+
+    templates = (
+        db.query(HorusEventClosingTemplate)
+        .filter(HorusEventClosingTemplate.company_id == cid)
+        .order_by(HorusEventClosingTemplate.updated_at.desc())
+        .all()
+    )
+    pos_sessions = (
+        db.query(POSSession)
+        .filter(POSSession.company_id == cid, POSSession.status != "DELETED")
+        .order_by(POSSession.opened_at.desc())
+        .limit(60)
+        .all()
+    )
+
+    return {
+        "company_id": cid,
+        "branches": branches,
+        "pdvs": pdvs,
+        "payment_methods": payment_methods,
+        "templates": [
+            {
+                "id": t.id,
+                "name": t.name,
+                "mode": t.mode,
+                "sheet_name": t.sheet_name,
+                "payment_sheet_name": t.payment_sheet_name,
+                "header_row": t.header_row,
+                "column_mapping": t.column_mapping or {},
+                "payment_mapping": t.payment_mapping or {},
+                "rules_config": t.rules_config or {},
+                "default_pdve_code": t.default_pdve_code,
+                "default_customer_code": t.default_customer_code,
+                "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+            }
+            for t in templates
+        ],
+        "pos_sessions": [
+            {
+                "id": s.id,
+                "code": s.code,
+                "title": s.title,
+                "status": s.status,
+                "total_sales_count": int(s.total_sales_count or 0),
+                "total_sales_amount": float(s.total_sales_amount or 0),
+                "opened_at": s.opened_at.isoformat() if s.opened_at else None,
+                "closed_at": s.closed_at.isoformat() if s.closed_at else None,
+            }
+            for s in pos_sessions
+        ],
+    }
+
+
+@router.get("/customers/search")
+def search_horus_customers(
+    q: str = Query("", max_length=120),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """Pesquisa clientes no Horus por Nome, Código ou CPF/CNPJ (sem exigir CPF)."""
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+    term = (q or "").strip()
+
+    try:
+        client = HorusSQLClient(db, cid)
+        if not term:
+            rows = client.query(
+                """
+                SELECT TOP 25 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO
+                FROM CLIENTES
+                WHERE COD_CLI = 1
+                   OR UPPER(NOM_CLI) LIKE '%CONSUMIDOR%'
+                   OR UPPER(NOM_CLI) LIKE '%FEIRA%'
+                   OR UPPER(NOM_CLI) LIKE '%EVENTO%'
+                ORDER BY CASE WHEN COD_CLI = 1 THEN 0 ELSE 1 END, COD_CLI DESC
+                """,
+                max_rows=30,
+            )
+        elif term.isdigit():
+            like_doc = f"%{term}%"
+            rows = client.query(
+                """
+                SELECT TOP 30 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO
+                FROM CLIENTES
+                WHERE COD_CLI = %s
+                   OR CPF LIKE %s
+                   OR CNPJ LIKE %s
+                   OR NOM_CLI LIKE %s
+                ORDER BY CASE WHEN COD_CLI = %s THEN 0 ELSE 1 END, NOM_CLI
+                """,
+                (int(term), like_doc, like_doc, like_doc, int(term)),
+                max_rows=30,
+            )
+        else:
+            like_txt = f"%{term}%"
+            rows = client.query(
+                """
+                SELECT TOP 30 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO
+                FROM CLIENTES
+                WHERE NOM_CLI LIKE %s
+                   OR CPF LIKE %s
+                   OR CNPJ LIKE %s
+                ORDER BY CASE WHEN COD_CLI = 1 THEN 0 ELSE 1 END, NOM_CLI
+                """,
+                (like_txt, like_txt, like_txt),
+                max_rows=30,
+            )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Erro ao pesquisar clientes no Horus: {e}")
+
+    return {
+        "customers": [
+            {
+                "cod_cli": int(r["COD_CLI"]),
+                "nom_cli": (r.get("NOM_CLI") or "").strip(),
+                "cpf": (r.get("CPF") or "").strip() or None,
+                "cnpj": (r.get("CNPJ") or "").strip() or None,
+                "email": (r.get("EMAIL") or "").strip() or None,
+                "tpo_pessoa": (r.get("TPO_PESSOA") or "F").strip(),
+                "sta_ativo": (r.get("STA_ATIVO") or "S").strip(),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.post("/customers/quick-create")
+def quick_create_horus_customer(
+    payload: QuickCreateCustomerPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Cadastra rapidamente um cliente de evento no Horus usando o modelo COD_CLI = 1
+    (CONSUMIDORES DIVERSOS — sem exigência de CPF/endereço).
+    """
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+    nom_cli = payload.nom_cli.strip().upper()[:100]
+    cpf_clean = re.sub(r"\D", "", payload.cpf or "") or None
+    email_clean = (payload.email or "").strip()[:100] or None
+    usu_tag = _horus_user_tag(current_user)
+
+    client = HorusSQLClient(db, cid)
+    conn = client.create_dedicated_connection(autocommit=False, timeout=60)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT ISNULL(MAX(COD_CLI), 0) + 1 AS NEXT_COD FROM CLIENTES WITH (UPDLOCK, HOLDLOCK)")
+            next_row = cur.fetchone()
+            next_cod = int(next_row["NEXT_COD"])
+
+            cur.execute(
+                """
+                INSERT INTO CLIENTES (
+                    COD_CLI, NOM_CLI, CPF, EMAIL, TPO_PESSOA, INSC_ESTADUAL,
+                    ASSINANTE_CLI, STA_APROV_FIN, DAT_CADASTRO, DAT_NASCIMENTO,
+                    DAT_ULT_ATL, NOM_USUARIO, NOM_RESP, STA_CONTRIBUINTE,
+                    COD_RESPONSAVEL, STA_ATIVO, STA_FIDELIDADE, ORGAO_PUBLICO,
+                    REVENDA, STATUS, ESTRANGEIRO
+                ) VALUES (
+                    %s, %s, %s, %s, 'F', 'ISENTO',
+                    'N', 'S', GETDATE(), '1900-01-01',
+                    GETDATE(), %s, %s, 'N',
+                    1, 'S', 'N', 'N',
+                    'N', 'C', 'N'
+                )
+                """,
+                (next_cod, nom_cli, cpf_clean, email_clean, usu_tag, usu_tag),
+            )
+        conn.commit()
+        return {
+            "cod_cli": next_cod,
+            "nom_cli": nom_cli,
+            "cpf": cpf_clean,
+            "email": email_clean,
+            "tpo_pessoa": "F",
+            "sta_ativo": "S",
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        log.exception("[EventClosing] Erro ao criar cliente rapido no Horus company=%s: %s", cid, e)
+        raise HTTPException(status_code=502, detail=f"Erro ao cadastrar cliente no Horus: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ── CRUD de Modelos de Planilha ──────────────────────────────────────────────
+
+@router.get("/templates")
+def list_templates(
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+    rows = (
+        db.query(HorusEventClosingTemplate)
+        .filter(HorusEventClosingTemplate.company_id == cid)
+        .order_by(HorusEventClosingTemplate.updated_at.desc())
+        .all()
+    )
+    return {
+        "templates": [
+            {
+                "id": t.id,
+                "name": t.name,
+                "mode": t.mode,
+                "sheet_name": t.sheet_name,
+                "payment_sheet_name": t.payment_sheet_name,
+                "header_row": t.header_row,
+                "column_mapping": t.column_mapping or {},
+                "payment_mapping": t.payment_mapping or {},
+                "rules_config": t.rules_config or {},
+                "default_pdve_code": t.default_pdve_code,
+                "default_customer_code": t.default_customer_code,
+                "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+            }
+            for t in rows
+        ]
+    }
+
+
+@router.post("/templates")
+def create_template(
+    payload: TemplatePayload,
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+    tpl = HorusEventClosingTemplate(
+        company_id=cid,
+        created_by_user_id=getattr(current_user, "id", None),
+        name=payload.name.strip(),
+        mode=payload.mode,
+        sheet_name=payload.sheet_name,
+        payment_sheet_name=payload.payment_sheet_name,
+        header_row=payload.header_row,
+        column_mapping=payload.column_mapping,
+        payment_mapping=payload.payment_mapping,
+        rules_config=payload.rules_config,
+        default_pdve_code=payload.default_pdve_code,
+        default_customer_code=payload.default_customer_code,
+    )
+    db.add(tpl)
+    db.commit()
+    db.refresh(tpl)
+    return {"id": tpl.id, "name": tpl.name, "mode": tpl.mode}
+
+
+@router.put("/templates/{template_id}")
+def update_template(
+    template_id: int,
+    payload: TemplatePayload,
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+    tpl = (
+        db.query(HorusEventClosingTemplate)
+        .filter(HorusEventClosingTemplate.id == template_id, HorusEventClosingTemplate.company_id == cid)
+        .first()
+    )
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Modelo não encontrado.")
+    tpl.name = payload.name.strip()
+    tpl.mode = payload.mode
+    tpl.sheet_name = payload.sheet_name
+    tpl.payment_sheet_name = payload.payment_sheet_name
+    tpl.header_row = payload.header_row
+    tpl.column_mapping = payload.column_mapping
+    tpl.payment_mapping = payload.payment_mapping
+    tpl.rules_config = payload.rules_config
+    tpl.default_pdve_code = payload.default_pdve_code
+    tpl.default_customer_code = payload.default_customer_code
+    db.commit()
+    return {"id": tpl.id, "name": tpl.name, "mode": tpl.mode}
+
+
+@router.delete("/templates/{template_id}")
+def delete_template(
+    template_id: int,
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+    tpl = (
+        db.query(HorusEventClosingTemplate)
+        .filter(HorusEventClosingTemplate.id == template_id, HorusEventClosingTemplate.company_id == cid)
+        .first()
+    )
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Modelo não encontrado.")
+    db.delete(tpl)
+    db.commit()
+    return {"deleted": True}
+
+
+# ── Upload & Leitura de Planilhas ────────────────────────────────────────────
+
+@router.post("/spreadsheet/inspect")
+async def inspect_spreadsheet(
+    file: UploadFile = File(...),
+    sheet_name: Optional[str] = Form(None),
+    header_row: int = Form(1),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Inspeciona a planilha enviada (.xlsx / .csv — limite 10 MB):
+      - Lista abas disponíveis
+      - Extrai cabeçalhos + 12 linhas de preview
+      - Auto-sugere o mapeamento das colunas obrigatórias (ISBN, Qtd, Valor)
+      - Detecta automaticamente aba secundária de resumo financeiro (ex: Planilha2)
+    """
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    raw_bytes = await file.read(MAX_SPREADSHEET_BYTES + 1)
+    if len(raw_bytes) > MAX_SPREADSHEET_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="O arquivo excede o limite máximo permitido de 10 MB para planilhas de eventos.",
+        )
+
+    sheets = _read_uploaded_spreadsheet(raw_bytes, file.filename or "planilha.xlsx")
+    sheet_names = list(sheets.keys())
+    if not sheet_names:
+        raise HTTPException(status_code=400, detail="Planilha vazia.")
+
+    active_sheet = sheet_name if sheet_name in sheets else sheet_names[0]
+    rows = sheets[active_sheet]
+
+    hdr_idx = max(0, int(header_row or 1) - 1)
+    headers_raw = rows[hdr_idx] if hdr_idx < len(rows) else []
+    headers = [str(c).strip() if c is not None and str(c).strip() else f"Coluna {i + 1}" for i, c in enumerate(headers_raw)]
+
+    preview_rows = []
+    for r in rows[hdr_idx + 1 : hdr_idx + 13]:
+        row_obj = {}
+        for i, h in enumerate(headers):
+            val = r[i] if i < len(r) else None
+            row_obj[h] = "" if val is None else str(val).strip()
+        preview_rows.append(row_obj)
+
+    suggested_mapping = _suggest_column_mapping(headers)
+
+    # Verifica se outra aba possui resumo financeiro (como Planilha2 da Feira POA)
+    detected_payment_sheet = None
+    detected_payments: List[Dict[str, Any]] = []
+    for s_name in sheet_names:
+        if s_name == active_sheet:
+            continue
+        p_sum = _extract_payment_summary_from_sheet(sheets[s_name])
+        if p_sum:
+            detected_payment_sheet = s_name
+            detected_payments = p_sum
+            break
+
+    return {
+        "filename": file.filename,
+        "sheet_names": sheet_names,
+        "active_sheet": active_sheet,
+        "header_row": hdr_idx + 1,
+        "total_rows": max(0, len(rows) - (hdr_idx + 1)),
+        "headers": headers,
+        "preview_rows": preview_rows,
+        "suggested_mapping": suggested_mapping,
+        "detected_payment_sheet": detected_payment_sheet,
+        "detected_payments": detected_payments,
+    }
+
+
+@router.post("/spreadsheet/parse")
+async def parse_and_validate_spreadsheet(
+    file: UploadFile = File(...),
+    mode: str = Form("CONSOLIDATED"),
+    sheet_name: Optional[str] = Form(None),
+    payment_sheet_name: Optional[str] = Form(None),
+    header_row: int = Form(1),
+    column_mapping_json: str = Form("{}"),
+    cod_empresa: Optional[int] = Form(None),
+    cod_filial: Optional[int] = Form(None),
+    cod_local: Optional[int] = Form(None),
+    valida_saldo: bool = Form(False),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Faz o parsing completo da planilha usando o mapeamento escolhido e cruza todos os ISBNs
+    em lote no Horus ERP, retornando itens enriquecidos + divergências + resumo financeiro detectado.
+    """
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    raw_bytes = await file.read(MAX_SPREADSHEET_BYTES + 1)
+    if len(raw_bytes) > MAX_SPREADSHEET_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="O arquivo excede o limite máximo permitido de 10 MB para planilhas de eventos.",
+        )
+
+    try:
+        col_map = json.loads(column_mapping_json or "{}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Mapeamento de colunas JSON inválido.")
+
+    if not col_map.get("isbn") or not col_map.get("quantity") or not col_map.get("net_value"):
+        raise HTTPException(
+            status_code=400,
+            detail="Mapeie obrigatoriamente as colunas de ISBN/EAN, Quantidade e Valor Vendido.",
+        )
+
+    sheets = _read_uploaded_spreadsheet(raw_bytes, file.filename or "planilha.xlsx")
+    active_sheet = sheet_name if sheet_name in sheets else list(sheets.keys())[0]
+    rows = sheets[active_sheet]
+
+    hdr_idx = max(0, int(header_row or 1) - 1)
+    if hdr_idx >= len(rows):
+        raise HTTPException(status_code=400, detail="Linha de cabeçalho fora do limite da planilha.")
+
+    headers = [str(c).strip() if c is not None and str(c).strip() else f"Coluna {i + 1}" for i, c in enumerate(rows[hdr_idx])]
+    idx_by_name = {h: i for i, h in enumerate(headers)}
+
+    def _col_idx(key: str) -> Optional[int]:
+        col_name = col_map.get(key)
+        if not col_name:
+            return None
+        return idx_by_name.get(str(col_name).strip())
+
+    i_isbn = _col_idx("isbn")
+    i_qty = _col_idx("quantity")
+    i_net = _col_idx("net_value")
+    i_gross = _col_idx("gross_value")
+    i_desc = _col_idx("description")
+    i_ret = _col_idx("returned_qty")
+    i_cupom = _col_idx("coupon_ref")
+    i_date = _col_idx("sale_date")
+    i_pay = _col_idx("payment_method")
+    i_inst = _col_idx("installments")
+
+    if i_isbn is None or i_qty is None or i_net is None:
+        raise HTTPException(status_code=400, detail="Uma ou mais colunas obrigatórias mapeadas não foram encontradas na aba selecionada.")
+
+    net_type = str(col_map.get("net_value_type") or "TOTAL").upper()
+    gross_type = str(col_map.get("gross_value_type") or "TOTAL").upper()
+
+    parsed_items: List[Dict[str, Any]] = []
+    for r_offset, r in enumerate(rows[hdr_idx + 1 :], start=hdr_idx + 2):
+        # Ignora linhas totalmente em branco
+        if not any(cell is not None and str(cell).strip() != "" for cell in r):
+            continue
+
+        raw_isbn = r[i_isbn] if i_isbn < len(r) else None
+        isbn = _clean_isbn(raw_isbn)
+        desc = str(r[i_desc]).strip() if (i_desc is not None and i_desc < len(r) and r[i_desc] is not None) else ""
+        # Ignora linha de rodapé "TOTAL" sem ISBN
+        if not isbn and (not desc or "total" in _norm_text(desc)):
+            continue
+
+        qty_raw = _parse_br_us_number(r[i_qty] if i_qty < len(r) else 0)
+        ret_raw = _parse_br_us_number(r[i_ret] if (i_ret is not None and i_ret < len(r)) else 0)
+        qty = int(round(qty_raw - ret_raw))
+
+        net_raw = _parse_br_us_number(r[i_net] if i_net < len(r) else 0)
+        net_total = round(net_raw * max(qty, 0), 2) if net_type == "UNIT" else round(net_raw, 2)
+
+        gross_unit = 0.0
+        if i_gross is not None and i_gross < len(r):
+            gross_raw = _parse_br_us_number(r[i_gross])
+            if gross_raw > 0:
+                gross_unit = round(gross_raw, 2) if gross_type == "UNIT" else (round(gross_raw / qty, 2) if qty > 0 else 0.0)
+
+        coupon_ref = str(r[i_cupom]).strip() if (i_cupom is not None and i_cupom < len(r) and r[i_cupom] is not None) else None
+        sale_dt = _parse_date_flexible(r[i_date] if (i_date is not None and i_date < len(r)) else None)
+        pay_m = str(r[i_pay]).strip() if (i_pay is not None and i_pay < len(r) and r[i_pay] is not None) else None
+        inst_n = int(round(_parse_br_us_number(r[i_inst]))) if (i_inst is not None and i_inst < len(r) and r[i_inst] is not None) else 1
+
+        parsed_items.append({
+            "row_id": f"xl-{r_offset}",
+            "row_number": r_offset,
+            "isbn": isbn,
+            "description": desc,
+            "quantity": qty,
+            "net_total": net_total,
+            "gross_unit": gross_unit,
+            "coupon_ref": coupon_ref,
+            "sale_date": sale_dt.isoformat() if sale_dt else None,
+            "payment_method": pay_m,
+            "installments": max(1, inst_n or 1),
+        })
+
+    if not parsed_items:
+        raise HTTPException(status_code=400, detail="Nenhum item válido encontrado na planilha com esse mapeamento.")
+
+    # Cruzamento em lote no Horus
+    try:
+        client = HorusSQLClient(db, cid)
+        isbn_map = _lookup_horus_items_by_isbn(
+            client,
+            [it["isbn"] for it in parsed_items],
+            cod_empresa=cod_empresa,
+            cod_filial=cod_filial,
+            cod_local=cod_local,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Erro ao cruzar ISBNs no Horus: {e}")
+
+    enriched_items, summary = _evaluate_item_divergences(parsed_items, isbn_map, valida_saldo=valida_saldo)
+
+    # Resumo financeiro da aba 2 (se informada)
+    detected_payments: List[Dict[str, Any]] = []
+    if payment_sheet_name and payment_sheet_name in sheets:
+        detected_payments = _extract_payment_summary_from_sheet(sheets[payment_sheet_name])
+
+    # Se modo INDIVIDUAL_COUPONS, também agrupa preview das vendas individuais
+    individual_sales: List[Dict[str, Any]] = []
+    if str(mode).upper() == "INDIVIDUAL_COUPONS":
+        by_ref: Dict[str, Dict[str, Any]] = {}
+        for it in enriched_items:
+            ref = it.get("coupon_ref") or f"LINHA-{it['row_number']}"
+            if ref not in by_ref:
+                by_ref[ref] = {
+                    "coupon_ref": ref,
+                    "sale_date": it.get("sale_date") or date.today().isoformat(),
+                    "payment_method": it.get("payment_method") or "DINHEIRO",
+                    "installments": int(it.get("installments") or 1),
+                    "items": [],
+                    "total_net": 0.0,
+                }
+            by_ref[ref]["items"].append(it)
+            by_ref[ref]["total_net"] = round(by_ref[ref]["total_net"] + float(it["net_total"]), 2)
+        individual_sales = list(by_ref.values())
+
+    return {
+        "filename": file.filename,
+        "mode": mode,
+        "items": enriched_items,
+        "summary": summary,
+        "detected_payments": detected_payments,
+        "individual_sales": individual_sales,
+    }
+
+
+# ── Origem: PDV do Cronuz ────────────────────────────────────────────────────
+
+@router.get("/pos-sessions/{session_id}/sales")
+def load_cronuz_pos_session_sales(
+    session_id: int,
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    include_already_sent: bool = Query(False),
+    cod_empresa: Optional[int] = Query(None),
+    cod_filial: Optional[int] = Query(None),
+    cod_local: Optional[int] = Query(None),
+    valida_saldo: bool = Query(False),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Carrega as vendas realizadas no PDV do Cronuz para uma sessão/evento,
+    com decomposição completa de pagamentos/parcelas/MISTO, trava anti-duplicidade
+    e cruzamento em lote com o Horus ERP via ISBN.
+    """
+    from app.api.pos import _parse_payment_breakdown
+
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    session_obj = (
+        db.query(POSSession)
+        .filter(POSSession.id == session_id, POSSession.company_id == cid)
+        .first()
+    )
+    if not session_obj:
+        raise HTTPException(status_code=404, detail="Sessão do PDV Cronuz não encontrada.")
+
+    q = (
+        db.query(POSSale)
+        .filter(
+            POSSale.company_id == cid,
+            POSSale.session_id == session_id,
+            POSSale.status == "COMPLETED",
+        )
+        .order_by(POSSale.sold_at.asc(), POSSale.id.asc())
+    )
+    sales = q.all()
+
+    # Verifica quais vendas já foram enviadas anteriormente em fechamentos
+    sent_rows = (
+        db.query(HorusEventClosingCoupon.source_pos_sale_id, HorusEventClosingCoupon.horus_cod_serie)
+        .filter(
+            HorusEventClosingCoupon.company_id == cid,
+            HorusEventClosingCoupon.source_pos_sale_id.isnot(None),
+            HorusEventClosingCoupon.status == "SENT",
+        )
+        .all()
+    )
+    already_sent_map = {int(r[0]): r[1] for r in sent_rows}
+
+    d_from = _parse_date_flexible(date_from)
+    d_to = _parse_date_flexible(date_to)
+
+    flat_items: List[Dict[str, Any]] = []
+    sales_payload: List[Dict[str, Any]] = []
+    payment_totals: Dict[str, float] = {"CREDITO": 0.0, "DEBITO": 0.0, "DINHEIRO": 0.0, "PIX": 0.0, "OUTROS": 0.0}
+
+    for s in sales:
+        sold_dt_brt = s.sold_at.astimezone(BRT_TZ) if s.sold_at and s.sold_at.tzinfo else s.sold_at
+        sale_day = sold_dt_brt.date() if sold_dt_brt else date.today()
+        if d_from and sale_day < d_from:
+            continue
+        if d_to and sale_day > d_to:
+            continue
+
+        already_sent_serie = already_sent_map.get(s.id)
+        if already_sent_serie and not include_already_sent:
+            continue
+
+        total_amt = round(float(s.total_amount or 0.0), 2)
+        subtotal_amt = round(float(s.subtotal or total_amt), 2)
+        discount_amt = round(float(s.discount or 0.0), 2)
+
+        # Decompõe pagamento com parcelas por perna (inclusive MISTO)
+        breakdown_map, display_label, _, installments = _parse_payment_breakdown(
+            s.payment_method, s.payment_details, total_amt
+        )
+        payment_legs: List[Dict[str, Any]] = []
+        details_obj = {}
+        if s.payment_details:
+            try:
+                details_obj = json.loads(s.payment_details) if isinstance(s.payment_details, str) else s.payment_details
+            except Exception:
+                details_obj = {}
+
+        if (s.payment_method or "").upper() == "MISTO" and isinstance(details_obj.get("payments"), list):
+            for p in details_obj["payments"]:
+                m = str(p.get("method") or "OUTROS").upper().strip()
+                a = round(float(p.get("amount") or 0.0), 2)
+                inst = int(p.get("installments") or 1)
+                if a > 0:
+                    payment_legs.append({"canonical": m, "amount": a, "installments": inst})
+                    payment_totals[m if m in payment_totals else "OUTROS"] += a
+        else:
+            for k, v in breakdown_map.items():
+                if v > 0:
+                    inst = int(installments or 1) if k == "CREDITO" else 1
+                    payment_legs.append({"canonical": k, "amount": round(v, 2), "installments": inst})
+                    payment_totals[k if k in payment_totals else "OUTROS"] += round(v, 2)
+
+        # Rateia eventual desconto de cabeçalho proporcionalmente nos itens da venda
+        sale_items_raw = list(s.items or [])
+        items_gross_sum = sum((float(si.total_price or 0.0) for si in sale_items_raw), 0.0)
+        sale_item_ids: List[str] = []
+
+        acc_net = Decimal("0.00")
+        target_net = _dec2(total_amt)
+        for idx_i, si in enumerate(sale_items_raw):
+            qty = int(round(float(si.quantity or 0)))
+            item_tot_raw = _dec2(si.total_price or 0)
+            if discount_amt > 0 and items_gross_sum > 0:
+                if idx_i == len(sale_items_raw) - 1:
+                    item_net = max(Decimal("0.00"), target_net - acc_net)
+                else:
+                    ratio = Decimal(str(float(item_tot_raw) / items_gross_sum))
+                    item_net = _dec2(target_net * ratio)
+                acc_net += item_net
+            else:
+                item_net = item_tot_raw
+                acc_net += item_net
+
+            rid = f"pos-{s.id}-{si.id}"
+            sale_item_ids.append(rid)
+            flat_items.append({
+                "row_id": rid,
+                "row_number": len(flat_items) + 1,
+                "isbn": _clean_isbn(si.barcode),
+                "description": si.title,
+                "quantity": qty,
+                "gross_unit": float(si.unit_price or 0),
+                "net_total": float(item_net),
+                "coupon_ref": s.sale_number,
+                "sale_date": sale_day.isoformat(),
+                "payment_method": display_label,
+                "installments": installments or 1,
+                "source_pos_sale_id": s.id,
+            })
+
+        sales_payload.append({
+            "pos_sale_id": s.id,
+            "coupon_ref": s.sale_number,
+            "sale_date": sale_day.isoformat(),
+            "sold_at": sold_dt_brt.isoformat() if sold_dt_brt else None,
+            "customer_name": s.customer_name,
+            "customer_document": s.customer_document,
+            "payment_display": display_label,
+            "payment_legs": payment_legs,
+            "subtotal": subtotal_amt,
+            "discount": discount_amt,
+            "total_net": total_amt,
+            "item_row_ids": sale_item_ids,
+            "already_sent_cod_serie": already_sent_serie,
+        })
+
+    # Cruzamento em lote no Horus
+    try:
+        client = HorusSQLClient(db, cid)
+        isbn_map = _lookup_horus_items_by_isbn(
+            client,
+            [it["isbn"] for it in flat_items],
+            cod_empresa=cod_empresa,
+            cod_filial=cod_filial,
+            cod_local=cod_local,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Erro ao cruzar ISBNs no Horus: {e}")
+
+    enriched_items, summary = _evaluate_item_divergences(flat_items, isbn_map, valida_saldo=valida_saldo)
+
+    detected_payments = [
+        {"label": k, "canonical": k, "amount": round(v, 2)}
+        for k, v in payment_totals.items()
+        if round(v, 2) > 0
+    ]
+
+    return {
+        "session": {
+            "id": session_obj.id,
+            "code": session_obj.code,
+            "title": session_obj.title,
+            "status": session_obj.status,
+        },
+        "items": enriched_items,
+        "summary": summary,
+        "sales": sales_payload,
+        "detected_payments": detected_payments,
+        "skipped_already_sent_count": len(already_sent_map) if not include_already_sent else 0,
+    }
+
+
+# ── Re-validação Inline de Divergências ──────────────────────────────────────
+
+@router.post("/validate-items")
+def revalidate_items(
+    payload: ValidateItemsPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """Re-cruza a lista editada pelo usuário contra o Horus (ISBN, Capa e Saldo do Local)."""
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    try:
+        client = HorusSQLClient(db, cid)
+        isbn_map = _lookup_horus_items_by_isbn(
+            client,
+            [it.get("isbn", "") for it in payload.items],
+            cod_empresa=payload.cod_empresa,
+            cod_filial=payload.cod_filial,
+            cod_local=payload.cod_local,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Erro ao validar itens no Horus: {e}")
+
+    enriched, summary = _evaluate_item_divergences(payload.items, isbn_map, valida_saldo=payload.valida_saldo)
+    return {"items": enriched, "summary": summary}
+
+
+# ── Planejamento / Divisão Inteligente de Cupons e Rateio ────────────────────
+
+@router.post("/plan-coupons")
+def plan_event_coupons(
+    payload: PlanCouponsPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Gera a prévia completa dos cupons a serem pré-salvos no Horus:
+      - AUTO_CAP: menor número de cupons sem ultrapassar max_coupon_amount (padrão R$ 10.000)
+      - FIXED_COUNT: divide exatamente em N cupons (ex: 3 vendas), balanceando os valores e respeitando o teto
+      - INDIVIDUAL: 1 cupom por venda do PDV Cronuz ou planilha individual (quebrando só se alguma venda > teto)
+    """
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    cap = _dec2(payload.max_coupon_amount)
+    base_date = _parse_date_flexible(payload.event_base_date, fallback=date.today()) or date.today()
+    mode = str(payload.split_mode or "AUTO_CAP").upper()
+
+    valid_items = [
+        it for it in payload.items
+        if it.get("cod_item") and int(it.get("quantity") or 0) > 0 and _dec2(it.get("net_total")) > Decimal("0.00")
+    ]
+    if not valid_items:
+        raise HTTPException(status_code=400, detail="Nenhum item válido para gerar cupons.")
+
+    planned_coupons: List[Dict[str, Any]] = []
+
+    if mode == "INDIVIDUAL" and payload.individual_sales:
+        item_by_row_id = {str(it.get("row_id")): it for it in valid_items}
+        seq = 0
+        for sale in payload.individual_sales:
+            sale_dt = _parse_date_flexible(sale.get("sale_date"), fallback=base_date) or base_date
+            s_items: List[Dict[str, Any]] = []
+            if sale.get("item_row_ids"):
+                for rid in sale["item_row_ids"]:
+                    if str(rid) in item_by_row_id:
+                        s_items.append(item_by_row_id[str(rid)])
+            elif sale.get("items"):
+                for si in sale["items"]:
+                    rid = str(si.get("row_id") or "")
+                    if rid in item_by_row_id:
+                        s_items.append(item_by_row_id[rid])
+            if not s_items:
+                continue
+
+            # Constrói pagamentos dessa venda individual
+            sale_pay_entries: List[Dict[str, Any]] = []
+            legs = sale.get("payment_legs") or []
+            if not legs and sale.get("payment_method"):
+                legs = [{
+                    "canonical": str(sale.get("payment_method")).upper(),
+                    "amount": sum(float(x["net_total"]) for x in s_items),
+                    "installments": int(sale.get("installments") or 1),
+                }]
+
+            for leg in legs:
+                canon = str(leg.get("canonical") or "OUTROS").upper()
+                cod_f = payload.payment_method_map.get(canon) or payload.payment_method_map.get("OUTROS")
+                if not cod_f and payload.payment_method_map:
+                    cod_f = next(iter(payload.payment_method_map.values()))
+                if not cod_f:
+                    raise HTTPException(status_code=400, detail=f"Mapeie a forma de pagamento '{canon}' para um código do Horus.")
+                inst = int(leg.get("installments") or 1)
+                is_credit = canon in ("CREDITO", "TEF")
+                sale_pay_entries.append({
+                    "cod_forma": int(cod_f),
+                    "nom_forma": payload.payment_method_names.get(int(cod_f), canon),
+                    "amount": float(leg.get("amount") or 0),
+                    "installments": inst if is_credit else 1,
+                    "first_due_days": payload.credit_first_due_days if is_credit else 0,
+                    "interval_days": payload.credit_interval_days,
+                    "base_date": sale_dt.isoformat(),
+                })
+
+            # Se a venda individual couber no teto, 1 cupom; senão fatia em sub-cupons
+            sub_bins: List[List[Dict[str, Any]]] = []
+            sub_totals: List[Decimal] = []
+            for raw_it in s_items:
+                for piece in _split_oversized_item(raw_it, cap):
+                    p_net = _dec2(piece["net_total"])
+                    placed = False
+                    for b_i in range(len(sub_bins)):
+                        if sub_totals[b_i] + p_net <= cap:
+                            sub_bins[b_i].append(piece)
+                            sub_totals[b_i] += p_net
+                            placed = True
+                            break
+                    if not placed:
+                        sub_bins.append([piece])
+                        sub_totals.append(p_net)
+
+            prorated_pays = _prorate_payments_across_coupons(sub_totals, sale_pay_entries, sale_dt)
+            for b_i, b_items in enumerate(sub_bins):
+                seq += 1
+                horus_lines = []
+                for it in b_items:
+                    horus_lines.extend(_expand_item_lines_for_horus(it))
+                subtotal_gross = sum((_dec2(Decimal(str(l["vlr_bruto_item"])) * l["quantity"]) for l in horus_lines), Decimal("0.00"))
+                total_net = sum((_dec2(l["vlr_total_liquido"]) for l in horus_lines), Decimal("0.00"))
+                planned_coupons.append({
+                    "coupon_seq": seq,
+                    "source_coupon_ref": f"{sale.get('coupon_ref') or seq}" + (f" ({b_i + 1}/{len(sub_bins)})" if len(sub_bins) > 1 else ""),
+                    "source_pos_sale_id": sale.get("pos_sale_id"),
+                    "sale_date": sale_dt.isoformat(),
+                    "items": horus_lines,
+                    "items_count": len(horus_lines),
+                    "total_qty": sum(int(l["quantity"]) for l in horus_lines),
+                    "subtotal_gross": float(subtotal_gross),
+                    "total_discount": float(max(Decimal("0.00"), subtotal_gross - total_net)),
+                    "total_net": float(total_net),
+                    "payments": prorated_pays[b_i],
+                    "payments_total": float(sum((_dec2(p["amount"]) for p in prorated_pays[b_i]), Decimal("0.00"))),
+                })
+    else:
+        # Modo Consolidado: AUTO_CAP ou FIXED_COUNT
+        # 1. Agrupa mesmo cod_item (opcionalmente preservando linhas já distintas) e fatia itens > cap
+        pieces: List[Dict[str, Any]] = []
+        for it in valid_items:
+            pieces.extend(_split_oversized_item(it, cap))
+        # Ordena do maior para o menor (First-Fit Decreasing)
+        pieces.sort(key=lambda x: float(x["net_total"]), reverse=True)
+
+        total_all = sum((_dec2(p["net_total"]) for p in pieces), Decimal("0.00"))
+        min_needed = max(1, int(math.ceil(float(total_all) / float(cap))))
+
+        bins: List[List[Dict[str, Any]]] = []
+        bin_totals: List[Decimal] = []
+
+        if mode == "FIXED_COUNT" and payload.requested_coupon_count and payload.requested_coupon_count >= 1:
+            req_n = int(payload.requested_coupon_count)
+            if req_n < min_needed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"O total líquido (R$ {float(total_all):,.2f}) não cabe em {req_n} venda(s) "
+                        f"respeitando o teto de R$ {float(cap):,.2f}. Mínimo necessário: {min_needed} venda(s)."
+                    ),
+                )
+            bins = [[] for _ in range(req_n)]
+            bin_totals = [Decimal("0.00") for _ in range(req_n)]
+            for piece in pieces:
+                p_net = _dec2(piece["net_total"])
+                # Escolhe o bin com menor total que comporte o item dentro do teto
+                candidates = [i for i in range(req_n) if bin_totals[i] + p_net <= cap]
+                if candidates:
+                    best_i = min(candidates, key=lambda i: bin_totals[i])
+                    bins[best_i].append(piece)
+                    bin_totals[best_i] += p_net
+                else:
+                    # Caso de empacotamento apertado: abre novo bin de segurança
+                    bins.append([piece])
+                    bin_totals.append(p_net)
+            # Remove bins eventualmente vazios (caso haja menos itens que cupons pedidos)
+            paired = [(b, t) for b, t in zip(bins, bin_totals) if b]
+            bins = [x[0] for x in paired]
+            bin_totals = [x[1] for x in paired]
+        else:
+            # AUTO_CAP (First-Fit Decreasing)
+            for piece in pieces:
+                p_net = _dec2(piece["net_total"])
+                placed = False
+                for i in range(len(bins)):
+                    if bin_totals[i] + p_net <= cap:
+                        bins[i].append(piece)
+                        bin_totals[i] += p_net
+                        placed = True
+                        break
+                if not placed:
+                    bins.append([piece])
+                    bin_totals.append(p_net)
+
+        prorated_pays = _prorate_payments_across_coupons(bin_totals, payload.payments_summary, base_date)
+        for idx, b_items in enumerate(bins):
+            horus_lines = []
+            for it in b_items:
+                horus_lines.extend(_expand_item_lines_for_horus(it))
+            subtotal_gross = sum((_dec2(Decimal(str(l["vlr_bruto_item"])) * l["quantity"]) for l in horus_lines), Decimal("0.00"))
+            total_net = sum((_dec2(l["vlr_total_liquido"]) for l in horus_lines), Decimal("0.00"))
+            planned_coupons.append({
+                "coupon_seq": idx + 1,
+                "source_coupon_ref": f"Lote {idx + 1}/{len(bins)}",
+                "source_pos_sale_id": None,
+                "sale_date": base_date.isoformat(),
+                "items": horus_lines,
+                "items_count": len(horus_lines),
+                "total_qty": sum(int(l["quantity"]) for l in horus_lines),
+                "subtotal_gross": float(subtotal_gross),
+                "total_discount": float(max(Decimal("0.00"), subtotal_gross - total_net)),
+                "total_net": float(total_net),
+                "payments": prorated_pays[idx],
+                "payments_total": float(sum((_dec2(p["amount"]) for p in prorated_pays[idx]), Decimal("0.00"))),
+            })
+
+    return {
+        "coupons_count": len(planned_coupons),
+        "total_net": float(sum((_dec2(c["total_net"]) for c in planned_coupons), Decimal("0.00"))),
+        "total_payments": float(sum((_dec2(c["payments_total"]) for c in planned_coupons), Decimal("0.00"))),
+        "coupons": planned_coupons,
+    }
+
+
+# ── Gravação Transacional Atômica no Horus (NF_SERIE / ITENS / LANCTOS) ─────
+
+def _fetch_ibpt_default_for_branch(client: HorusSQLClient, cod_empresa: int, cod_filial: int) -> Tuple[float, float]:
+    """Busca alíquotas IBPT padrão de livros (NCM 4901*) para a UF da filial no Horus."""
+    try:
+        uf_rows = client.query(
+            """
+            SELECT TOP 1 u.SIGLA_UF
+            FROM FILIAL_GERAL f
+            LEFT JOIN TABELA_UF u ON u.COD_UF = f.COD_UF
+            WHERE f.COD_EMPRESA = %s AND f.COD_FILIAL = %s
+            """,
+            (cod_empresa, cod_filial),
+            max_rows=1,
+        )
+        sigla_uf = (uf_rows[0].get("SIGLA_UF") or "SP").strip().upper() if uf_rows else "SP"
+        ibpt_rows = client.query(
+            """
+            SELECT TOP 1 ALIQ_NACIONAL, ALIQ_ESTADUAL
+            FROM IBPTAX
+            WHERE UF = %s AND NCM LIKE '4901%%'
+            """,
+            (sigla_uf,),
+            max_rows=1,
+        )
+        if ibpt_rows:
+            return (
+                float(ibpt_rows[0].get("ALIQ_NACIONAL") or 13.45),
+                float(ibpt_rows[0].get("ALIQ_ESTADUAL") or 18.0),
+            )
+    except Exception as e:
+        log.debug("[EventClosing] Fallback IBPTAX: %s", e)
+    return (13.45, 18.0)
+
+
+@router.post("/commit")
+def commit_event_closing_to_horus(
+    payload: CommitClosingPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Pré-salva os cupons do evento diretamente no Horus SQL Server:
+      - NF_SERIE (TPO_SERIE = 'PDVNOV', STA_LANCTO = 'N', NF_SERIE = 'EVENTO: XXXX-Y')
+      - NF_SERIE_ITENS (com 4 casas decimais + IBPTAX + COD_NATUREZA)
+      - NF_SERIE_LANCTOS (formas de pagamento + parcelas + DAT_VENCIMENTO baseada na data da venda)
+
+    Cada cupom é gravado dentro de transação dedicada com UPDLOCK/HOLDLOCK para COD_SERIE.
+    Registra lote e cupons de auditoria no PostgreSQL do Cronuz.
+    """
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    if not payload.coupons:
+        raise HTTPException(status_code=400, detail="Nenhum cupom para gravar no Horus.")
+
+    cap = _dec2(payload.max_coupon_amount)
+    # Pré-validações rígidas de integridade financeira e teto
+    pos_sale_ids_to_check = []
+    for c in payload.coupons:
+        c_net = _dec2(c.get("total_net"))
+        if c_net <= Decimal("0.00"):
+            raise HTTPException(status_code=400, detail=f"Cupom #{c.get('coupon_seq')} possui valor líquido zerado.")
+        if c_net > cap:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cupom #{c.get('coupon_seq')} (R$ {float(c_net):,.2f}) ultrapassa o teto permitido de R$ {float(cap):,.2f}.",
+            )
+        pays = c.get("payments") or []
+        p_sum = sum((_dec2(p.get("amount")) for p in pays), Decimal("0.00"))
+        if abs(p_sum - c_net) > Decimal("0.01"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Divergência financeira no Cupom #{c.get('coupon_seq')}: "
+                    f"Itens = R$ {float(c_net):,.2f} vs Pagamentos = R$ {float(p_sum):,.2f}. Ajuste antes de enviar."
+                ),
+            )
+        if not (c.get("items") or []):
+            raise HTTPException(status_code=400, detail=f"Cupom #{c.get('coupon_seq')} está sem itens.")
+        if c.get("source_pos_sale_id"):
+            pos_sale_ids_to_check.append(int(c["source_pos_sale_id"]))
+
+    # Anti-duplicidade de vendas do PDV Cronuz
+    if pos_sale_ids_to_check:
+        dup = (
+            db.query(HorusEventClosingCoupon)
+            .filter(
+                HorusEventClosingCoupon.company_id == cid,
+                HorusEventClosingCoupon.source_pos_sale_id.in_(pos_sale_ids_to_check),
+                HorusEventClosingCoupon.status == "SENT",
+            )
+            .first()
+        )
+        if dup:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A venda PDV #{dup.source_pos_sale_id} já foi enviada ao Horus anteriormente (COD_SERIE {dup.horus_cod_serie}).",
+            )
+
+    # Cria lote no PostgreSQL para gerar ID sequencial de rastreio
+    total_qty = sum(int(c.get("total_qty") or 0) for c in payload.coupons)
+    total_gross = sum((_dec2(c.get("subtotal_gross")) for c in payload.coupons), Decimal("0.00"))
+    total_disc = sum((_dec2(c.get("total_discount")) for c in payload.coupons), Decimal("0.00"))
+    total_net = sum((_dec2(c.get("total_net")) for c in payload.coupons), Decimal("0.00"))
+
+    batch = HorusEventClosingBatch(
+        company_id=cid,
+        user_id=getattr(current_user, "id", None),
+        pos_session_id=payload.pos_session_id,
+        template_id=payload.template_id,
+        title=payload.title.strip(),
+        source_type=payload.source_type,
+        source_reference=payload.source_reference,
+        event_base_date=_parse_date_flexible(payload.event_base_date),
+        cod_empresa=payload.cod_empresa,
+        cod_filial=payload.cod_filial,
+        cod_pdve=payload.cod_pdve,
+        nom_pdve=payload.nom_pdve,
+        cod_pdv=payload.cod_pdv,
+        nf_serieparam=payload.nf_serieparam,
+        cod_local=payload.cod_local,
+        nro_caixa=payload.nro_caixa,
+        tpo_nf=payload.tpo_nf or "NFCe",
+        cod_cli=payload.cod_cli,
+        nom_cli=payload.nom_cli,
+        max_coupon_amount=cap,
+        split_mode=payload.split_mode,
+        requested_coupon_count=payload.requested_coupon_count,
+        total_items_qty=total_qty,
+        total_gross_amount=total_gross,
+        total_discount_amount=total_disc,
+        total_net_amount=total_net,
+        coupons_count=len(payload.coupons),
+        status="PROCESSING",
+        summary_json={"is_test_coupon": payload.is_test_coupon},
+    )
+    db.add(batch)
+    db.commit()
+    db.refresh(batch)
+
+    client = HorusSQLClient(db, cid)
+    aliq_nac, aliq_uf = _fetch_ibpt_default_for_branch(client, payload.cod_empresa, payload.cod_filial)
+    usu_tag = _horus_user_tag(current_user)
+    cod_natureza = (payload.cod_natureza or "5.102").strip()[:10]
+
+    conn = client.create_dedicated_connection(autocommit=False, timeout=180)
+    results_out: List[Dict[str, Any]] = []
+    sent_ok = 0
+    sent_err = 0
+
+    try:
+        for idx, c in enumerate(payload.coupons, start=1):
+            seq = int(c.get("coupon_seq") or idx)
+            label_prefix = "TESTE" if payload.is_test_coupon else "EVENTO"
+            # Limite varchar(20) em NF_SERIE.NF_SERIE
+            nf_serie_label = f"{label_prefix}:{batch.id:04d}-{seq}"[:20]
+            cod_serie_orig = f"CRZEVT{batch.id}-{seq}"[:40]
+            c_items = c.get("items") or []
+            c_pays = c.get("payments") or []
+
+            c_subtotal = _dec2(c.get("subtotal_gross"))
+            c_total_net = _dec2(c.get("total_net"))
+            c_total_disc = max(Decimal("0.00"), c_subtotal - c_total_net)
+            c_vlr_imp_nac = _dec2(c_total_net * Decimal(str(aliq_nac)) / Decimal("100"))
+            c_vlr_imp_uf = _dec2(c_total_net * Decimal(str(aliq_uf)) / Decimal("100"))
+
+            horus_cod_serie: Optional[int] = None
+            err_msg: Optional[str] = None
+            try:
+                with conn.cursor() as cur:
+                    # 1. Próximo COD_SERIE global com lock de concorrência
+                    cur.execute("SELECT ISNULL(MAX(COD_SERIE), 0) + 1 AS NEXT_SERIE FROM NF_SERIE WITH (UPDLOCK, HOLDLOCK)")
+                    next_row = cur.fetchone()
+                    horus_cod_serie = int(next_row["NEXT_SERIE"])
+
+                    # 2. Cabeçalho NF_SERIE (TPO_SERIE='PDVNOV', STA_LANCTO='N')
+                    cur.execute(
+                        """
+                        INSERT INTO NF_SERIE (
+                            COD_EMPRESA, COD_FILIAL, COD_SERIE, NF_SERIE, NF_SERIEPARAM,
+                            COD_CLI, COD_LOCAL, DAT_EMISSAO, DAT_LANCTO, STA_LANCTO,
+                            DAT_ULT_ATL, NOM_USU, TPO_SERIE, RESPONSAVEL, NF_INTEGRA,
+                            NRO_CAIXA, TPO_NF, VLR_TOTAL_LIQUIDO, TPO_DESCONTO,
+                            VLR_IMPOSTO, COD_SERIE_ORIG, SUBTOTAL, DESCONTO,
+                            COD_PDV, VLR_IMP_UF, VLR_FRETE
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, GETDATE(), GETDATE(), 'N',
+                            GETDATE(), %s, 'PDVNOV', %s, 'N',
+                            %s, %s, %s, 'I',
+                            %s, %s, %s, 0,
+                            %s, %s, 0
+                        )
+                        """,
+                        (
+                            payload.cod_empresa,
+                            payload.cod_filial,
+                            horus_cod_serie,
+                            nf_serie_label,
+                            payload.nf_serieparam,
+                            payload.cod_cli,
+                            payload.cod_local,
+                            usu_tag,
+                            usu_tag,
+                            payload.nro_caixa,
+                            (payload.tpo_nf or "NFCe")[:6],
+                            float(c_total_net),
+                            float(c_vlr_imp_nac),
+                            cod_serie_orig,
+                            float(c_subtotal),
+                            payload.cod_pdv,
+                            float(c_vlr_imp_uf),
+                        ),
+                    )
+
+                    # 3. Itens em NF_SERIE_ITENS (ID_SERIE_ITENS é IDENTITY)
+                    for item_idx, it in enumerate(c_items, start=1):
+                        it_tot_liq = _dec2(it["vlr_total_liquido"])
+                        it_imp_nac = _dec2(it_tot_liq * Decimal(str(aliq_nac)) / Decimal("100"))
+                        it_imp_uf = _dec2(it_tot_liq * Decimal(str(aliq_uf)) / Decimal("100"))
+                        cur.execute(
+                            """
+                            INSERT INTO NF_SERIE_ITENS (
+                                COD_EMPRESA, COD_FILIAL, COD_SERIE, COD_ITEM,
+                                QTD_ITENS, VLR_BRUTO_ITEM, VLR_DESCONTO_ITEM, VLR_LIQUIDO_ITEM,
+                                DAT_ULT_ATL, NOM_USU, STA_ITEM_SERIE, NUM_ITEM_IMP,
+                                VLR_TOTAL_LIQUIDO, ALIQ_IMPOSTO, VLR_IMPOSTO,
+                                ALIQ_IMP_UF, VLR_IMP_UF, COD_NATUREZA, ALIQ_ICMS
+                            ) VALUES (
+                                %s, %s, %s, %s,
+                                %s, %s, %s, %s,
+                                GETDATE(), %s, 'A', %s,
+                                %s, %s, %s,
+                                %s, %s, %s, 0
+                            )
+                            """,
+                            (
+                                payload.cod_empresa,
+                                payload.cod_filial,
+                                horus_cod_serie,
+                                int(it["cod_item"]),
+                                int(it["quantity"]),
+                                float(_dec4(it["vlr_bruto_item"])),
+                                float(_dec4(it["vlr_desconto_item"])),
+                                float(_dec4(it["vlr_liquido_item"])),
+                                usu_tag,
+                                item_idx,
+                                float(it_tot_liq),
+                                aliq_nac,
+                                float(it_imp_nac),
+                                aliq_uf,
+                                float(it_imp_uf),
+                                cod_natureza,
+                            ),
+                        )
+
+                    # 4. Pagamentos / Parcelas em NF_SERIE_LANCTOS
+                    for pay_idx, p in enumerate(c_pays, start=1):
+                        p_amt = _dec2(p.get("amount"))
+                        if p_amt <= Decimal("0.00"):
+                            continue
+                        due_dt = _parse_date_flexible(p.get("due_date"), fallback=date.today()) or date.today()
+                        cur.execute(
+                            """
+                            INSERT INTO NF_SERIE_LANCTOS (
+                                COD_EMPRESA, COD_FILIAL, COD_SERIE, NUM_LANCTO,
+                                COD_FORMA, DAT_VENCIMENTO, VLR_LANCTO,
+                                DAT_ULT_ATL, NOM_USU
+                            ) VALUES (
+                                %s, %s, %s, %s,
+                                %s, %s, %s,
+                                GETDATE(), %s
+                            )
+                            """,
+                            (
+                                payload.cod_empresa,
+                                payload.cod_filial,
+                                horus_cod_serie,
+                                pay_idx,
+                                int(p["cod_forma"]),
+                                datetime(due_dt.year, due_dt.month, due_dt.day, 0, 0, 0),
+                                float(p_amt),
+                                usu_tag,
+                            ),
+                        )
+
+                conn.commit()
+                sent_ok += 1
+            except Exception as ex:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                err_msg = str(ex)
+                sent_err += 1
+                horus_cod_serie = None
+                log.exception("[EventClosing] Falha ao gravar cupom seq=%s batch=%s: %s", seq, batch.id, ex)
+
+            coupon_rec = HorusEventClosingCoupon(
+                batch_id=batch.id,
+                company_id=cid,
+                source_pos_sale_id=c.get("source_pos_sale_id"),
+                coupon_seq=seq,
+                horus_cod_serie=horus_cod_serie,
+                horus_nf_serie_label=nf_serie_label,
+                horus_cod_serie_orig=cod_serie_orig,
+                source_coupon_ref=c.get("source_coupon_ref"),
+                sale_date=_parse_date_flexible(c.get("sale_date")),
+                items_count=len(c_items),
+                total_qty=int(c.get("total_qty") or sum(int(i["quantity"]) for i in c_items)),
+                subtotal_gross=c_subtotal,
+                total_discount=c_total_disc,
+                total_net=c_total_net,
+                payments_json=c_pays,
+                items_json=c_items,
+                status="SENT" if not err_msg else "FAILED",
+                error_message=err_msg,
+            )
+            db.add(coupon_rec)
+            db.commit()
+
+            results_out.append({
+                "coupon_seq": seq,
+                "horus_cod_serie": horus_cod_serie,
+                "horus_nf_serie_label": nf_serie_label,
+                "source_coupon_ref": c.get("source_coupon_ref"),
+                "total_net": float(c_total_net),
+                "items_count": len(c_items),
+                "payments_count": len(c_pays),
+                "status": "SENT" if not err_msg else "FAILED",
+                "error_message": err_msg,
+            })
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    batch.status = "SENT" if sent_err == 0 else ("PARTIAL_ERROR" if sent_ok > 0 else "FAILED")
+    db.commit()
+
+    return {
+        "batch_id": batch.id,
+        "status": batch.status,
+        "sent_ok": sent_ok,
+        "sent_err": sent_err,
+        "coupons": results_out,
+    }
+
+
+# ── Histórico de Lotes & Status ao Vivo no Horus ─────────────────────────────
+
+@router.get("/batches")
+def list_event_closing_batches(
+    limit: int = Query(30, ge=1, le=100),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """Lista lotes de fechamento enviados e consulta status ao vivo dos cupons no Horus."""
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    batches = (
+        db.query(HorusEventClosingBatch)
+        .filter(HorusEventClosingBatch.company_id == cid)
+        .order_by(HorusEventClosingBatch.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+    all_series = [
+        int(cp.horus_cod_serie)
+        for b in batches
+        for cp in (b.coupons or [])
+        if cp.horus_cod_serie is not None
+    ]
+
+    horus_status_map: Dict[int, Dict[str, Any]] = {}
+    if all_series:
+        try:
+            client = HorusSQLClient(db, cid)
+            unique_s = sorted(set(all_series))
+            for i in range(0, len(unique_s), 300):
+                chunk = unique_s[i : i + 300]
+                ph = ",".join(["%s"] * len(chunk))
+                rows = client.query(
+                    f"""
+                    SELECT COD_SERIE, NF_SERIE, TPO_SERIE, STA_LANCTO, NRO_COO,
+                           DAT_PROCESSO, COD_RETORNO, VLR_TOTAL_LIQUIDO
+                    FROM NF_SERIE
+                    WHERE COD_SERIE IN ({ph})
+                    """,
+                    tuple(chunk),
+                    max_rows=500,
+                )
+                for r in rows:
+                    horus_status_map[int(r["COD_SERIE"])] = {
+                        "nf_serie": (r.get("NF_SERIE") or "").strip(),
+                        "tpo_serie": (r.get("TPO_SERIE") or "").strip(),
+                        "sta_lancto": (r.get("STA_LANCTO") or "").strip(),
+                        "nro_coo": r.get("NRO_COO"),
+                        "dat_processo": str(r.get("DAT_PROCESSO")) if r.get("DAT_PROCESSO") else None,
+                        "cod_retorno": r.get("COD_RETORNO"),
+                    }
+        except Exception as e:
+            log.warning("[EventClosing] Nao foi possivel consultar status ao vivo no Horus: %s", e)
+
+    out = []
+    for b in batches:
+        c_list = []
+        pending_count = 0
+        finalized_count = 0
+        cancelled_count = 0
+        for cp in (b.coupons or []):
+            hs = horus_status_map.get(int(cp.horus_cod_serie)) if cp.horus_cod_serie else None
+            live_state = "FAILED"
+            if cp.status == "SENT" and hs:
+                if hs["sta_lancto"] == "C":
+                    live_state = "CANCELLED"
+                    cancelled_count += 1
+                elif hs["tpo_serie"] == "PDVFIM" and hs["sta_lancto"] == "P":
+                    live_state = "FINALIZED"
+                    finalized_count += 1
+                else:
+                    live_state = "PENDING_PDV"
+                    pending_count += 1
+            elif cp.status == "SENT":
+                live_state = "NOT_FOUND_HORUS"
+
+            c_list.append({
+                "id": cp.id,
+                "coupon_seq": cp.coupon_seq,
+                "horus_cod_serie": cp.horus_cod_serie,
+                "horus_nf_serie_label": cp.horus_nf_serie_label,
+                "source_coupon_ref": cp.source_coupon_ref,
+                "sale_date": cp.sale_date.isoformat() if cp.sale_date else None,
+                "items_count": cp.items_count,
+                "total_qty": cp.total_qty,
+                "total_net": float(cp.total_net or 0),
+                "payments": cp.payments_json or [],
+                "status": cp.status,
+                "error_message": cp.error_message,
+                "live_state": live_state,
+                "horus_live": hs,
+            })
+
+        out.append({
+            "id": b.id,
+            "title": b.title,
+            "source_type": b.source_type,
+            "source_reference": b.source_reference,
+            "event_base_date": b.event_base_date.isoformat() if b.event_base_date else None,
+            "cod_empresa": b.cod_empresa,
+            "cod_filial": b.cod_filial,
+            "nom_pdve": b.nom_pdve,
+            "nro_caixa": b.nro_caixa,
+            "cod_local": b.cod_local,
+            "cod_cli": b.cod_cli,
+            "nom_cli": b.nom_cli,
+            "total_items_qty": b.total_items_qty,
+            "total_net_amount": float(b.total_net_amount or 0),
+            "coupons_count": b.coupons_count,
+            "status": b.status,
+            "pending_count": pending_count,
+            "finalized_count": finalized_count,
+            "cancelled_count": cancelled_count,
+            "created_at": b.created_at.isoformat() if b.created_at else None,
+            "coupons": c_list,
+        })
+
+    return {"batches": out}
