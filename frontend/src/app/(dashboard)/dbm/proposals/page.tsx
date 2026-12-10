@@ -246,7 +246,7 @@ export default function DbmProposalsListPage() {
                 clientSalesPeriod: Number(it.clientSalesX ?? it.clientSalesPeriod ?? 0),
                 clientSales365d: Number(it.generalSales365 ?? it.clientSales365d ?? 0),
                 generalSalesPeriod: Number(it.generalSalesX ?? it.generalSalesPeriod ?? 0),
-                boxQty: Number(it.boxUnits ?? it.boxQty ?? 12),
+                boxQty: Number(it.boxUnits ?? it.boxQty ?? it.units_per_box ?? 0),
               })),
             }),
           });
@@ -257,6 +257,8 @@ export default function DbmProposalsListPage() {
                 ...orig,
                 consignedQty: Number(enrichData.items[idx].consignedBalance ?? orig.consignedQty ?? 0),
                 clientSalesX: Number(enrichData.items[idx].clientSalesPeriod ?? orig.clientSalesX ?? 0),
+                horusStock: Number(enrichData.items[idx].horusStock ?? enrichData.items[idx].stockAvailable ?? orig.horusStock ?? orig.stockAvailable ?? 0),
+                boxUnits: Number(enrichData.items[idx].boxUnits ?? enrichData.items[idx].boxQty ?? orig.boxUnits ?? orig.boxQty ?? 0),
               }));
             }
           }
@@ -266,21 +268,30 @@ export default function DbmProposalsListPage() {
       }
 
       // Ordem exata solicitada:
-      // A -> Motivo (Origem), B -> ISBN, C -> Título, D -> Assunto, E -> Quantidade, F -> Consignado do cliente, G -> Vendas X Meses
-      const rows = consolidated.map((it) => {
-        const req = Number(it.requestedQty ?? it.quantity ?? 0);
-        const app = Number(it.approvedQty ?? req);
-        const qty = req > 0 ? req : app;
-        return {
-          Motivo: mapOriginLabel(it.originCategory || it.tabCategory),
-          ISBN: String(it.isbn || it.sku || ''),
-          Título: String(it.title || it.name || ''),
-          Assunto: String(it.subject || 'Geral'),
-          Quantidade: qty,
-          'Consignado do Cliente': Number(it.consignedQty ?? it.consignedBalance ?? 0),
-          [salesColHeader]: Number(it.clientSalesX ?? it.clientSalesPeriod ?? 0),
-        };
-      });
+      // A -> Motivo (Origem), B -> ISBN, C -> Título, D -> Assunto, E -> Quantidade,
+      // F -> Consignado do Cliente, G -> Vendas X Meses, H -> Estoque, I -> Qtd. por Caixa
+      // Ordenado por Quantidade crescente (menor para maior), com desempate alfabético por Título
+      const rows = consolidated
+        .map((it) => {
+          const req = Number(it.requestedQty ?? it.quantity ?? 0);
+          const app = Number(it.approvedQty ?? req);
+          const qty = req > 0 ? req : app;
+          return {
+            Motivo: mapOriginLabel(it.originCategory || it.tabCategory),
+            ISBN: String(it.isbn || it.sku || ''),
+            Título: String(it.title || it.name || ''),
+            Assunto: String(it.subject || 'Geral'),
+            Quantidade: qty,
+            'Consignado do Cliente': Number(it.consignedQty ?? it.consignedBalance ?? 0),
+            [salesColHeader]: Number(it.clientSalesX ?? it.clientSalesPeriod ?? 0),
+            Estoque: Number(it.horusStock ?? it.stockAvailable ?? 0),
+            'Qtd. por Caixa': Number(it.boxUnits ?? it.boxQty ?? it.units_per_box ?? 0),
+          };
+        })
+        .sort((a, b) => {
+          if (a.Quantidade !== b.Quantidade) return a.Quantidade - b.Quantidade;
+          return a.Título.localeCompare(b.Título, 'pt-BR', { numeric: true, sensitivity: 'base' });
+        });
 
       const worksheet = XLSX.utils.json_to_sheet(rows);
       worksheet['!cols'] = [
@@ -291,6 +302,8 @@ export default function DbmProposalsListPage() {
         { wch: 12 }, // E: Quantidade
         { wch: 22 }, // F: Consignado do Cliente
         { wch: 18 }, // G: Vendas X Meses
+        { wch: 12 }, // H: Estoque
+        { wch: 16 }, // I: Qtd. por Caixa
       ];
       const workbook = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(workbook, worksheet, 'Pedido Consolidado');

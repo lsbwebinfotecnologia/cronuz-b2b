@@ -1395,12 +1395,20 @@ export default function ProposalsDeskPage() {
       setIsSearchingManual(true);
       try {
         const res = await fetch(
-          `${API_URL}/dbm/proposals-desk/product-lookup?q=${encodeURIComponent(term)}&customer_id=${customer.id}&client_sales_days=${clientSalesDays}&general_sales_days=${generalSalesDays}&hide_ebooks=${hideEbooksInSearch}&hide_out_of_print=${hideOutOfPrintInSearch}&limit=12`,
+          `${API_URL}/dbm/proposals-desk/product-lookup?q=${encodeURIComponent(term)}&customer_id=${customer.id}&client_sales_days=${clientSalesDays}&general_sales_days=${generalSalesDays}&hide_ebooks=${hideEbooksInSearch}&hide_out_of_print=${hideOutOfPrintInSearch}&limit=25`,
           { headers: { 'Authorization': `Bearer ${getToken()}` } }
         );
         if (res.ok) {
           const data = await res.json();
-          const list = data.items || [];
+          const list = [...(data.items || [])].sort((a: any, b: any) => {
+            const aExact = String(a.isbn || '').trim() === term || String(a.sku || '').trim() === term ? 0 : 1;
+            const bExact = String(b.isbn || '').trim() === term || String(b.sku || '').trim() === term ? 0 : 1;
+            if (aExact !== bExact) return aExact - bExact;
+            return String(a.title || '').localeCompare(String(b.title || ''), 'pt-BR', {
+              numeric: true,
+              sensitivity: 'base',
+            });
+          });
           setManualSuggestions(list);
           setSelectedSuggestionIdx(0);
           setShowManualDropdown(list.length > 0);
@@ -2144,20 +2152,29 @@ export default function ProposalsDeskPage() {
     const salesColHeader = `Vendas ${monthsCount} ${monthsCount === 1 ? 'Mês' : 'Meses'}`;
 
     // Ordem exata solicitada:
-    // A -> Motivo (Origem), B -> ISBN, C -> Título, D -> Assunto, E -> Quantidade, F -> Consignado do cliente, G -> Vendas X Meses
-    const rows = proposalItems.map((it) => {
-      const originBadge = getOriginBadge(it.originCategory, it.tabCategory);
-      const qty = it.requestedQty > 0 ? it.requestedQty : it.approvedQty;
-      return {
-        Motivo: originBadge.label,
-        ISBN: it.isbn || '',
-        Título: it.title || '',
-        Assunto: it.subject || '',
-        Quantidade: Number(qty || 0),
-        'Consignado do Cliente': Number(it.consignedQty || 0),
-        [salesColHeader]: Number(it.clientSalesX || 0),
-      };
-    });
+    // A -> Motivo (Origem), B -> ISBN, C -> Título, D -> Assunto, E -> Quantidade,
+    // F -> Consignado do Cliente, G -> Vendas X Meses, H -> Estoque, I -> Qtd. por Caixa
+    // Ordenado por Quantidade crescente (menor para maior), com desempate alfabético por Título
+    const rows = proposalItems
+      .map((it) => {
+        const originBadge = getOriginBadge(it.originCategory, it.tabCategory);
+        const qty = it.requestedQty > 0 ? it.requestedQty : it.approvedQty;
+        return {
+          Motivo: originBadge.label,
+          ISBN: it.isbn || '',
+          Título: it.title || '',
+          Assunto: it.subject || '',
+          Quantidade: Number(qty || 0),
+          'Consignado do Cliente': Number(it.consignedQty || 0),
+          [salesColHeader]: Number(it.clientSalesX || 0),
+          Estoque: Number(it.horusStock ?? 0),
+          'Qtd. por Caixa': Number(it.boxUnits ?? 0),
+        };
+      })
+      .sort((a, b) => {
+        if (a.Quantidade !== b.Quantidade) return a.Quantidade - b.Quantidade;
+        return a.Título.localeCompare(b.Título, 'pt-BR', { numeric: true, sensitivity: 'base' });
+      });
 
     const worksheet = XLSX.utils.json_to_sheet(rows);
     worksheet['!cols'] = [
@@ -2168,6 +2185,8 @@ export default function ProposalsDeskPage() {
       { wch: 12 }, // E: Quantidade
       { wch: 22 }, // F: Consignado do Cliente
       { wch: 18 }, // G: Vendas X Meses
+      { wch: 12 }, // H: Estoque
+      { wch: 16 }, // I: Qtd. por Caixa
     ];
 
     const workbook = XLSX.utils.book_new();
@@ -3233,7 +3252,7 @@ export default function ProposalsDeskPage() {
                 {showManualDropdown && manualSuggestions.length > 0 && (
                   <div className="absolute left-0 right-0 mt-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl z-40 max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
                     {manualSuggestions.map((sug, sIdx) => {
-                      const sugStock = Number(sug.horusStock ?? 0);
+                      const sugStock = Number(sug.horusStock ?? sug.stockAvailable ?? 0);
                       const isSugLowStock = stockAlertThreshold > 0 && sugStock <= stockAlertThreshold;
                       return (
                         <button
@@ -3552,7 +3571,7 @@ export default function ProposalsDeskPage() {
                 onClick={handleExportConsolidatedExcel}
                 disabled={proposalItems.length === 0}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-slate-800 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-700 text-xs font-bold shadow-2xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                title="Exportar Pedido Consolidado para Excel (ISBN, Título, Quantidade, Assunto e Origem)"
+                title="Exportar Pedido Consolidado para Excel (ordenado por Quantidade crescente, com Estoque e Qtd. por Caixa)"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
                 <span>Exportar Excel</span>
