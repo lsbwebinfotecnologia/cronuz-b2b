@@ -3640,7 +3640,6 @@ async def lookup_proposals_desk_product(
                OR I.COD_BARRA_ITEM LIKE %s
             ORDER BY
                 CASE WHEN I.COD_BARRA_ITEM = %s OR CAST(I.COD_ITEM AS VARCHAR) = %s THEN 0 ELSE 1 END,
-                ISNULL(S.saldo_disponivel, 0) DESC,
                 I.NOM_ITEM ASC
             {offset_clause}
         """
@@ -3664,6 +3663,7 @@ async def lookup_proposals_desk_product(
                 ):
                     continue
                 seen_isbns.add(isbn)
+                est_sql = max(0, int(float(r.get("estoque") or 0)))
                 results.append({
                     "id": f"lk-sql-{r.get('cod_item') or isbn}",
                     "isbn": isbn,
@@ -3676,7 +3676,8 @@ async def lookup_proposals_desk_product(
                     "requestedQty": 1,
                     "consignedBalance": 0,
                     "clientSalesPeriod": 0,
-                    "stockAvailable": max(0, int(float(r.get("estoque") or 0))),
+                    "stockAvailable": est_sql,
+                    "horusStock": est_sql,
                     "boxQty": max(1, int(r.get("qtd_caixa") or 12)),
                     "clientSales365d": 0,
                     "generalSalesPeriod": 0,
@@ -3703,7 +3704,6 @@ async def lookup_proposals_desk_product(
                 cast(Product.horus_cod_item, String) == term
             )
         ).order_by(
-            Product.stock_quantity.desc(),
             Product.name.asc()
         ).limit(rem).all()
 
@@ -3718,6 +3718,7 @@ async def lookup_proposals_desk_product(
             if _is_item_excluded_by_dbm_flags(isbn, p.horus_cod_item, p.name, p.subject or c_name or "", excluded_keys, hide_ebooks):
                 continue
             seen_isbns.add(isbn)
+            est_loc = max(0, int(p.stock_quantity or 0))
             results.append({
                 "id": f"lk-loc-{p.id}",
                 "isbn": isbn,
@@ -3730,7 +3731,8 @@ async def lookup_proposals_desk_product(
                 "requestedQty": 1,
                 "consignedBalance": 0,
                 "clientSalesPeriod": 0,
-                "stockAvailable": max(0, int(p.stock_quantity or 0)),
+                "stockAvailable": est_loc,
+                "horusStock": est_loc,
                 "boxQty": int(p.units_per_box or 0),
                 "clientSales365d": 0,
                 "generalSalesPeriod": 0,
@@ -3748,6 +3750,24 @@ async def lookup_proposals_desk_product(
         general_sales_days=general_sales_days,
         sql_client=sql_client,
     )
+
+    # Ordenação alfabética natural (acentos ignorados e números em ordem natural: 2, 3, 8, 10)
+    # mantendo correspondência exata de ISBN/Código no topo quando digitado/bipado
+    def _lookup_sort_key(item: dict):
+        is_exact = 0 if (
+            str(item.get("isbn") or "").strip() == term
+            or str(item.get("sku") or "").strip() == term
+        ) else 1
+        raw_title = str(item.get("title") or "").strip()
+        norm_title = unicodedata.normalize("NFKD", raw_title).encode("ascii", "ignore").decode("ascii").lower()
+        natural_parts = [
+            (0, int(tok)) if tok.isdigit() else (1, tok)
+            for tok in re.split(r"(\d+)", norm_title)
+            if tok
+        ]
+        return (is_exact, natural_parts)
+
+    results.sort(key=_lookup_sort_key)
 
     return {"items": results}
 
@@ -4077,6 +4097,7 @@ def enrich_proposals_desk_items(
                 if (it.get("isbn") or it.get("sku"))
             })
             stock_map: dict[str, int] = {}
+            box_map: dict[str, int] = {}
             for c_start in range(0, len(keys_to_check), 150):
                 chunk = keys_to_check[c_start:c_start + 150]
                 ph = ", ".join(["%s"] * len(chunk))
@@ -4085,7 +4106,8 @@ def enrich_proposals_desk_items(
                         RTRIM(LTRIM(ISNULL(I.COD_BARRA_ITEM, ''))) AS cod_barra,
                         RTRIM(LTRIM(ISNULL(I.COD_ISBN_ITEM, ''))) AS cod_isbn,
                         CAST(I.COD_ITEM AS VARCHAR) AS cod_item,
-                        ISNULL(S.saldo_disponivel, 0) AS estoque
+                        ISNULL(S.saldo_disponivel, 0) AS estoque,
+                        ISNULL(I.QTD_ITENS_CAIXA, 0) AS qtd_caixa
                     FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
                     LEFT JOIN VW_SALDO_ITENS S WITH (NOLOCK) ON S.cod_item = I.COD_ITEM AND S.cod_filial = {cod_filial}
                     WHERE I.COD_BARRA_ITEM IN ({ph})
@@ -4095,10 +4117,13 @@ def enrich_proposals_desk_items(
                 s_rows = sql_client.query(sql_st, tuple(chunk + chunk + chunk), max_rows=400)
                 for sr in (s_rows or []):
                     est_v = max(0, int(float(sr.get("estoque") or 0)))
+                    box_v = max(0, int(float(sr.get("qtd_caixa") or 0)))
                     for raw_k in (sr.get("cod_barra"), sr.get("cod_isbn"), sr.get("cod_item")):
                         k = str(raw_k or "").strip().replace("-", "").replace(" ", "")
                         if k:
                             stock_map[k] = max(stock_map.get(k, 0), est_v)
+                            if box_v > 0:
+                                box_map[k] = box_v
             for it in items_copy:
                 k_isbn = str(it.get("isbn") or "").strip().replace("-", "").replace(" ", "")
                 k_sku = str(it.get("sku") or "").strip().replace("-", "").replace(" ", "")
@@ -4106,6 +4131,10 @@ def enrich_proposals_desk_items(
                 if st_val is not None:
                     it["stockAvailable"] = st_val
                     it["horusStock"] = st_val
+                bx_val = box_map.get(k_isbn, box_map.get(k_sku))
+                if bx_val is not None and bx_val > 0:
+                    it["boxQty"] = bx_val
+                    it["boxUnits"] = bx_val
         except Exception as e:
             log.warning(f"[DBM Desk] Aviso ao enriquecer estoque em enrich-items: {e}")
 
