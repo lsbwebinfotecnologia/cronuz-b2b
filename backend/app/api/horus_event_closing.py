@@ -41,6 +41,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from pydantic import BaseModel, Field
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.dependencies import get_current_user
 from app.db.session import get_db
@@ -1140,6 +1141,8 @@ class CommitClosingPayload(BaseModel):
     financial_adjustment_meta: Optional[Dict[str, Any]] = None
     source_pos_sale_ids: Optional[List[int]] = None
     allow_duplicate_pos_sales: bool = False
+    existing_batch_id: Optional[int] = None
+    skip_already_sent: bool = False
 
 
 def _get_closed_pos_sale_map(db: Session, company_id: int) -> Dict[int, Dict[str, Any]]:
@@ -2828,8 +2831,8 @@ def commit_event_closing_to_horus(
         set(pos_sale_ids_to_check)
         | {int(x) for x in (payload.source_pos_sale_ids or []) if x is not None}
     )
-    if all_pos_sale_ids and not payload.allow_duplicate_pos_sales and not payload.is_test_coupon:
-        closed_map = _get_closed_pos_sale_map(db, cid)
+    closed_map = _get_closed_pos_sale_map(db, cid) if (all_pos_sale_ids and not payload.allow_duplicate_pos_sales) else {}
+    if all_pos_sale_ids and not payload.allow_duplicate_pos_sales and not payload.skip_already_sent:
         already = [sid for sid in all_pos_sale_ids if sid in closed_map]
         if already:
             first_sid = already[0]
@@ -2838,54 +2841,69 @@ def commit_event_closing_to_horus(
                 status_code=409,
                 detail=(
                     f"{len(already)} venda(s) do PDV Cronuz já foram fechadas anteriormente "
-                    f"(ex: Venda #{first_sid} no Lote #{info['batch_id']})."
+                    f"(ex: Venda #{first_sid} no Lote #{info['batch_id']}"
+                    + (f", COD_SERIE {info['horus_cod_serie']}" if info.get("horus_cod_serie") else "")
+                    + ")."
                 ),
             )
 
-    # Cria lote no PostgreSQL para gerar ID sequencial de rastreio
-    total_qty = sum(int(c.get("total_qty") or 0) for c in payload.coupons)
-    total_gross = sum((_dec2(c.get("subtotal_gross")) for c in payload.coupons), Decimal("0.00"))
-    total_disc = sum((_dec2(c.get("total_discount")) for c in payload.coupons), Decimal("0.00"))
-    total_net = sum((_dec2(c.get("total_net")) for c in payload.coupons), Decimal("0.00"))
+    # Reutiliza lote existente (envio incremental: homologação 1 cupom -> selecionados) ou cria novo lote
+    batch: Optional[HorusEventClosingBatch] = None
+    if payload.existing_batch_id:
+        batch = (
+            db.query(HorusEventClosingBatch)
+            .filter(
+                HorusEventClosingBatch.id == int(payload.existing_batch_id),
+                HorusEventClosingBatch.company_id == cid,
+            )
+            .first()
+        )
+        if not batch:
+            raise HTTPException(status_code=404, detail="Lote incremental informado não foi encontrado.")
+    else:
+        total_qty = sum(int(c.get("total_qty") or 0) for c in payload.coupons)
+        total_gross = sum((_dec2(c.get("subtotal_gross")) for c in payload.coupons), Decimal("0.00"))
+        total_disc = sum((_dec2(c.get("total_discount")) for c in payload.coupons), Decimal("0.00"))
+        total_net = sum((_dec2(c.get("total_net")) for c in payload.coupons), Decimal("0.00"))
 
-    batch = HorusEventClosingBatch(
-        company_id=cid,
-        user_id=getattr(current_user, "id", None),
-        pos_session_id=payload.pos_session_id,
-        template_id=payload.template_id,
-        title=payload.title.strip(),
-        source_type=payload.source_type,
-        source_reference=payload.source_reference,
-        event_base_date=_parse_date_flexible(payload.event_base_date),
-        cod_empresa=payload.cod_empresa,
-        cod_filial=payload.cod_filial,
-        cod_pdve=payload.cod_pdve,
-        nom_pdve=payload.nom_pdve,
-        cod_pdv=payload.cod_pdv,
-        nf_serieparam=payload.nf_serieparam,
-        cod_local=payload.cod_local,
-        nro_caixa=payload.nro_caixa,
-        tpo_nf=payload.tpo_nf or "NFCe",
-        cod_cli=payload.cod_cli,
-        nom_cli=payload.nom_cli,
-        max_coupon_amount=cap,
-        split_mode=payload.split_mode,
-        requested_coupon_count=payload.requested_coupon_count,
-        total_items_qty=total_qty,
-        total_gross_amount=total_gross,
-        total_discount_amount=total_disc,
-        total_net_amount=total_net,
-        coupons_count=len(payload.coupons),
-        status="PROCESSING",
-        summary_json={
-            "is_test_coupon": payload.is_test_coupon,
-            "financial_adjustment": payload.financial_adjustment_meta,
-            "closed_pos_sale_ids": [] if payload.is_test_coupon else all_pos_sale_ids,
-        },
-    )
-    db.add(batch)
-    db.commit()
-    db.refresh(batch)
+        batch = HorusEventClosingBatch(
+            company_id=cid,
+            user_id=getattr(current_user, "id", None),
+            pos_session_id=payload.pos_session_id,
+            template_id=payload.template_id,
+            title=payload.title.strip(),
+            source_type=payload.source_type,
+            source_reference=payload.source_reference,
+            event_base_date=_parse_date_flexible(payload.event_base_date),
+            cod_empresa=payload.cod_empresa,
+            cod_filial=payload.cod_filial,
+            cod_pdve=payload.cod_pdve,
+            nom_pdve=payload.nom_pdve,
+            cod_pdv=payload.cod_pdv,
+            nf_serieparam=payload.nf_serieparam,
+            cod_local=payload.cod_local,
+            nro_caixa=payload.nro_caixa,
+            tpo_nf=payload.tpo_nf or "NFCe",
+            cod_cli=payload.cod_cli,
+            nom_cli=payload.nom_cli,
+            max_coupon_amount=cap,
+            split_mode=payload.split_mode,
+            requested_coupon_count=payload.requested_coupon_count,
+            total_items_qty=total_qty,
+            total_gross_amount=total_gross,
+            total_discount_amount=total_disc,
+            total_net_amount=total_net,
+            coupons_count=len(payload.coupons),
+            status="PROCESSING",
+            summary_json={
+                "is_test_coupon": payload.is_test_coupon,
+                "financial_adjustment": payload.financial_adjustment_meta,
+                "closed_pos_sale_ids": [],
+            },
+        )
+        db.add(batch)
+        db.commit()
+        db.refresh(batch)
 
     client = HorusSQLClient(db, cid)
     aliq_nac, aliq_uf = _fetch_ibpt_default_for_branch(client, payload.cod_empresa, payload.cod_filial)
@@ -2896,10 +2914,43 @@ def commit_event_closing_to_horus(
     results_out: List[Dict[str, Any]] = []
     sent_ok = 0
     sent_err = 0
+    skipped_dup = 0
+    newly_closed_sale_ids: List[int] = []
 
     try:
         for idx, c in enumerate(payload.coupons, start=1):
             seq = int(c.get("coupon_seq") or idx)
+            c_sale_id = int(c["source_pos_sale_id"]) if c.get("source_pos_sale_id") is not None else None
+
+            # Dupla trava anti-duplicidade por cupom antes de abrir INSERT no Horus
+            if c_sale_id is not None and not payload.allow_duplicate_pos_sales:
+                existing_cp = (
+                    db.query(HorusEventClosingCoupon)
+                    .filter(
+                        HorusEventClosingCoupon.company_id == cid,
+                        HorusEventClosingCoupon.source_pos_sale_id == c_sale_id,
+                        HorusEventClosingCoupon.status == "SENT",
+                    )
+                    .first()
+                )
+                dup_info = closed_map.get(c_sale_id)
+                if existing_cp or dup_info:
+                    existing_serie = existing_cp.horus_cod_serie if existing_cp else (dup_info.get("horus_cod_serie") if dup_info else None)
+                    skipped_dup += 1
+                    results_out.append({
+                        "coupon_seq": seq,
+                        "source_pos_sale_id": c_sale_id,
+                        "horus_cod_serie": existing_serie,
+                        "horus_nf_serie_label": existing_cp.horus_nf_serie_label if existing_cp else None,
+                        "source_coupon_ref": c.get("source_coupon_ref"),
+                        "total_net": float(_dec2(c.get("total_net"))),
+                        "items_count": len(c.get("items") or []),
+                        "payments_count": len(c.get("payments") or []),
+                        "status": "SKIPPED_DUPLICATE",
+                        "error_message": f"Já enviado anteriormente (COD_SERIE {existing_serie or 'consolidado'}) — pulado para evitar duplicidade.",
+                    })
+                    continue
+
             label_prefix = "TESTE" if payload.is_test_coupon else "EVENTO"
             # Limite varchar(20) em NF_SERIE.NF_SERIE
             nf_serie_label = f"{label_prefix}:{batch.id:04d}-{seq}"[:20]
@@ -3035,6 +3086,8 @@ def commit_event_closing_to_horus(
 
                 conn.commit()
                 sent_ok += 1
+                if c_sale_id is not None:
+                    newly_closed_sale_ids.append(c_sale_id)
             except Exception as ex:
                 try:
                     conn.rollback()
@@ -3070,6 +3123,7 @@ def commit_event_closing_to_horus(
 
             results_out.append({
                 "coupon_seq": seq,
+                "source_pos_sale_id": c_sale_id,
                 "horus_cod_serie": horus_cod_serie,
                 "horus_nf_serie_label": nf_serie_label,
                 "source_coupon_ref": c.get("source_coupon_ref"),
@@ -3085,7 +3139,41 @@ def commit_event_closing_to_horus(
         except Exception:
             pass
 
-    batch.status = "SENT" if sent_err == 0 else ("PARTIAL_ERROR" if sent_ok > 0 else "FAILED")
+    # Recalcula totais acumulados reais do lote (suporta envio incremental em várias chamadas)
+    all_batch_coupons = (
+        db.query(HorusEventClosingCoupon)
+        .filter(HorusEventClosingCoupon.batch_id == batch.id)
+        .all()
+    )
+    sent_coupons = [cp for cp in all_batch_coupons if cp.status == "SENT"]
+    failed_coupons = [cp for cp in all_batch_coupons if cp.status == "FAILED"]
+    batch.coupons_count = len(sent_coupons)
+    batch.total_items_qty = sum(int(cp.total_qty or 0) for cp in sent_coupons)
+    batch.total_gross_amount = sum((_dec2(cp.subtotal_gross) for cp in sent_coupons), Decimal("0.00"))
+    batch.total_discount_amount = sum((_dec2(cp.total_discount) for cp in sent_coupons), Decimal("0.00"))
+    batch.total_net_amount = sum((_dec2(cp.total_net) for cp in sent_coupons), Decimal("0.00"))
+    if len(sent_coupons) > 0 and len(failed_coupons) == 0:
+        batch.status = "SENT"
+    elif len(sent_coupons) > 0 and len(failed_coupons) > 0:
+        batch.status = "PARTIAL_ERROR"
+    elif len(failed_coupons) > 0:
+        batch.status = "FAILED"
+    else:
+        batch.status = "SENT"
+
+    # Atualiza closed_pos_sale_ids no summary_json (tanto individual quanto consolidado bem-sucedido)
+    summary_dict = dict(batch.summary_json or {})
+    prev_closed = set(int(x) for x in (summary_dict.get("closed_pos_sale_ids") or []))
+    if sent_ok > 0:
+        if payload.split_mode != "INDIVIDUAL" and not payload.is_test_coupon:
+            prev_closed.update(all_pos_sale_ids)
+        else:
+            prev_closed.update(newly_closed_sale_ids)
+    summary_dict["closed_pos_sale_ids"] = sorted(prev_closed)
+    if not payload.is_test_coupon:
+        summary_dict["is_test_coupon"] = False
+    batch.summary_json = summary_dict
+    flag_modified(batch, "summary_json")
     db.commit()
 
     return {
@@ -3093,6 +3181,8 @@ def commit_event_closing_to_horus(
         "status": batch.status,
         "sent_ok": sent_ok,
         "sent_err": sent_err,
+        "skipped_dup": skipped_dup,
+        "batch_total_sent": len(sent_coupons),
         "coupons": results_out,
     }
 

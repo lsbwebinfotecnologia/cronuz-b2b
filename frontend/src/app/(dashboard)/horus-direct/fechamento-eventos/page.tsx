@@ -347,6 +347,39 @@ export default function HorusFechamentoEventosPage() {
   const [expandedCouponSeq, setExpandedCouponSeq] = useState<number | null>(1);
   const [commitResult, setCommitResult] = useState<any | null>(null);
   const [committing, setCommitting] = useState(false);
+  // Controle individual anti-duplicidade e fila com barra real de carregamento
+  const [selectedCouponSeqs, setSelectedCouponSeqs] = useState<number[]>([]);
+  const [couponSendState, setCouponSendState] = useState<
+    Record<
+      number,
+      {
+        status: 'SENT' | 'FAILED' | 'SKIPPED_DUPLICATE';
+        horus_cod_serie?: number | null;
+        horus_nf_serie_label?: string | null;
+        error_message?: string | null;
+      }
+    >
+  >({});
+  const [activeBatchId, setActiveBatchId] = useState<number | null>(null);
+  const [sendingSingleSeq, setSendingSingleSeq] = useState<number | null>(null);
+  const [queueProgress, setQueueProgress] = useState<{
+    active: boolean;
+    current: number;
+    total: number;
+    sentOk: number;
+    skippedDup: number;
+    errors: number;
+    currentLabel: string;
+  }>({
+    active: false,
+    current: 0,
+    total: 0,
+    sentOk: 0,
+    skippedDup: 0,
+    errors: 0,
+    currentLabel: '',
+  });
+  const cancelQueueRef = useRef(false);
 
   // Histórico
   const [batches, setBatches] = useState<any[]>([]);
@@ -1138,8 +1171,12 @@ export default function HorusFechamentoEventosPage() {
           return;
         }
         const data = await res.json();
-        setPlannedCoupons(data.coupons || []);
-        setExpandedCouponSeq(data.coupons?.[0]?.coupon_seq || 1);
+        const list: PlannedCoupon[] = data.coupons || [];
+        setPlannedCoupons(list);
+        setSelectedCouponSeqs(list.map((c) => c.coupon_seq));
+        setCouponSendState({});
+        setActiveBatchId(null);
+        setExpandedCouponSeq(list[0]?.coupon_seq || 1);
         setCommitResult(null);
         setStep(4);
         toast.success(`${data.coupons_count} cupom(ns) planejado(s) com batimento exato!`);
@@ -1206,6 +1243,320 @@ export default function HorusFechamentoEventosPage() {
     );
   };
 
+  const isIndividualPosMode = sourceType === 'CRONUZ_POS' && splitMode === 'INDIVIDUAL';
+
+  const isCouponAlreadySent = useCallback(
+    (seq: number) => {
+      const st = couponSendState[seq]?.status;
+      return st === 'SENT' || st === 'SKIPPED_DUPLICATE';
+    },
+    [couponSendState]
+  );
+
+  const pendingCoupons = useMemo(
+    () => plannedCoupons.filter((c) => !isCouponAlreadySent(c.coupon_seq)),
+    [plannedCoupons, isCouponAlreadySent]
+  );
+
+  const selectedPendingCoupons = useMemo(
+    () => pendingCoupons.filter((c) => selectedCouponSeqs.includes(c.coupon_seq)),
+    [pendingCoupons, selectedCouponSeqs]
+  );
+
+  const sentCouponsCount = useMemo(
+    () => plannedCoupons.filter((c) => isCouponAlreadySent(c.coupon_seq)).length,
+    [plannedCoupons, isCouponAlreadySent]
+  );
+
+  const toggleSelectCoupon = (seq: number) => {
+    if (isCouponAlreadySent(seq)) return;
+    setSelectedCouponSeqs((prev) =>
+      prev.includes(seq) ? prev.filter((x) => x !== seq) : [...prev, seq]
+    );
+  };
+
+  const toggleSelectAllPending = () => {
+    const pendingSeqs = pendingCoupons.map((c) => c.coupon_seq);
+    const allSelected = pendingSeqs.length > 0 && pendingSeqs.every((s) => selectedCouponSeqs.includes(s));
+    if (allSelected) {
+      setSelectedCouponSeqs([]);
+    } else {
+      setSelectedCouponSeqs(pendingSeqs);
+    }
+  };
+
+  const _postSingleOrBatchCommit = async (
+    couponsToSend: PlannedCoupon[],
+    opts: {
+      isTestCoupon: boolean;
+      existingBatchId: number | null;
+      skipAlreadySent: boolean;
+      includeConsolidatedSaleIds: boolean;
+    }
+  ) => {
+    if (!selectedPdv || !selectedCustomer) {
+      throw new Error('PDV ou Cliente não selecionado.');
+    }
+    const res = await fetch(`${API_URL}/horus-event-closing/commit`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: eventTitle.trim() || `Fechamento Evento ${fmtDateBR(eventBaseDate)}`,
+        source_type: sourceType,
+        source_reference:
+          sourceType === 'CRONUZ_POS'
+            ? `Sessão PDV #${selectedSessionId}`
+            : uploadedFile?.name || null,
+        pos_session_id: sourceType === 'CRONUZ_POS' && selectedSessionId ? Number(selectedSessionId) : null,
+        template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
+        event_base_date: eventBaseDate,
+        cod_empresa: selectedPdv.cod_empresa,
+        cod_filial: selectedPdv.cod_filial,
+        cod_pdve: selectedPdv.cod_pdve,
+        nom_pdve: selectedPdv.nom_pdve,
+        cod_pdv: selectedPdv.cod_pdv,
+        nf_serieparam: selectedPdv.nf_serieparam,
+        cod_local: selectedPdv.cod_local,
+        nro_caixa: selectedPdv.num_caixa,
+        tpo_nf: selectedPdv.tpo_conf || 'NFCe',
+        cod_natureza: selectedPdv.cod_natureza || '5.102',
+        cod_cli: selectedCustomer.cod_cli,
+        nom_cli: selectedCustomer.nom_cli,
+        max_coupon_amount: maxCouponAmount,
+        split_mode: splitMode,
+        requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
+        coupons: couponsToSend,
+        is_test_coupon: opts.isTestCoupon,
+        financial_adjustment_meta: appliedAdjustmentMeta,
+        source_pos_sale_ids: opts.includeConsolidatedSaleIds ? loadedPosSaleIds : null,
+        allow_duplicate_pos_sales: includeAlreadySent,
+        existing_batch_id: opts.existingBatchId,
+        skip_already_sent: opts.skipAlreadySent,
+      }),
+    });
+    if (!res.ok) {
+      const b = await res.json().catch(() => ({}));
+      throw new Error(b?.detail || 'Erro ao gravar cupom no Horus.');
+    }
+    return await res.json();
+  };
+
+  // Envia 1 cupom individual real para homologação (com trava anti-duplicidade)
+  const handleSendSingleCouponForApproval = async (coupon: PlannedCoupon) => {
+    if (!selectedPdv || !selectedCustomer) return;
+    if (isCouponAlreadySent(coupon.coupon_seq)) {
+      toast.info(`Cupom #${coupon.coupon_seq} já foi enviado anteriormente (anti-duplicidade ativa).`);
+      return;
+    }
+    if (Math.abs(coupon.total_net - coupon.payments_total) > 0.01) {
+      toast.error(`Cupom #${coupon.coupon_seq} tem diferença financeira (${fmtBRL(coupon.total_net - coupon.payments_total)}).`);
+      return;
+    }
+    if (coupon.total_net > maxCouponAmount) {
+      toast.error(`Cupom #${coupon.coupon_seq} ultrapassa o teto de ${fmtBRL(maxCouponAmount)}.`);
+      return;
+    }
+
+    const okConfirm = window.confirm(
+      `Enviar APENAS o Cupom #${coupon.coupon_seq} (${coupon.source_coupon_ref || ''} • ${fmtBRL(coupon.total_net)}) para homologação no PDV "${selectedPdv.nom_pdve}" (Caixa ${selectedPdv.num_caixa})?\n\nApós gravado, este cupom ficará travado para nunca ser duplicado.`
+    );
+    if (!okConfirm) return;
+
+    setSendingSingleSeq(coupon.coupon_seq);
+    try {
+      const data = await _postSingleOrBatchCommit([coupon], {
+        isTestCoupon: false,
+        existingBatchId: activeBatchId,
+        skipAlreadySent: true,
+        includeConsolidatedSaleIds: false,
+      });
+      if (data.batch_id) setActiveBatchId(data.batch_id);
+      const resItem = (data.coupons || [])[0];
+      if (resItem) {
+        setCouponSendState((prev) => ({
+          ...prev,
+          [coupon.coupon_seq]: {
+            status: resItem.status,
+            horus_cod_serie: resItem.horus_cod_serie,
+            horus_nf_serie_label: resItem.horus_nf_serie_label,
+            error_message: resItem.error_message,
+          },
+        }));
+        if (resItem.status === 'SENT' || resItem.status === 'SKIPPED_DUPLICATE') {
+          setSelectedCouponSeqs((prev) => prev.filter((s) => s !== coupon.coupon_seq));
+        }
+        if (resItem.status === 'SENT') {
+          toast.success(
+            `Cupom #${coupon.coupon_seq} enviado para homologação! COD_SERIE ${resItem.horus_cod_serie} (travado contra duplicidade).`
+          );
+          loadContext();
+        } else if (resItem.status === 'SKIPPED_DUPLICATE') {
+          toast.warning(resItem.error_message || 'Este cupom já havia sido enviado anteriormente.');
+        } else {
+          toast.error(resItem.error_message || 'Falha ao gravar cupom no Horus.');
+        }
+      }
+      setCommitResult((prev: any) => ({
+        batch_id: data.batch_id,
+        status: data.status,
+        sent_ok: (prev?.sent_ok || 0) + (data.sent_ok || 0),
+        sent_err: (prev?.sent_err || 0) + (data.sent_err || 0),
+        coupons: [
+          ...((prev?.coupons || []).filter((x: any) => x.coupon_seq !== coupon.coupon_seq)),
+          ...(data.coupons || []),
+        ],
+      }));
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao enviar cupom individual.');
+    } finally {
+      setSendingSingleSeq(null);
+    }
+  };
+
+  // Envia todos os cupons selecionados (apenas pendentes) UM A UM com barra de carregamento real
+  const handleSendSelectedCouponsQueue = async () => {
+    if (!selectedPdv || !selectedCustomer) return;
+    const queue = selectedPendingCoupons;
+    if (queue.length === 0) {
+      toast.info('Nenhum cupom pendente selecionado para envio.');
+      return;
+    }
+
+    for (const c of queue) {
+      if (Math.abs(c.total_net - c.payments_total) > 0.01) {
+        toast.error(`Cupom #${c.coupon_seq} tem diferença financeira (${fmtBRL(c.total_net - c.payments_total)}). Ajuste antes de enviar.`);
+        return;
+      }
+      if (c.total_net > maxCouponAmount) {
+        toast.error(`Cupom #${c.coupon_seq} ultrapassa o teto de ${fmtBRL(maxCouponAmount)}.`);
+        return;
+      }
+    }
+
+    const totalVal = queue.reduce((acc, c) => acc + c.total_net, 0);
+    const okConfirm = window.confirm(
+      `Enviar ${queue.length} cupom(ns) selecionado(s) (${fmtBRL(totalVal)}) no PDV "${selectedPdv.nom_pdve}" (Caixa ${selectedPdv.num_caixa})?\n\nOs cupons serão gravados sequencialmente com proteção anti-duplicidade.`
+    );
+    if (!okConfirm) return;
+
+    cancelQueueRef.current = false;
+    setCommitting(true);
+    let currentBatchId = activeBatchId;
+    let okCount = 0;
+    let skipCount = 0;
+    let errCount = 0;
+
+    setQueueProgress({
+      active: true,
+      current: 0,
+      total: queue.length,
+      sentOk: 0,
+      skippedDup: 0,
+      errors: 0,
+      currentLabel: `Iniciando envio de ${queue.length} cupom(ns)...`,
+    });
+
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        if (cancelQueueRef.current) {
+          toast.info(`Envio pausado pelo operador após ${i} de ${queue.length} cupom(ns).`);
+          break;
+        }
+        const c = queue[i];
+        setQueueProgress({
+          active: true,
+          current: i,
+          total: queue.length,
+          sentOk: okCount,
+          skippedDup: skipCount,
+          errors: errCount,
+          currentLabel: `Enviando cupom ${i + 1} de ${queue.length} — #${c.coupon_seq} (${c.source_coupon_ref || ''} • ${fmtBRL(c.total_net)})`,
+        });
+
+        try {
+          const data = await _postSingleOrBatchCommit([c], {
+            isTestCoupon: false,
+            existingBatchId: currentBatchId,
+            skipAlreadySent: true,
+            includeConsolidatedSaleIds: false,
+          });
+          if (data.batch_id) {
+            currentBatchId = data.batch_id;
+            setActiveBatchId(data.batch_id);
+          }
+          const resItem = (data.coupons || [])[0];
+          if (resItem) {
+            setCouponSendState((prev) => ({
+              ...prev,
+              [c.coupon_seq]: {
+                status: resItem.status,
+                horus_cod_serie: resItem.horus_cod_serie,
+                horus_nf_serie_label: resItem.horus_nf_serie_label,
+                error_message: resItem.error_message,
+              },
+            }));
+            if (resItem.status === 'SENT') {
+              okCount += 1;
+              setSelectedCouponSeqs((prev) => prev.filter((s) => s !== c.coupon_seq));
+            } else if (resItem.status === 'SKIPPED_DUPLICATE') {
+              skipCount += 1;
+              setSelectedCouponSeqs((prev) => prev.filter((s) => s !== c.coupon_seq));
+            } else {
+              errCount += 1;
+            }
+            setCommitResult((prev: any) => ({
+              batch_id: currentBatchId,
+              status: errCount > 0 ? 'PARTIAL_ERROR' : 'SENT',
+              sent_ok: (prev?.sent_ok || 0) + (resItem.status === 'SENT' ? 1 : 0),
+              sent_err: (prev?.sent_err || 0) + (resItem.status === 'FAILED' ? 1 : 0),
+              coupons: [
+                ...((prev?.coupons || []).filter((x: any) => x.coupon_seq !== c.coupon_seq)),
+                resItem,
+              ],
+            }));
+          }
+        } catch (err: any) {
+          errCount += 1;
+          setCouponSendState((prev) => ({
+            ...prev,
+            [c.coupon_seq]: {
+              status: 'FAILED',
+              error_message: err?.message || 'Erro de comunicação',
+            },
+          }));
+        }
+
+        setQueueProgress({
+          active: true,
+          current: i + 1,
+          total: queue.length,
+          sentOk: okCount,
+          skippedDup: skipCount,
+          errors: errCount,
+          currentLabel: `Processado ${i + 1} de ${queue.length} cupom(ns)`,
+        });
+      }
+
+      if (okCount > 0) {
+        loadContext();
+      }
+      if (errCount === 0) {
+        toast.success(
+          `Fila concluída! ${okCount} cupom(ns) enviado(s)` +
+            (skipCount > 0 ? ` (${skipCount} já enviado(s) protegido(s) contra duplicidade)` : '') +
+            '.'
+        );
+      } else {
+        toast.warning(`Concluído com ${okCount} enviado(s), ${skipCount} já enviado(s) e ${errCount} erro(s).`);
+      }
+    } finally {
+      setCommitting(false);
+      setTimeout(() => {
+        setQueueProgress((prev) => ({ ...prev, active: false }));
+      }, 900);
+    }
+  };
+
   const handleCommitToHorus = async (onlyFirstAsTest = false) => {
     if (!selectedPdv || !selectedCustomer) return;
     const targetCoupons = onlyFirstAsTest ? plannedCoupons.slice(0, 1) : plannedCoupons;
@@ -1239,46 +1590,12 @@ export default function HorusFechamentoEventosPage() {
           { pct: 90, label: 'Etapa 4/4: Gravando financeiro e vencimentos (NF_SERIE_LANCTOS)...' },
         ],
         async () => {
-          const res = await fetch(`${API_URL}/horus-event-closing/commit`, {
-            method: 'POST',
-            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              title: eventTitle.trim() || `Fechamento Evento ${fmtDateBR(eventBaseDate)}`,
-              source_type: sourceType,
-              source_reference:
-                sourceType === 'CRONUZ_POS'
-                  ? `Sessão PDV #${selectedSessionId}`
-                  : uploadedFile?.name || null,
-              pos_session_id: sourceType === 'CRONUZ_POS' && selectedSessionId ? Number(selectedSessionId) : null,
-              template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
-              event_base_date: eventBaseDate,
-              cod_empresa: selectedPdv.cod_empresa,
-              cod_filial: selectedPdv.cod_filial,
-              cod_pdve: selectedPdv.cod_pdve,
-              nom_pdve: selectedPdv.nom_pdve,
-              cod_pdv: selectedPdv.cod_pdv,
-              nf_serieparam: selectedPdv.nf_serieparam,
-              cod_local: selectedPdv.cod_local,
-              nro_caixa: selectedPdv.num_caixa,
-              tpo_nf: selectedPdv.tpo_conf || 'NFCe',
-              cod_natureza: selectedPdv.cod_natureza || '5.102',
-              cod_cli: selectedCustomer.cod_cli,
-              nom_cli: selectedCustomer.nom_cli,
-              max_coupon_amount: maxCouponAmount,
-              split_mode: splitMode,
-              requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
-              coupons: targetCoupons,
-              is_test_coupon: onlyFirstAsTest,
-              financial_adjustment_meta: appliedAdjustmentMeta,
-              source_pos_sale_ids: sourceType === 'CRONUZ_POS' ? loadedPosSaleIds : null,
-              allow_duplicate_pos_sales: includeAlreadySent,
-            }),
+          const data = await _postSingleOrBatchCommit(targetCoupons, {
+            isTestCoupon: onlyFirstAsTest,
+            existingBatchId: null,
+            skipAlreadySent: false,
+            includeConsolidatedSaleIds: sourceType === 'CRONUZ_POS',
           });
-          if (!res.ok) {
-            const b = await res.json().catch(() => ({}));
-            throw new Error(b?.detail || 'Erro ao gravar cupons no Horus.');
-          }
-          const data = await res.json();
           setCommitResult(data);
           if (data.sent_err === 0) {
             toast.success(`${data.sent_ok} cupom(ns) pré-salvo(s) no PDV do Horus com sucesso!`);
@@ -1309,6 +1626,9 @@ export default function HorusFechamentoEventosPage() {
     setPreAdjustmentItems(null);
     setAppliedAdjustmentMeta(null);
     setLoadedPosSaleIds([]);
+    setSelectedCouponSeqs([]);
+    setCouponSendState({});
+    setActiveBatchId(null);
   };
 
   // ── Renderização ───────────────────────────────────────────────────────────
@@ -2901,6 +3221,59 @@ export default function HorusFechamentoEventosPage() {
 
               {/* Resumo do Lote Planejado */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+                {/* Barra de Carregamento REAL da Fila de Cupons Individuais */}
+                {queueProgress.active && (
+                  <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/40 p-4 space-y-2.5 shadow-sm">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-emerald-950 dark:text-emerald-200 text-[13px] font-bold">
+                        <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+                        <span>{queueProgress.currentLabel}</span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="text-xs font-mono font-bold text-emerald-800 dark:text-emerald-300">
+                          {queueProgress.current}/{queueProgress.total} ({Math.round((queueProgress.current / Math.max(queueProgress.total, 1)) * 100)}%)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelQueueRef.current = true;
+                          }}
+                          className="px-2.5 py-1 rounded-lg border border-rose-300 bg-white text-rose-700 text-xs font-bold hover:bg-rose-50 cursor-pointer"
+                        >
+                          Pausar fila
+                        </button>
+                      </div>
+                    </div>
+                    <div className="w-full h-3 rounded-full bg-emerald-200/80 dark:bg-emerald-900/60 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-600 rounded-full transition-all duration-300"
+                        style={{ width: `${Math.round((queueProgress.current / Math.max(queueProgress.total, 1)) * 100)}%` }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
+                      <span className="text-emerald-800 dark:text-emerald-300">✓ Enviados: {queueProgress.sentOk}</span>
+                      {queueProgress.skippedDup > 0 && (
+                        <span className="text-amber-700 dark:text-amber-300">⏭ Protegidos (já enviados): {queueProgress.skippedDup}</span>
+                      )}
+                      {queueProgress.errors > 0 && (
+                        <span className="text-rose-700 dark:text-rose-300">✗ Erros: {queueProgress.errors}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Orientação de Homologação e Proteção Anti-Duplicidade (Modo Individual PDV B2B) */}
+                {isIndividualPosMode && (
+                  <div className="rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <p className="text-[13px] text-indigo-950 dark:text-indigo-200 leading-snug">
+                      <strong>Homologação Segura (Cupom Individual):</strong> Envie primeiro <strong>1 cupom para homologar</strong> e confira no PDV do Horus. Na sequência, clique em <strong>Enviar Selecionados</strong> — cupons já enviados ficam travados automaticamente e <strong>nunca são duplicados</strong>.
+                    </p>
+                    <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-indigo-800 dark:text-indigo-300 whitespace-nowrap self-start sm:self-auto">
+                      Enviados: {sentCouponsCount} / {plannedCoupons.length}
+                    </span>
+                  </div>
+                )}
+
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
                   <div>
                     <h2 className="text-base font-bold text-slate-900 dark:text-white">
@@ -2911,27 +3284,80 @@ export default function HorusFechamentoEventosPage() {
                       <strong>{selectedCustomer?.cod_cli} — {selectedCustomer?.nom_cli}</strong>
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={committing || progressActive}
-                      onClick={() => handleCommitToHorus(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-400 bg-amber-50 text-amber-900 text-[13px] font-semibold hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
-                    >
-                      <FlaskConical className="w-4 h-4" />
-                      Enviar 1º Cupom (Teste no PDV)
-                    </button>
-                    <button
-                      type="button"
-                      disabled={committing || progressActive}
-                      onClick={() => handleCommitToHorus(false)}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                    >
-                      <Send className="w-4 h-4" />
-                      Pré-Salvar {plannedCoupons.length} Cupom(ns) no Horus
-                    </button>
-                  </div>
+
+                  {isIndividualPosMode ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={committing || sendingSingleSeq !== null || pendingCoupons.length === 0}
+                        onClick={() => {
+                          const firstTarget = selectedPendingCoupons[0] || pendingCoupons[0];
+                          if (firstTarget) handleSendSingleCouponForApproval(firstTarget);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-400 bg-amber-50 text-amber-900 text-[13px] font-semibold hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                      >
+                        {sendingSingleSeq !== null ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <FlaskConical className="w-4 h-4" />
+                        )}
+                        Enviar 1 Cupom (Homologar)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={committing || sendingSingleSeq !== null || selectedPendingCoupons.length === 0}
+                        onClick={handleSendSelectedCouponsQueue}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        {committing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                        Enviar {selectedPendingCoupons.length} Selecionado(s)
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={committing || progressActive}
+                        onClick={() => handleCommitToHorus(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-400 bg-amber-50 text-amber-900 text-[13px] font-semibold hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                      >
+                        <FlaskConical className="w-4 h-4" />
+                        Enviar 1º Cupom (Teste no PDV)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={committing || progressActive}
+                        onClick={() => handleCommitToHorus(false)}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Send className="w-4 h-4" />
+                        Pré-Salvar {plannedCoupons.length} Cupom(ns) no Horus
+                      </button>
+                    </div>
+                  )}
                 </div>
+
+                {/* Barra de Seleção em Lote (Modo Individual) */}
+                {isIndividualPosMode && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                    <label className="inline-flex items-center gap-2 text-[13px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={
+                          pendingCoupons.length > 0 &&
+                          pendingCoupons.every((c) => selectedCouponSeqs.includes(c.coupon_seq))
+                        }
+                        disabled={pendingCoupons.length === 0 || committing}
+                        onChange={toggleSelectAllPending}
+                        className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      Selecionar todos os pendentes ({pendingCoupons.length})
+                    </label>
+                    <p className="text-xs text-slate-500">
+                      Selecionados: <strong>{selectedPendingCoupons.length}</strong> ({fmtBRL(selectedPendingCoupons.reduce((a, b) => a + b.total_net, 0))}) • Já enviados: <strong>{sentCouponsCount}</strong>
+                    </p>
+                  </div>
+                )}
 
                 {/* Lista de Cupons Planejados (expansível + pagamentos editáveis) */}
                 <div className="space-y-3">
@@ -2939,43 +3365,97 @@ export default function HorusFechamentoEventosPage() {
                     const isOpen = expandedCouponSeq === c.coupon_seq;
                     const diff = Number((c.total_net - c.payments_total).toFixed(2));
                     const isBalanced = Math.abs(diff) <= 0.01;
+                    const sendInfo = couponSendState[c.coupon_seq];
+                    const alreadySent = isCouponAlreadySent(c.coupon_seq);
+                    const isChecked = !alreadySent && selectedCouponSeqs.includes(c.coupon_seq);
                     return (
                       <div
                         key={c.coupon_seq}
-                        className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+                        className={`rounded-2xl border overflow-hidden ${
+                          alreadySent
+                            ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/20'
+                            : sendInfo?.status === 'FAILED'
+                            ? 'border-rose-300 dark:border-rose-800'
+                            : 'border-slate-200 dark:border-slate-800'
+                        }`}
                       >
-                        <button
-                          type="button"
-                          onClick={() => setExpandedCouponSeq(isOpen ? null : c.coupon_seq)}
-                          className="w-full px-4 py-3 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3 text-left cursor-pointer"
-                        >
+                        <div className="w-full px-4 py-3 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3">
                           <div className="flex items-center gap-3 flex-wrap">
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold">
-                              Cupom #{c.coupon_seq}
-                            </span>
-                            <span className="text-[13px] font-semibold text-slate-800 dark:text-slate-200">
-                              {c.source_coupon_ref || `Lote ${c.coupon_seq}`} • {c.items_count} item(ns) ({c.total_qty} un.)
-                            </span>
-                            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-                              <Calendar className="w-3.5 h-3.5" /> Venda: {fmtDateBR(c.sale_date)}
-                            </span>
+                            {isIndividualPosMode && (
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                disabled={alreadySent || committing}
+                                onChange={() => toggleSelectCoupon(c.coupon_seq)}
+                                title={alreadySent ? 'Já enviado — protegido contra duplicidade' : 'Selecionar para envio'}
+                                className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 disabled:opacity-40 cursor-pointer"
+                              />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setExpandedCouponSeq(isOpen ? null : c.coupon_seq)}
+                              className="flex items-center gap-3 flex-wrap text-left cursor-pointer"
+                            >
+                              <span className="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold">
+                                Cupom #{c.coupon_seq}
+                              </span>
+                              <span className="text-[13px] font-semibold text-slate-800 dark:text-slate-200">
+                                {c.source_coupon_ref || `Lote ${c.coupon_seq}`} • {c.items_count} item(ns) ({c.total_qty} un.)
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                                <Calendar className="w-3.5 h-3.5" /> Venda: {fmtDateBR(c.sale_date)}
+                              </span>
+                            </button>
                           </div>
-                          <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-2.5 flex-wrap">
                             <span className="text-sm font-bold text-slate-900 dark:text-white font-mono">
                               {fmtBRL(c.total_net)}
                             </span>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-xs font-bold ${
-                                isBalanced
-                                  ? 'bg-emerald-100 text-emerald-700'
-                                  : 'bg-rose-100 text-rose-700'
-                              }`}
+                            {alreadySent ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Enviado {sendInfo?.horus_cod_serie ? `• COD_SERIE ${sendInfo.horus_cod_serie}` : ''}
+                              </span>
+                            ) : sendInfo?.status === 'FAILED' ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-700" title={sendInfo.error_message || ''}>
+                                <XCircle className="w-3.5 h-3.5" />
+                                Falhou (pode reenviar)
+                              </span>
+                            ) : (
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                                  isBalanced
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-rose-100 text-rose-700'
+                                }`}
+                              >
+                                {isBalanced ? 'Financeiro Batido' : `Dif: ${fmtBRL(diff)}`}
+                              </span>
+                            )}
+                            {isIndividualPosMode && !alreadySent && (
+                              <button
+                                type="button"
+                                disabled={committing || sendingSingleSeq !== null}
+                                onClick={() => handleSendSingleCouponForApproval(c)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-500 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-50 disabled:opacity-50 cursor-pointer"
+                              >
+                                {sendingSingleSeq === c.coupon_seq ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Send className="w-3.5 h-3.5" />
+                                )}
+                                Enviar este
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setExpandedCouponSeq(isOpen ? null : c.coupon_seq)}
+                              className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
                             >
-                              {isBalanced ? 'Financeiro Batido' : `Dif: ${fmtBRL(diff)}`}
-                            </span>
-                            {isOpen ? <ChevronUp className="w-4 h-4 text-slate-500" /> : <ChevronDown className="w-4 h-4 text-slate-500" />}
+                              {isOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                            </button>
                           </div>
-                        </button>
+                        </div>
 
                         {isOpen && (
                           <div className="p-4 space-y-4 bg-white dark:bg-slate-900">
