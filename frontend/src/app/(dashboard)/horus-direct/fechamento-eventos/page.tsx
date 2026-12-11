@@ -278,6 +278,14 @@ export default function HorusFechamentoEventosPage() {
   const [posPeriodStatus, setPosPeriodStatus] = useState<POSPeriodStatusData | null>(null);
   const [loadingPosPeriod, setLoadingPosPeriod] = useState(false);
   const [loadedPosSaleIds, setLoadedPosSaleIds] = useState<number[]>([]);
+  const [posPaymentsOverview, setPosPaymentsOverview] = useState<
+    { label: string; canonical: string; installments: number; count: number; amount: number }[]
+  >([]);
+  const [posOriginalDetectedPayments, setPosOriginalDetectedPayments] = useState<
+    { label: string; canonical: string; installments?: number; sale_date?: string; amount: number }[]
+  >([]);
+  const [showCronuzFinancialAdjust, setShowCronuzFinancialAdjust] = useState(false);
+  const [showCronuzMethodMapOverride, setShowCronuzMethodMapOverride] = useState(false);
 
   // Origem B/C: Planilha
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
@@ -562,7 +570,10 @@ export default function HorusFechamentoEventosPage() {
   // ── Helper: Converte pagamentos detectados em lista editável ───────────────
 
   const applyDetectedPayments = useCallback(
-    (detected: { label: string; canonical: string; amount: number; installments?: number }[], baseDateStr: string) => {
+    (
+      detected: { label: string; canonical: string; amount: number; installments?: number; sale_date?: string }[],
+      baseDateStr: string
+    ) => {
       if (!detected || detected.length === 0) return;
       const entries: PaymentSummaryEntry[] = detected
         .filter((d) => d.amount > 0)
@@ -583,7 +594,7 @@ export default function HorusFechamentoEventosPage() {
             installments: inst,
             first_due_days: isCredit ? 30 : 0,
             interval_days: 30,
-            base_date: baseDateStr,
+            base_date: d.sale_date || baseDateStr,
           };
         });
       setPaymentsSummary(entries);
@@ -744,6 +755,10 @@ export default function HorusFechamentoEventosPage() {
           setAppliedAdjustmentMeta(null);
           setIndividualSales(data.sales || []);
           setLoadedPosSaleIds(data.loaded_pos_sale_ids || []);
+          setPosPaymentsOverview(data.payments_overview || []);
+          setPosOriginalDetectedPayments(data.detected_payments || []);
+          setShowCronuzFinancialAdjust(false);
+          setShowCronuzMethodMapOverride(false);
           setSplitMode(posClosingMode);
           const detectedPaySum = (data.detected_payments || []).reduce((acc: number, d: any) => acc + Number(d.amount || 0), 0);
           setEffectiveFinancialTarget(
@@ -821,6 +836,10 @@ export default function HorusFechamentoEventosPage() {
         setPreAdjustmentItems(null);
         setAppliedAdjustmentMeta(null);
         setIndividualSales(data.individual_sales || []);
+        setPosPaymentsOverview([]);
+        setPosOriginalDetectedPayments([]);
+        setShowCronuzFinancialAdjust(false);
+        setShowCronuzMethodMapOverride(false);
         setSplitMode(sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL' : 'AUTO_CAP');
         const detectedPaySum = (data.detected_payments || []).reduce((acc: number, d: any) => acc + Number(d.amount || 0), 0);
         setEffectiveFinancialTarget(
@@ -1626,6 +1645,10 @@ export default function HorusFechamentoEventosPage() {
     setPreAdjustmentItems(null);
     setAppliedAdjustmentMeta(null);
     setLoadedPosSaleIds([]);
+    setPosPaymentsOverview([]);
+    setPosOriginalDetectedPayments([]);
+    setShowCronuzFinancialAdjust(false);
+    setShowCronuzMethodMapOverride(false);
     setSelectedCouponSeqs([]);
     setCouponSendState({});
     setActiveBatchId(null);
@@ -2369,106 +2392,146 @@ export default function HorusFechamentoEventosPage() {
                 </div>
               </div>
 
-              {/* Card: Conciliação Inteligente pelo Financeiro Efetivado */}
-              <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/70 bg-gradient-to-r from-indigo-50/70 via-white to-emerald-50/50 dark:from-indigo-950/30 dark:via-slate-900 dark:to-emerald-950/20 p-4 space-y-3">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                        Financeiro Efetivado (Ajuste Inteligente dos Itens)
-                      </h3>
-                      <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
-                        Folga até capa: {fmtBRL(itemStats.totalCoverHeadroom)}
-                      </span>
+              {/* Card: Conciliação Inteligente pelo Financeiro Efetivado (recolhido por padrão para PDV Cronuz) */}
+              {sourceType === 'CRONUZ_POS' && !showCronuzFinancialAdjust && !appliedAdjustmentMeta ? (
+                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                          Financeiro replicado automaticamente do PDV B2B
+                        </h3>
+                        <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 font-mono">
+                          {fmtBRL(itemStats.totalNet)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                        Os valores dos itens, formas de pagamento, parcelas e datas já vêm 100% fiéis ao que foi lançado no caixa do Cronuz.
+                      </p>
                     </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                      Informe o valor real recebido (cartões, PIX, dinheiro). O motor escolhe os melhores itens com maior folga até o preço de capa e aplica a diferença para fechar o financeiro no centavo.
-                    </p>
                   </div>
-
-                  {appliedAdjustmentMeta && (
-                    <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-100/80 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 text-xs font-bold text-emerald-900 dark:text-emerald-200 self-start lg:self-auto">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span>
-                        Ajustado ({appliedAdjustmentMeta.adjusted_items_count} itens): {fmtBRL(appliedAdjustmentMeta.original_total)} → {fmtBRL(appliedAdjustmentMeta.final_total)} ({appliedAdjustmentMeta.delta >= 0 ? '+' : ''}{fmtBRL(appliedAdjustmentMeta.delta)})
-                      </span>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowCronuzFinancialAdjust(true)}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[13px] font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    Ajustar valor (opcional)
+                  </button>
                 </div>
+              ) : (
+                <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/70 bg-gradient-to-r from-indigo-50/70 via-white to-emerald-50/50 dark:from-indigo-950/30 dark:via-slate-900 dark:to-emerald-950/20 p-4 space-y-3">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                          Financeiro Efetivado (Ajuste Inteligente dos Itens)
+                        </h3>
+                        <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
+                          Folga até capa: {fmtBRL(itemStats.totalCoverHeadroom)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                        Informe o valor real recebido (cartões, PIX, dinheiro). O motor escolhe os melhores itens com maior folga até o preço de capa e aplica a diferença para fechar o financeiro no centavo.
+                      </p>
+                    </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
-                  <div className="lg:col-span-3">
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                      Valor Financeiro Efetivado (Alvo)
-                    </label>
-                    <CurrencyInput
-                      value={effectiveFinancialTarget}
-                      onChangeValue={(v) => setEffectiveFinancialTarget(v)}
-                      prefixStr="R$ "
-                      className="w-full px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 font-mono text-[13px] font-bold text-slate-900 dark:text-white"
-                    />
-                  </div>
-
-                  <div className="lg:col-span-2">
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                      Diferença vs Itens
-                    </label>
-                    {(() => {
-                      const diff = Number((effectiveFinancialTarget - itemStats.totalNet).toFixed(2));
-                      const isZero = Math.abs(diff) <= 0.009;
-                      return (
-                        <div
-                          className={`px-3 py-2 rounded-xl border font-mono text-[13px] font-bold text-center ${
-                            isZero
-                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
-                              : diff > 0
-                              ? 'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300'
-                              : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
-                          }`}
-                        >
-                          {isZero ? 'R$ 0,00 (Batido)' : `${diff > 0 ? '+' : ''}${fmtBRL(diff)}`}
+                    <div className="flex items-center gap-2 flex-wrap self-start lg:self-auto">
+                      {appliedAdjustmentMeta && (
+                        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-100/80 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>
+                            Ajustado ({appliedAdjustmentMeta.adjusted_items_count} itens): {fmtBRL(appliedAdjustmentMeta.original_total)} → {fmtBRL(appliedAdjustmentMeta.final_total)} ({appliedAdjustmentMeta.delta >= 0 ? '+' : ''}{fmtBRL(appliedAdjustmentMeta.delta)})
+                          </span>
                         </div>
-                      );
-                    })()}
+                      )}
+                      {sourceType === 'CRONUZ_POS' && !appliedAdjustmentMeta && (
+                        <button
+                          type="button"
+                          onClick={() => setShowCronuzFinancialAdjust(false)}
+                          className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline cursor-pointer"
+                        >
+                          Recolher
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="lg:col-span-4">
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                      Estratégia de Distribuição
-                    </label>
-                    <select
-                      value={adjustmentStrategy}
-                      onChange={(e) => setAdjustmentStrategy(e.target.value as any)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
-                    >
-                      <option value="SMART_RANDOM">Aleatório Inteligente (melhores itens c/ folga de capa)</option>
-                      <option value="SMART_PROPORTIONAL">Proporcional Suave (todos os itens c/ folga de capa)</option>
-                    </select>
-                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                    <div className="lg:col-span-3">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        Valor Financeiro Efetivado (Alvo)
+                      </label>
+                      <CurrencyInput
+                        value={effectiveFinancialTarget}
+                        onChangeValue={(v) => setEffectiveFinancialTarget(v)}
+                        prefixStr="R$ "
+                        className="w-full px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 font-mono text-[13px] font-bold text-slate-900 dark:text-white"
+                      />
+                    </div>
 
-                  <div className="lg:col-span-3 flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={applyingTarget || effectiveFinancialTarget <= 0 || itemStats.totalNet <= 0}
-                      onClick={handleApplyFinancialTarget}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-[13px] font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
-                    >
-                      {applyingTarget ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                      Aplicar
-                    </button>
-                    {preAdjustmentItems && (
+                    <div className="lg:col-span-2">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        Diferença vs Itens
+                      </label>
+                      {(() => {
+                        const diff = Number((effectiveFinancialTarget - itemStats.totalNet).toFixed(2));
+                        const isZero = Math.abs(diff) <= 0.009;
+                        return (
+                          <div
+                            className={`px-3 py-2 rounded-xl border font-mono text-[13px] font-bold text-center ${
+                              isZero
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                : diff > 0
+                                ? 'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300'
+                                : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                            }`}
+                          >
+                            {isZero ? 'R$ 0,00 (Batido)' : `${diff > 0 ? '+' : ''}${fmtBRL(diff)}`}
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    <div className="lg:col-span-4">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        Estratégia de Distribuição
+                      </label>
+                      <select
+                        value={adjustmentStrategy}
+                        onChange={(e) => setAdjustmentStrategy(e.target.value as any)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                      >
+                        <option value="SMART_RANDOM">Aleatório Inteligente (melhores itens c/ folga de capa)</option>
+                        <option value="SMART_PROPORTIONAL">Proporcional Suave (todos os itens c/ folga de capa)</option>
+                      </select>
+                    </div>
+
+                    <div className="lg:col-span-3 flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={handleUndoFinancialTarget}
-                        className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 text-[13px] font-semibold hover:bg-slate-50 cursor-pointer"
+                        disabled={applyingTarget || effectiveFinancialTarget <= 0 || itemStats.totalNet <= 0}
+                        onClick={handleApplyFinancialTarget}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-[13px] font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
                       >
-                        Desfazer
+                        {applyingTarget ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                        Aplicar
                       </button>
-                    )}
+                      {preAdjustmentItems && (
+                        <button
+                          type="button"
+                          onClick={handleUndoFinancialTarget}
+                          className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 text-[13px] font-semibold hover:bg-slate-50 cursor-pointer"
+                        >
+                          Desfazer
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
 
               {/* Barra de Filtros e Ações de Correção */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
@@ -2915,94 +2978,193 @@ export default function HorusFechamentoEventosPage() {
                     </div>
                   )}
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                      Data Base da Venda (Evento)
-                    </label>
-                    <input
-                      type="date"
-                      value={eventBaseDate}
-                      onChange={(e) => {
-                        setEventBaseDate(e.target.value);
-                        setPaymentsSummary((prev) => prev.map((p) => ({ ...p, base_date: e.target.value })));
-                      }}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
-                    />
-                  </div>
+                  {sourceType === 'CRONUZ_POS' ? (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                        Data Base Financeira
+                      </label>
+                      <div className="px-3.5 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 text-[13px] font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                        <Calendar className="w-4 h-4 shrink-0" />
+                        <span>Data real de cada venda</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                        Data Base da Venda (Evento)
+                      </label>
+                      <input
+                        type="date"
+                        value={eventBaseDate}
+                        onChange={(e) => {
+                          setEventBaseDate(e.target.value);
+                          setPaymentsSummary((prev) => prev.map((p) => ({ ...p, base_date: e.target.value })));
+                        }}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                      />
+                    </div>
+                  )}
                 </div>
 
-                {/* Financeiro Consolidado vs De-Para Individual */}
+                {/* Financeiro Consolidado vs Replicado PDV Cronuz / De-Para Individual */}
                 {splitMode === 'INDIVIDUAL' ? (
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                          De-Para de Formas de Pagamento → Horus (Modo Individual)
-                        </h3>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          À vista (Dinheiro/PIX/Débito) usa sempre a data real da venda. Crédito parcelado calcula +30/+60/+90d a partir da data da venda.
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                      {['CREDITO', 'DEBITO', 'DINHEIRO', 'PIX'].map((canon) => (
-                        <div key={canon}>
-                          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                            {canon} → Forma no Horus
-                          </label>
-                          <select
-                            value={paymentMethodMap[canon] || ''}
-                            onChange={(e) =>
-                              setPaymentMethodMap((prev) => ({ ...prev, [canon]: Number(e.target.value) }))
-                            }
-                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
-                          >
-                            {pdvPaymentMethods.map((m) => (
-                              <option key={m.cod_forma} value={m.cod_forma}>
-                                {m.cod_forma} — {m.nom_forma}
-                              </option>
-                            ))}
-                          </select>
+                  <div className="space-y-4">
+                    {/* Bloco Replicado Automaticamente do PDV B2B */}
+                    {sourceType === 'CRONUZ_POS' && (
+                      <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                                Financeiro Replicado Automaticamente do PDV B2B
+                              </h3>
+                              <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                                {individualSales.length} cupom(ns) • {fmtBRL(itemStats.totalNet)}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                              Cada cupom replica exatamente a forma de pagamento, parcelamento, divisões mistas e a data real da venda registrada no Cronuz. Se precisar alterar algum lançamento pontual, você pode editar direto na Etapa 4 (Prévia).
+                            </p>
+                          </div>
                         </div>
-                      ))}
-                    </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md">
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                          Crédito — 1º Vencimento (dias após venda)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={creditFirstDueDays}
-                          onChange={(e) => setCreditFirstDueDays(Math.max(0, Number(e.target.value) || 0))}
-                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono"
-                        />
+                        {posPaymentsOverview.length > 0 && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                            {posPaymentsOverview.map((ov, idx) => {
+                              const mappedCod = paymentMethodMap[ov.canonical];
+                              const mappedMethod = paymentMethods.find((m) => m.cod_forma === mappedCod);
+                              return (
+                                <div
+                                  key={`${ov.canonical}-${ov.installments}-${idx}`}
+                                  className="rounded-xl border border-emerald-200/80 dark:border-emerald-900 bg-white dark:bg-slate-900 px-3 py-2.5 flex items-center justify-between gap-2"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-[13px] font-bold text-slate-900 dark:text-white truncate">
+                                      {ov.label}
+                                    </p>
+                                    <p className="text-xs text-slate-500 truncate">
+                                      {ov.count} lanç. {mappedMethod ? `• Horus: ${mappedMethod.cod_forma}` : ''}
+                                    </p>
+                                  </div>
+                                  <span className="font-mono text-[13px] font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
+                                    {fmtBRL(ov.amount)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                            <span className="font-semibold text-slate-700 dark:text-slate-300">Mapeamento Horus ativo:</span>
+                            {['PIX', 'DEBITO', 'CREDITO', 'DINHEIRO'].map((canon) => {
+                              const cod = paymentMethodMap[canon];
+                              const mObj = paymentMethods.find((m) => m.cod_forma === cod);
+                              return (
+                                <span key={canon} className="font-mono">
+                                  {canon}→{mObj ? `${mObj.cod_forma}-${mObj.nom_forma}` : cod || '—'}
+                                </span>
+                              );
+                            })}
+                            <span className="font-mono">
+                              Crédito: +{creditFirstDueDays}/{creditIntervalDays}d
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowCronuzMethodMapOverride((v) => !v)}
+                            className="text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline self-start sm:self-auto shrink-0 cursor-pointer"
+                          >
+                            {showCronuzMethodMapOverride ? 'Ocultar mapeamento Horus' : 'Alterar mapeamento Horus / prazos (opcional)'}
+                          </button>
+                        </div>
                       </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                          Crédito — Intervalo entre Parcelas (dias)
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          value={creditIntervalDays}
-                          onChange={(e) => setCreditIntervalDays(Math.max(1, Number(e.target.value) || 30))}
-                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono"
-                        />
+                    )}
+
+                    {/* De-Para Horus (sempre visível para Planilha Individual; opcional/expansível para PDV Cronuz) */}
+                    {(sourceType !== 'CRONUZ_POS' || showCronuzMethodMapOverride) && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                              De-Para de Formas de Pagamento → Horus (Modo Individual)
+                            </h3>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              À vista (Dinheiro/PIX/Débito) usa sempre a data real da venda. Crédito parcelado calcula +{creditFirstDueDays}/+{creditFirstDueDays + creditIntervalDays}d a partir da data da venda.
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                          {['CREDITO', 'DEBITO', 'DINHEIRO', 'PIX'].map((canon) => (
+                            <div key={canon}>
+                              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                                {canon} → Forma no Horus
+                              </label>
+                              <select
+                                value={paymentMethodMap[canon] || ''}
+                                onChange={(e) =>
+                                  setPaymentMethodMap((prev) => ({ ...prev, [canon]: Number(e.target.value) }))
+                                }
+                                className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                              >
+                                {pdvPaymentMethods.map((m) => (
+                                  <option key={m.cod_forma} value={m.cod_forma}>
+                                    {m.cod_forma} — {m.nom_forma}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md">
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Crédito — 1º Vencimento (dias após venda)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={creditFirstDueDays}
+                              onChange={(e) => setCreditFirstDueDays(Math.max(0, Number(e.target.value) || 0))}
+                              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                              Crédito — Intervalo entre Parcelas (dias)
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              value={creditIntervalDays}
+                              onChange={(e) => setCreditIntervalDays(Math.max(1, Number(e.target.value) || 30))}
+                              className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono"
+                            />
+                          </div>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div>
-                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                          Resumo Financeiro do Evento (Rateado entre os Cupons)
-                        </h3>
-                        <p className="text-xs text-slate-500">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            Resumo Financeiro do Evento (Rateado entre os Cupons)
+                          </h3>
+                          {sourceType === 'CRONUZ_POS' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Replicado do PDV B2B (editável)
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 mt-0.5">
                           Total dos Itens: <strong>{fmtBRL(itemStats.totalNet)}</strong> • Total Pagamentos:{' '}
                           <strong>{fmtBRL(paymentsSummaryTotal)}</strong> •{' '}
                           <span className={Math.abs(financialDiff) <= 0.01 ? 'text-emerald-600 font-bold' : 'text-rose-600 font-bold'}>
@@ -3010,14 +3172,29 @@ export default function HorusFechamentoEventosPage() {
                           </span>
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={addPaymentSummaryRow}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[13px] font-semibold cursor-pointer self-start"
-                      >
-                        <Plus className="w-4 h-4" />
-                        Adicionar Forma
-                      </button>
+                      <div className="flex items-center gap-2 flex-wrap self-start">
+                        {sourceType === 'CRONUZ_POS' && posOriginalDetectedPayments.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              applyDetectedPayments(posOriginalDetectedPayments, eventBaseDate);
+                              toast.success('Financeiro restaurado conforme lançado no PDV B2B.');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-[13px] font-semibold hover:bg-emerald-100 cursor-pointer"
+                          >
+                            <RefreshCw className="w-4 h-4" />
+                            Restaurar do PDV
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={addPaymentSummaryRow}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[13px] font-semibold cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                          Adicionar Forma
+                        </button>
+                      </div>
                     </div>
 
                     <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">

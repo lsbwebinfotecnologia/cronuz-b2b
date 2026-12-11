@@ -2052,12 +2052,14 @@ def load_cronuz_pos_session_sales(
     sales_payload: List[Dict[str, Any]] = []
     loaded_pos_sale_ids: List[int] = []
     skipped_in_period_count = 0
-    # Agrupa pagamentos por (canonical, installments) para preservar parcelamento mesmo no modo Valor Total
-    payment_totals_by_key: Dict[Tuple[str, int], float] = {}
+    # Agrupa pagamentos por (sale_date, canonical, installments) para replicar exatamente data + parcelas do Cronuz
+    payment_totals_by_date_key: Dict[Tuple[str, str, int], float] = {}
+    payment_overview_by_key: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
     for s in sales:
         sold_dt_brt = s.sold_at.astimezone(BRT_TZ) if s.sold_at and s.sold_at.tzinfo else s.sold_at
         sale_day = sold_dt_brt.date() if sold_dt_brt else date.today()
+        sale_day_iso = sale_day.isoformat()
         if d_from and sale_day < d_from:
             continue
         if d_to and sale_day > d_to:
@@ -2090,18 +2092,29 @@ def load_cronuz_pos_session_sales(
             for p in details_obj["payments"]:
                 m = str(p.get("method") or "OUTROS").upper().strip()
                 a = round(float(p.get("amount") or 0.0), 2)
-                inst = int(p.get("installments") or 1) if m == "CREDITO" else 1
+                raw_inst = p.get("installments") or p.get("parcelas") or 1
+                inst = int(raw_inst) if m == "CREDITO" else 1
                 if a > 0:
                     canon_key = m if m in ("CREDITO", "DEBITO", "DINHEIRO", "PIX") else "OUTROS"
                     payment_legs.append({"canonical": canon_key, "amount": a, "installments": inst})
-                    payment_totals_by_key[(canon_key, inst)] = round(payment_totals_by_key.get((canon_key, inst), 0.0) + a, 2)
+                    payment_totals_by_date_key[(sale_day_iso, canon_key, inst)] = round(
+                        payment_totals_by_date_key.get((sale_day_iso, canon_key, inst), 0.0) + a, 2
+                    )
+                    ov = payment_overview_by_key.setdefault((canon_key, inst), {"count": 0, "amount": 0.0})
+                    ov["count"] += 1
+                    ov["amount"] = round(ov["amount"] + a, 2)
         else:
             for k, v in breakdown_map.items():
                 if v > 0:
                     inst = int(installments or 1) if k == "CREDITO" else 1
                     canon_key = k if k in ("CREDITO", "DEBITO", "DINHEIRO", "PIX") else "OUTROS"
                     payment_legs.append({"canonical": canon_key, "amount": round(v, 2), "installments": inst})
-                    payment_totals_by_key[(canon_key, inst)] = round(payment_totals_by_key.get((canon_key, inst), 0.0) + round(v, 2), 2)
+                    payment_totals_by_date_key[(sale_day_iso, canon_key, inst)] = round(
+                        payment_totals_by_date_key.get((sale_day_iso, canon_key, inst), 0.0) + round(v, 2), 2
+                    )
+                    ov = payment_overview_by_key.setdefault((canon_key, inst), {"count": 0, "amount": 0.0})
+                    ov["count"] += 1
+                    ov["amount"] = round(ov["amount"] + round(v, 2), 2)
 
         # Rateia eventual desconto de cabeçalho proporcionalmente nos itens da venda
         sale_items_raw = list(s.items or [])
@@ -2177,10 +2190,23 @@ def load_cronuz_pos_session_sales(
             "label": f"{canon} ({inst}x)" if canon == "CREDITO" and inst > 1 else canon,
             "canonical": canon,
             "installments": inst,
+            "sale_date": d_iso,
             "amount": round(v, 2),
         }
-        for (canon, inst), v in sorted(payment_totals_by_key.items())
+        for (d_iso, canon, inst), v in sorted(payment_totals_by_date_key.items())
         if round(v, 2) > 0
+    ]
+
+    payments_overview = [
+        {
+            "label": f"{canon} ({inst}x)" if canon == "CREDITO" and inst > 1 else canon,
+            "canonical": canon,
+            "installments": inst,
+            "count": ov["count"],
+            "amount": round(ov["amount"], 2),
+        }
+        for (canon, inst), ov in sorted(payment_overview_by_key.items())
+        if round(ov["amount"], 2) > 0
     ]
 
     return {
@@ -2195,6 +2221,7 @@ def load_cronuz_pos_session_sales(
         "sales": sales_payload,
         "loaded_pos_sale_ids": loaded_pos_sale_ids,
         "detected_payments": detected_payments,
+        "payments_overview": payments_overview,
         "skipped_already_sent_count": skipped_in_period_count,
     }
 
