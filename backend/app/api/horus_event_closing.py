@@ -30,6 +30,7 @@ import io
 import json
 import logging
 import math
+import random
 import re
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
@@ -1104,6 +1105,13 @@ class PlanCouponsPayload(BaseModel):
     credit_interval_days: int = 30
 
 
+class ReconcileFinancialTargetPayload(BaseModel):
+    company_id: Optional[int] = None
+    target_financial_amount: float = Field(..., gt=0)
+    strategy: str = Field(default="SMART_RANDOM")  # SMART_RANDOM | SMART_PROPORTIONAL
+    items: List[Dict[str, Any]]
+
+
 class CommitClosingPayload(BaseModel):
     company_id: Optional[int] = None
     title: str = Field(..., min_length=2, max_length=255)
@@ -1129,6 +1137,73 @@ class CommitClosingPayload(BaseModel):
     requested_coupon_count: Optional[int] = None
     coupons: List[Dict[str, Any]]
     is_test_coupon: bool = False
+    financial_adjustment_meta: Optional[Dict[str, Any]] = None
+    source_pos_sale_ids: Optional[List[int]] = None
+    allow_duplicate_pos_sales: bool = False
+
+
+def _get_closed_pos_sale_map(db: Session, company_id: int) -> Dict[int, Dict[str, Any]]:
+    """
+    Retorna mapa {pos_sale_id: {batch_id, horus_cod_serie, mode}} unificando:
+      1. Vendas enviadas no modo Cupom a Cupom (HorusEventClosingCoupon.source_pos_sale_id)
+      2. Vendas enviadas no modo Consolidado / Valor Total (HorusEventClosingBatch.summary_json['closed_pos_sale_ids'])
+    """
+    closed_map: Dict[int, Dict[str, Any]] = {}
+
+    # 1. Cupom a cupom
+    coupon_rows = (
+        db.query(
+            HorusEventClosingCoupon.source_pos_sale_id,
+            HorusEventClosingCoupon.batch_id,
+            HorusEventClosingCoupon.horus_cod_serie,
+        )
+        .filter(
+            HorusEventClosingCoupon.company_id == company_id,
+            HorusEventClosingCoupon.source_pos_sale_id.isnot(None),
+            HorusEventClosingCoupon.status == "SENT",
+        )
+        .all()
+    )
+    for sale_id, batch_id, cod_serie in coupon_rows:
+        closed_map[int(sale_id)] = {
+            "batch_id": int(batch_id),
+            "horus_cod_serie": int(cod_serie) if cod_serie is not None else None,
+            "mode": "INDIVIDUAL",
+        }
+
+    # 2. Fechamento Consolidado (Valor Total)
+    batch_rows = (
+        db.query(
+            HorusEventClosingBatch.id,
+            HorusEventClosingBatch.split_mode,
+            HorusEventClosingBatch.summary_json,
+        )
+        .filter(
+            HorusEventClosingBatch.company_id == company_id,
+            HorusEventClosingBatch.pos_session_id.isnot(None),
+            HorusEventClosingBatch.status.in_(["SENT", "PARTIAL_ERROR"]),
+        )
+        .all()
+    )
+    for b_id, s_mode, s_json in batch_rows:
+        if not isinstance(s_json, dict):
+            continue
+        if s_json.get("is_test_coupon"):
+            continue
+        ids = s_json.get("closed_pos_sale_ids") or []
+        for sid in ids:
+            try:
+                sid_int = int(sid)
+            except Exception:
+                continue
+            if sid_int not in closed_map:
+                closed_map[sid_int] = {
+                    "batch_id": int(b_id),
+                    "horus_cod_serie": None,
+                    "mode": str(s_mode or "CONSOLIDATED"),
+                }
+
+    return closed_map
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -1175,6 +1250,60 @@ def get_event_closing_context(
         .all()
     )
 
+    # Calcula status de fechamento (Aberto / Parcial / Fechado) e range real de datas por sessão
+    session_ids = [s.id for s in pos_sessions]
+    closed_map = _get_closed_pos_sale_map(db, cid)
+    session_stats: Dict[int, Dict[str, Any]] = {}
+    if session_ids:
+        sale_rows = (
+            db.query(POSSale.id, POSSale.session_id, POSSale.sold_at, POSSale.total_amount)
+            .filter(
+                POSSale.company_id == cid,
+                POSSale.session_id.in_(session_ids),
+                POSSale.status == "COMPLETED",
+            )
+            .all()
+        )
+        for sid_sale, sess_id, sold_at, tot_amt in sale_rows:
+            st = session_stats.setdefault(
+                int(sess_id),
+                {
+                    "total_sales": 0,
+                    "closed_sales": 0,
+                    "pending_sales": 0,
+                    "total_amount": 0.0,
+                    "closed_amount": 0.0,
+                    "pending_amount": 0.0,
+                    "first_date": None,
+                    "last_date": None,
+                },
+            )
+            amt = round(float(tot_amt or 0.0), 2)
+            st["total_sales"] += 1
+            st["total_amount"] = round(st["total_amount"] + amt, 2)
+            if int(sid_sale) in closed_map:
+                st["closed_sales"] += 1
+                st["closed_amount"] = round(st["closed_amount"] + amt, 2)
+            else:
+                st["pending_sales"] += 1
+                st["pending_amount"] = round(st["pending_amount"] + amt, 2)
+            if sold_at:
+                dt_brt = sold_at.astimezone(BRT_TZ) if sold_at.tzinfo else sold_at
+                d_iso = dt_brt.date().isoformat()
+                if not st["first_date"] or d_iso < st["first_date"]:
+                    st["first_date"] = d_iso
+                if not st["last_date"] or d_iso > st["last_date"]:
+                    st["last_date"] = d_iso
+
+    def _session_closing_status(st: Optional[Dict[str, Any]]) -> str:
+        if not st or st["total_sales"] == 0:
+            return "EMPTY"
+        if st["closed_sales"] == 0:
+            return "OPEN"
+        if st["pending_sales"] == 0:
+            return "CLOSED"
+        return "PARTIAL"
+
     return {
         "company_id": cid,
         "branches": branches,
@@ -1203,8 +1332,15 @@ def get_event_closing_context(
                 "code": s.code,
                 "title": s.title,
                 "status": s.status,
-                "total_sales_count": int(s.total_sales_count or 0),
-                "total_sales_amount": float(s.total_sales_amount or 0),
+                "total_sales_count": session_stats.get(s.id, {}).get("total_sales", int(s.total_sales_count or 0)),
+                "total_sales_amount": session_stats.get(s.id, {}).get("total_amount", float(s.total_sales_amount or 0)),
+                "closed_sales_count": session_stats.get(s.id, {}).get("closed_sales", 0),
+                "pending_sales_count": session_stats.get(s.id, {}).get("pending_sales", 0),
+                "closed_amount": session_stats.get(s.id, {}).get("closed_amount", 0.0),
+                "pending_amount": session_stats.get(s.id, {}).get("pending_amount", 0.0),
+                "closing_status": _session_closing_status(session_stats.get(s.id)),
+                "first_sale_date": session_stats.get(s.id, {}).get("first_date"),
+                "last_sale_date": session_stats.get(s.id, {}).get("last_date"),
                 "opened_at": s.opened_at.isoformat() if s.opened_at else None,
                 "closed_at": s.closed_at.isoformat() if s.closed_at else None,
             }
@@ -1722,6 +1858,144 @@ async def parse_and_validate_spreadsheet(
 
 # ── Origem: PDV do Cronuz ────────────────────────────────────────────────────
 
+@router.get("/pos-sessions/{session_id}/period-status")
+def get_cronuz_pos_session_period_status(
+    session_id: int,
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Retorna o status de fechamento de uma sessão/evento do PDV Cronuz,
+    quebrado dia a dia e resumido pelo período selecionado (Aberto / Parcial / Fechado).
+    """
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    session_obj = (
+        db.query(POSSession)
+        .filter(POSSession.id == session_id, POSSession.company_id == cid)
+        .first()
+    )
+    if not session_obj:
+        raise HTTPException(status_code=404, detail="Sessão do PDV Cronuz não encontrada.")
+
+    sales = (
+        db.query(POSSale.id, POSSale.sold_at, POSSale.total_amount)
+        .filter(
+            POSSale.company_id == cid,
+            POSSale.session_id == session_id,
+            POSSale.status == "COMPLETED",
+        )
+        .order_by(POSSale.sold_at.asc(), POSSale.id.asc())
+        .all()
+    )
+    closed_map = _get_closed_pos_sale_map(db, cid)
+
+    d_from = _parse_date_flexible(date_from)
+    d_to = _parse_date_flexible(date_to)
+
+    by_day: Dict[str, Dict[str, Any]] = {}
+    period_summary = {
+        "total_sales": 0,
+        "total_amount": 0.0,
+        "closed_sales": 0,
+        "closed_amount": 0.0,
+        "pending_sales": 0,
+        "pending_amount": 0.0,
+        "status": "EMPTY",
+    }
+
+    for sale_id, sold_at, tot_amt in sales:
+        dt_brt = sold_at.astimezone(BRT_TZ) if sold_at and sold_at.tzinfo else sold_at
+        sale_day = dt_brt.date() if dt_brt else date.today()
+        d_iso = sale_day.isoformat()
+        amt = round(float(tot_amt or 0.0), 2)
+        c_info = closed_map.get(int(sale_id))
+
+        day_rec = by_day.setdefault(
+            d_iso,
+            {
+                "date": d_iso,
+                "total_sales": 0,
+                "total_amount": 0.0,
+                "closed_sales": 0,
+                "closed_amount": 0.0,
+                "pending_sales": 0,
+                "pending_amount": 0.0,
+                "batch_ids": set(),
+            },
+        )
+        day_rec["total_sales"] += 1
+        day_rec["total_amount"] = round(day_rec["total_amount"] + amt, 2)
+        if c_info:
+            day_rec["closed_sales"] += 1
+            day_rec["closed_amount"] = round(day_rec["closed_amount"] + amt, 2)
+            day_rec["batch_ids"].add(c_info["batch_id"])
+        else:
+            day_rec["pending_sales"] += 1
+            day_rec["pending_amount"] = round(day_rec["pending_amount"] + amt, 2)
+
+        # Acumula no resumo do período filtrado
+        in_period = True
+        if d_from and sale_day < d_from:
+            in_period = False
+        if d_to and sale_day > d_to:
+            in_period = False
+        if in_period:
+            period_summary["total_sales"] += 1
+            period_summary["total_amount"] = round(period_summary["total_amount"] + amt, 2)
+            if c_info:
+                period_summary["closed_sales"] += 1
+                period_summary["closed_amount"] = round(period_summary["closed_amount"] + amt, 2)
+            else:
+                period_summary["pending_sales"] += 1
+                period_summary["pending_amount"] = round(period_summary["pending_amount"] + amt, 2)
+
+    if period_summary["total_sales"] == 0:
+        period_summary["status"] = "EMPTY"
+    elif period_summary["closed_sales"] == 0:
+        period_summary["status"] = "OPEN"
+    elif period_summary["pending_sales"] == 0:
+        period_summary["status"] = "CLOSED"
+    else:
+        period_summary["status"] = "PARTIAL"
+
+    days_list = []
+    for d_iso in sorted(by_day.keys()):
+        rec = by_day[d_iso]
+        if rec["closed_sales"] == 0:
+            st_day = "OPEN"
+        elif rec["pending_sales"] == 0:
+            st_day = "CLOSED"
+        else:
+            st_day = "PARTIAL"
+        days_list.append({
+            "date": rec["date"],
+            "total_sales": rec["total_sales"],
+            "total_amount": rec["total_amount"],
+            "closed_sales": rec["closed_sales"],
+            "closed_amount": rec["closed_amount"],
+            "pending_sales": rec["pending_sales"],
+            "pending_amount": rec["pending_amount"],
+            "status": st_day,
+            "batch_ids": sorted(rec["batch_ids"]),
+        })
+
+    return {
+        "session": {
+            "id": session_obj.id,
+            "code": session_obj.code,
+            "title": session_obj.title,
+            "status": session_obj.status,
+        },
+        "period_summary": period_summary,
+        "days": days_list,
+    }
+
+
 @router.get("/pos-sessions/{session_id}/sales")
 def load_cronuz_pos_session_sales(
     session_id: int,
@@ -1765,24 +2039,18 @@ def load_cronuz_pos_session_sales(
     )
     sales = q.all()
 
-    # Verifica quais vendas já foram enviadas anteriormente em fechamentos
-    sent_rows = (
-        db.query(HorusEventClosingCoupon.source_pos_sale_id, HorusEventClosingCoupon.horus_cod_serie)
-        .filter(
-            HorusEventClosingCoupon.company_id == cid,
-            HorusEventClosingCoupon.source_pos_sale_id.isnot(None),
-            HorusEventClosingCoupon.status == "SENT",
-        )
-        .all()
-    )
-    already_sent_map = {int(r[0]): r[1] for r in sent_rows}
+    # Verifica quais vendas já foram enviadas anteriormente (cupom a cupom OU consolidado)
+    closed_map = _get_closed_pos_sale_map(db, cid)
 
     d_from = _parse_date_flexible(date_from)
     d_to = _parse_date_flexible(date_to)
 
     flat_items: List[Dict[str, Any]] = []
     sales_payload: List[Dict[str, Any]] = []
-    payment_totals: Dict[str, float] = {"CREDITO": 0.0, "DEBITO": 0.0, "DINHEIRO": 0.0, "PIX": 0.0, "OUTROS": 0.0}
+    loaded_pos_sale_ids: List[int] = []
+    skipped_in_period_count = 0
+    # Agrupa pagamentos por (canonical, installments) para preservar parcelamento mesmo no modo Valor Total
+    payment_totals_by_key: Dict[Tuple[str, int], float] = {}
 
     for s in sales:
         sold_dt_brt = s.sold_at.astimezone(BRT_TZ) if s.sold_at and s.sold_at.tzinfo else s.sold_at
@@ -1792,10 +2060,13 @@ def load_cronuz_pos_session_sales(
         if d_to and sale_day > d_to:
             continue
 
-        already_sent_serie = already_sent_map.get(s.id)
-        if already_sent_serie and not include_already_sent:
+        closed_info = closed_map.get(s.id)
+        already_sent_serie = closed_info.get("horus_cod_serie") if closed_info else None
+        if closed_info and not include_already_sent:
+            skipped_in_period_count += 1
             continue
 
+        loaded_pos_sale_ids.append(int(s.id))
         total_amt = round(float(s.total_amount or 0.0), 2)
         subtotal_amt = round(float(s.subtotal or total_amt), 2)
         discount_amt = round(float(s.discount or 0.0), 2)
@@ -1816,16 +2087,18 @@ def load_cronuz_pos_session_sales(
             for p in details_obj["payments"]:
                 m = str(p.get("method") or "OUTROS").upper().strip()
                 a = round(float(p.get("amount") or 0.0), 2)
-                inst = int(p.get("installments") or 1)
+                inst = int(p.get("installments") or 1) if m == "CREDITO" else 1
                 if a > 0:
-                    payment_legs.append({"canonical": m, "amount": a, "installments": inst})
-                    payment_totals[m if m in payment_totals else "OUTROS"] += a
+                    canon_key = m if m in ("CREDITO", "DEBITO", "DINHEIRO", "PIX") else "OUTROS"
+                    payment_legs.append({"canonical": canon_key, "amount": a, "installments": inst})
+                    payment_totals_by_key[(canon_key, inst)] = round(payment_totals_by_key.get((canon_key, inst), 0.0) + a, 2)
         else:
             for k, v in breakdown_map.items():
                 if v > 0:
                     inst = int(installments or 1) if k == "CREDITO" else 1
-                    payment_legs.append({"canonical": k, "amount": round(v, 2), "installments": inst})
-                    payment_totals[k if k in payment_totals else "OUTROS"] += round(v, 2)
+                    canon_key = k if k in ("CREDITO", "DEBITO", "DINHEIRO", "PIX") else "OUTROS"
+                    payment_legs.append({"canonical": canon_key, "amount": round(v, 2), "installments": inst})
+                    payment_totals_by_key[(canon_key, inst)] = round(payment_totals_by_key.get((canon_key, inst), 0.0) + round(v, 2), 2)
 
         # Rateia eventual desconto de cabeçalho proporcionalmente nos itens da venda
         sale_items_raw = list(s.items or [])
@@ -1897,8 +2170,13 @@ def load_cronuz_pos_session_sales(
     enriched_items, summary = _evaluate_item_divergences(flat_items, isbn_map, valida_saldo=valida_saldo)
 
     detected_payments = [
-        {"label": k, "canonical": k, "amount": round(v, 2)}
-        for k, v in payment_totals.items()
+        {
+            "label": f"{canon} ({inst}x)" if canon == "CREDITO" and inst > 1 else canon,
+            "canonical": canon,
+            "installments": inst,
+            "amount": round(v, 2),
+        }
+        for (canon, inst), v in sorted(payment_totals_by_key.items())
         if round(v, 2) > 0
     ]
 
@@ -1912,8 +2190,9 @@ def load_cronuz_pos_session_sales(
         "items": enriched_items,
         "summary": summary,
         "sales": sales_payload,
+        "loaded_pos_sale_ids": loaded_pos_sale_ids,
         "detected_payments": detected_payments,
-        "skipped_already_sent_count": len(already_sent_map) if not include_already_sent else 0,
+        "skipped_already_sent_count": skipped_in_period_count,
     }
 
 
@@ -1943,6 +2222,318 @@ def revalidate_items(
 
     enriched, summary = _evaluate_item_divergences(payload.items, isbn_map, valida_saldo=payload.valida_saldo)
     return {"items": enriched, "summary": summary}
+
+
+# ── Conciliação Inteligente pelo Valor Financeiro Efetivado ──────────────────
+
+def _apply_smart_financial_target(
+    items: List[Dict[str, Any]],
+    target_amount: Decimal,
+    strategy: str = "SMART_RANDOM",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Ajusta os valores líquidos dos itens válidos para fechar EXATAMENTE no valor financeiro efetivado
+    (relatório de cartões, PIX, dinheiro), usando critérios inteligentes:
+      - Acréscimo (+Δ): prioriza itens com maior folga até o preço de capa Horus (headroom),
+        maior desconto atual e maior quantidade vendida (diluindo a média unitária de forma natural),
+        sem estourar o preço de capa enquanto houver folga no acervo.
+      - Redução (-Δ): distribui o desconto nos itens de maior valor/giro sem zerar nenhum item.
+      - Precisão absoluta em Decimal: SUM(items_validos.net_total) == target_amount (diferença R$ 0,00).
+    """
+    updated = [dict(it) for it in items]
+    eligible_indices = [
+        i for i, it in enumerate(updated)
+        if it.get("status") != "ERROR"
+        and it.get("cod_item") is not None
+        and int(it.get("quantity") or 0) > 0
+        and _dec2(it.get("net_total") or 0) > Decimal("0.00")
+    ]
+    if not eligible_indices:
+        raise HTTPException(
+            status_code=400,
+            detail="Não há itens válidos para aplicar o ajuste financeiro. Resolva ou remova os erros primeiro.",
+        )
+
+    original_total = sum((_dec2(updated[i]["net_total"]) for i in eligible_indices), Decimal("0.00"))
+    target_dec = _dec2(target_amount)
+    delta = target_dec - original_total
+
+    # Limpa delta anterior antes de aplicar novo
+    for it in updated:
+        it["financial_adjustment_delta"] = 0.0
+
+    if delta == Decimal("0.00"):
+        return updated, {
+            "original_total": float(original_total),
+            "target_total": float(target_dec),
+            "delta": 0.0,
+            "adjusted_items_count": 0,
+            "exceeded_cover_price": False,
+            "strategy": strategy,
+        }
+
+    strat = str(strategy or "SMART_RANDOM").upper()
+    deltas_by_idx: Dict[int, Decimal] = {i: Decimal("0.00") for i in eligible_indices}
+    exceeded_cover = False
+
+    if delta > Decimal("0.00"):
+        # Calcula folga até a capa (headroom) e score de naturalidade de cada item elegível
+        meta = []
+        for i in eligible_indices:
+            it = updated[i]
+            qty = int(it["quantity"])
+            net = _dec2(it["net_total"])
+            capa_u = _dec2(it.get("horus_cover_price") or it.get("gross_unit") or 0)
+            capa_tot = _dec2(capa_u * Decimal(qty))
+            headroom = max(Decimal("0.00"), capa_tot - net)
+            disc_pct = float(headroom / capa_tot) if capa_tot > Decimal("0.00") else 0.0
+            # Score favorece folga alta, desconto percentual maior e quantidade maior (média unitária mais suave)
+            score = float(headroom) * (1.0 + disc_pct * 1.5) * (1.0 + min(qty, 30) / 25.0)
+            meta.append({
+                "idx": i,
+                "qty": qty,
+                "net": net,
+                "capa_tot": capa_tot,
+                "headroom": headroom,
+                "score": score,
+            })
+
+        total_headroom = sum((m["headroom"] for m in meta), Decimal("0.00"))
+        with_headroom = [m for m in meta if m["headroom"] > Decimal("0.00")]
+
+        def _distribute_capped(pool: List[Dict[str, Any]], amount_to_add: Decimal, randomize_weights: bool) -> Decimal:
+            rem = amount_to_add
+            # Loop iterativo garante que quem bater no teto da capa redistribui o resto nos outros
+            active = [dict(m, cap_left=m["headroom"]) for m in pool if m["headroom"] > Decimal("0.00")]
+            for _ in range(12):
+                if rem <= Decimal("0.00") or not active:
+                    break
+                weights = []
+                for a in active:
+                    base_w = float(a["cap_left"]) * (1.0 + min(a["qty"], 25) / 30.0)
+                    w = base_w * (random.uniform(0.70, 1.30) if randomize_weights else 1.0)
+                    weights.append(max(w, 0.01))
+                w_sum = sum(weights)
+                next_active = []
+                applied_round = Decimal("0.00")
+                for a, w in zip(active, weights):
+                    share = _dec2(rem * Decimal(str(w / w_sum)))
+                    if share > a["cap_left"]:
+                        share = a["cap_left"]
+                    if share > rem - applied_round:
+                        share = rem - applied_round
+                    if share > Decimal("0.00"):
+                        deltas_by_idx[a["idx"]] += share
+                        a["cap_left"] -= share
+                        applied_round += share
+                    if a["cap_left"] > Decimal("0.00"):
+                        next_active.append(a)
+                rem -= applied_round
+                if applied_round == Decimal("0.00"):
+                    # Distribui centavos residuais 1 a 1 em quem ainda tem folga
+                    for a in next_active:
+                        if rem <= Decimal("0.00"):
+                            break
+                        take = min(rem, a["cap_left"])
+                        deltas_by_idx[a["idx"]] += take
+                        a["cap_left"] -= take
+                        rem -= take
+                    break
+                active = next_active
+            return rem
+
+        remaining = delta
+        if with_headroom:
+            if strat == "SMART_RANDOM" and len(with_headroom) > 3 and total_headroom > delta * Decimal("1.15"):
+                # Seleciona subconjunto aleatório ponderado pelo score até atingir folga confortável (~1.4x do delta)
+                candidates = list(with_headroom)
+                chosen: List[Dict[str, Any]] = []
+                chosen_hr = Decimal("0.00")
+                min_items = min(len(candidates), max(4, int(len(candidates) * 0.30)))
+                max_items = min(len(candidates), max(min_items, int(len(candidates) * 0.65)))
+                while candidates and (len(chosen) < min_items or (chosen_hr < delta * Decimal("1.40") and len(chosen) < max_items)):
+                    scores = [max(c["score"], 0.01) for c in candidates]
+                    picked = random.choices(candidates, weights=scores, k=1)[0]
+                    chosen.append(picked)
+                    chosen_hr += picked["headroom"]
+                    candidates.remove(picked)
+                # Garante folga suficiente caso sorteio tenha ficado abaixo do delta
+                while candidates and chosen_hr < delta:
+                    best = max(candidates, key=lambda c: c["headroom"])
+                    chosen.append(best)
+                    chosen_hr += best["headroom"]
+                    candidates.remove(best)
+                remaining = _distribute_capped(chosen, remaining, randomize_weights=True)
+            else:
+                remaining = _distribute_capped(with_headroom, remaining, randomize_weights=(strat == "SMART_RANDOM"))
+
+        # Se ainda sobrar excedente acima de 100% da capa de todos os itens
+        if remaining > Decimal("0.00"):
+            exceeded_cover = True
+            pool_all = sorted(meta, key=lambda m: (m["qty"], float(m["net"])), reverse=True)
+            if strat == "SMART_RANDOM" and len(pool_all) > 4:
+                k = max(3, int(len(pool_all) * 0.45))
+                pool_all = pool_all[:k]
+            w_tot = sum((float(m["net"]) * (1.0 + m["qty"] / 20.0) for m in pool_all), 0.0) or 1.0
+            acc = Decimal("0.00")
+            for idx_p, m in enumerate(pool_all):
+                if idx_p == len(pool_all) - 1:
+                    share = remaining - acc
+                else:
+                    w = float(m["net"]) * (1.0 + m["qty"] / 20.0)
+                    share = _dec2(remaining * Decimal(str(w / w_tot)))
+                if share > Decimal("0.00"):
+                    deltas_by_idx[m["idx"]] += share
+                    acc += share
+    else:
+        # Redução / desconto (-Δ): distribui sem zerar nenhum item
+        to_subtract = abs(delta)
+        max_possible_cut = sum(
+            (max(Decimal("0.00"), _dec2(updated[i]["net_total"]) - Decimal("0.50")) for i in eligible_indices),
+            Decimal("0.00"),
+        )
+        if to_subtract > max_possible_cut:
+            raise HTTPException(
+                status_code=400,
+                detail="O valor financeiro efetivado é muito baixo para a quantidade de itens válidos (deixaria itens zerados).",
+            )
+        pool_cut = []
+        for i in eligible_indices:
+            it = updated[i]
+            net = _dec2(it["net_total"])
+            qty = int(it["quantity"])
+            # Margem segura de corte preferencial (até 50% do item); fallback até net - 0.50
+            safe_cut = max(Decimal("0.00"), min(_dec2(net * Decimal("0.50")), net - Decimal("0.50")))
+            hard_cut = max(Decimal("0.00"), net - Decimal("0.50"))
+            pool_cut.append({"idx": i, "qty": qty, "net": net, "safe_cut": safe_cut, "hard_cut": hard_cut})
+
+        if strat == "SMART_RANDOM" and len(pool_cut) > 4:
+            selected_cut = []
+            cands = list(pool_cut)
+            sel_cap = Decimal("0.00")
+            min_n = max(4, int(len(cands) * 0.35))
+            while cands and (len(selected_cut) < min_n or sel_cap < to_subtract * Decimal("1.35")):
+                ws = [max(float(c["safe_cut"]) * (1.0 + c["qty"] / 20.0), 0.01) for c in cands]
+                pk = random.choices(cands, weights=ws, k=1)[0]
+                selected_cut.append(pk)
+                sel_cap += pk["safe_cut"]
+                cands.remove(pk)
+            if sel_cap < to_subtract:
+                selected_cut = pool_cut
+        else:
+            selected_cut = pool_cut
+
+        rem_cut = to_subtract
+        for cap_field in ("safe_cut", "hard_cut"):
+            if rem_cut <= Decimal("0.00"):
+                break
+            avail = [c for c in selected_cut if (c[cap_field] - abs(deltas_by_idx[c["idx"]])) > Decimal("0.00")]
+            for _ in range(10):
+                if rem_cut <= Decimal("0.00") or not avail:
+                    break
+                ws = [
+                    max(float(c[cap_field] - abs(deltas_by_idx[c["idx"]])) * (random.uniform(0.75, 1.25) if strat == "SMART_RANDOM" else 1.0), 0.01)
+                    for c in avail
+                ]
+                ws_sum = sum(ws)
+                applied = Decimal("0.00")
+                next_avail = []
+                for c, w in zip(avail, ws):
+                    left = c[cap_field] - abs(deltas_by_idx[c["idx"]])
+                    share = _dec2(rem_cut * Decimal(str(w / ws_sum)))
+                    if share > left:
+                        share = left
+                    if share > rem_cut - applied:
+                        share = rem_cut - applied
+                    if share > Decimal("0.00"):
+                        deltas_by_idx[c["idx"]] -= share
+                        applied += share
+                    if (c[cap_field] - abs(deltas_by_idx[c["idx"]])) > Decimal("0.00"):
+                        next_avail.append(c)
+                rem_cut -= applied
+                if applied == Decimal("0.00"):
+                    for c in next_avail:
+                        if rem_cut <= Decimal("0.00"):
+                            break
+                        left = c[cap_field] - abs(deltas_by_idx[c["idx"]])
+                        take = min(rem_cut, left)
+                        deltas_by_idx[c["idx"]] -= take
+                        rem_cut -= take
+                    break
+                avail = next_avail
+
+    # Aplica os deltas e recalcula campos derivados e divergências de preço
+    adjusted_count = 0
+    for i in eligible_indices:
+        d = deltas_by_idx[i]
+        if d == Decimal("0.00"):
+            continue
+        adjusted_count += 1
+        it = updated[i]
+        qty = int(it["quantity"])
+        old_net = _dec2(it["net_total"])
+        new_net = _dec2(old_net + d)
+        unit_net = (new_net / Decimal(qty)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        horus_capa = _dec2(it.get("horus_cover_price") or 0)
+        eff_capa = horus_capa if horus_capa > Decimal("0.00") else _dec2(unit_net)
+        gross_unit_final = max(eff_capa, _dec2(unit_net))
+        gross_total_final = _dec2(gross_unit_final * Decimal(qty))
+        discount_total = max(Decimal("0.00"), gross_total_final - new_net)
+
+        it["net_total"] = float(new_net)
+        it["unit_net"] = float(unit_net)
+        it["gross_unit"] = float(gross_unit_final)
+        it["gross_total"] = float(gross_total_final)
+        it["discount_total"] = float(discount_total)
+        it["financial_adjustment_delta"] = float(d)
+
+        # Atualiza alerta ABOVE_COVER_PRICE se necessário
+        divs = [dv for dv in (it.get("divergences") or []) if dv.get("code") != "ABOVE_COVER_PRICE"]
+        if horus_capa > Decimal("0.00") and unit_net > horus_capa + Decimal("0.01"):
+            divs.append({
+                "level": "WARNING",
+                "code": "ABOVE_COVER_PRICE",
+                "message": f"Unitário ajustado (R$ {float(unit_net):.2f}) acima da capa Horus (R$ {float(horus_capa):.2f}). O bruto será igualado ao líquido (desconto 0%).",
+            })
+        it["divergences"] = divs
+        has_err = any(dv.get("level") == "ERROR" for dv in divs)
+        has_warn = any(dv.get("level") == "WARNING" for dv in divs)
+        it["status"] = "ERROR" if has_err else ("WARNING" if has_warn else "OK")
+
+    final_total = sum((_dec2(updated[i]["net_total"]) for i in eligible_indices), Decimal("0.00"))
+    return updated, {
+        "original_total": float(original_total),
+        "target_total": float(target_dec),
+        "final_total": float(final_total),
+        "delta": float(delta),
+        "adjusted_items_count": adjusted_count,
+        "exceeded_cover_price": exceeded_cover,
+        "strategy": strat,
+    }
+
+
+@router.post("/reconcile-financial-target")
+def reconcile_financial_target(
+    payload: ReconcileFinancialTargetPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Ajusta inteligentemente os itens válidos da Etapa 2 para que a soma líquida feche
+    exatamente no Valor Financeiro Efetivado (relatório de cartões/PIX/dinheiro).
+    """
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    updated_items, meta = _apply_smart_financial_target(
+        items=payload.items,
+        target_amount=_dec2(payload.target_financial_amount),
+        strategy=payload.strategy,
+    )
+    return {
+        "items": updated_items,
+        "adjustment": meta,
+    }
 
 
 # ── Planejamento / Divisão Inteligente de Cupons e Rateio ────────────────────
@@ -2232,21 +2823,23 @@ def commit_event_closing_to_horus(
         if c.get("source_pos_sale_id"):
             pos_sale_ids_to_check.append(int(c["source_pos_sale_id"]))
 
-    # Anti-duplicidade de vendas do PDV Cronuz
-    if pos_sale_ids_to_check:
-        dup = (
-            db.query(HorusEventClosingCoupon)
-            .filter(
-                HorusEventClosingCoupon.company_id == cid,
-                HorusEventClosingCoupon.source_pos_sale_id.in_(pos_sale_ids_to_check),
-                HorusEventClosingCoupon.status == "SENT",
-            )
-            .first()
-        )
-        if dup:
+    # Anti-duplicidade de vendas do PDV Cronuz (cobre tanto Cupom a Cupom quanto Valor Total Consolidado)
+    all_pos_sale_ids = sorted(
+        set(pos_sale_ids_to_check)
+        | {int(x) for x in (payload.source_pos_sale_ids or []) if x is not None}
+    )
+    if all_pos_sale_ids and not payload.allow_duplicate_pos_sales and not payload.is_test_coupon:
+        closed_map = _get_closed_pos_sale_map(db, cid)
+        already = [sid for sid in all_pos_sale_ids if sid in closed_map]
+        if already:
+            first_sid = already[0]
+            info = closed_map[first_sid]
             raise HTTPException(
                 status_code=409,
-                detail=f"A venda PDV #{dup.source_pos_sale_id} já foi enviada ao Horus anteriormente (COD_SERIE {dup.horus_cod_serie}).",
+                detail=(
+                    f"{len(already)} venda(s) do PDV Cronuz já foram fechadas anteriormente "
+                    f"(ex: Venda #{first_sid} no Lote #{info['batch_id']})."
+                ),
             )
 
     # Cria lote no PostgreSQL para gerar ID sequencial de rastreio
@@ -2284,7 +2877,11 @@ def commit_event_closing_to_horus(
         total_net_amount=total_net,
         coupons_count=len(payload.coupons),
         status="PROCESSING",
-        summary_json={"is_test_coupon": payload.is_test_coupon},
+        summary_json={
+            "is_test_coupon": payload.is_test_coupon,
+            "financial_adjustment": payload.financial_adjustment_meta,
+            "closed_pos_sale_ids": [] if payload.is_test_coupon else all_pos_sale_ids,
+        },
     )
     db.add(batch)
     db.commit()

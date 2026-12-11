@@ -101,8 +101,41 @@ interface POSSessionSummary {
   status: string;
   total_sales_count: number;
   total_sales_amount: number;
+  closed_sales_count?: number;
+  pending_sales_count?: number;
+  closed_amount?: number;
+  pending_amount?: number;
+  closing_status?: 'OPEN' | 'PARTIAL' | 'CLOSED' | 'EMPTY';
+  first_sale_date?: string | null;
+  last_sale_date?: string | null;
   opened_at?: string | null;
   closed_at?: string | null;
+}
+
+interface POSPeriodDay {
+  date: string;
+  total_sales: number;
+  total_amount: number;
+  closed_sales: number;
+  closed_amount: number;
+  pending_sales: number;
+  pending_amount: number;
+  status: 'OPEN' | 'PARTIAL' | 'CLOSED';
+  batch_ids: number[];
+}
+
+interface POSPeriodStatusData {
+  session: { id: number; code: string; title: string; status: string };
+  period_summary: {
+    total_sales: number;
+    total_amount: number;
+    closed_sales: number;
+    closed_amount: number;
+    pending_sales: number;
+    pending_amount: number;
+    status: 'OPEN' | 'PARTIAL' | 'CLOSED' | 'EMPTY';
+  };
+  days: POSPeriodDay[];
 }
 
 interface HorusCustomer {
@@ -142,6 +175,7 @@ interface ValidatedItem {
   source_pos_sale_id?: number | null;
   status: 'OK' | 'WARNING' | 'ERROR';
   divergences: ItemDivergence[];
+  financial_adjustment_delta?: number;
 }
 
 interface PaymentSummaryEntry {
@@ -240,6 +274,10 @@ export default function HorusFechamentoEventosPage() {
   const [posDateFrom, setPosDateFrom] = useState('');
   const [posDateTo, setPosDateTo] = useState('');
   const [includeAlreadySent, setIncludeAlreadySent] = useState(false);
+  const [posClosingMode, setPosClosingMode] = useState<'INDIVIDUAL' | 'AUTO_CAP'>('INDIVIDUAL');
+  const [posPeriodStatus, setPosPeriodStatus] = useState<POSPeriodStatusData | null>(null);
+  const [loadingPosPeriod, setLoadingPosPeriod] = useState(false);
+  const [loadedPosSaleIds, setLoadedPosSaleIds] = useState<number[]>([]);
 
   // Origem B/C: Planilha
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
@@ -273,6 +311,12 @@ export default function HorusFechamentoEventosPage() {
   const [itemFilter, setItemFilter] = useState<'ALL' | 'ERROR' | 'WARNING' | 'OK'>('ALL');
   const [itemSearch, setItemSearch] = useState('');
   const [itemsDirty, setItemsDirty] = useState(false);
+  // Ajuste inteligente pelo Financeiro Efetivado (Etapa 2)
+  const [effectiveFinancialTarget, setEffectiveFinancialTarget] = useState<number>(0);
+  const [adjustmentStrategy, setAdjustmentStrategy] = useState<'SMART_RANDOM' | 'SMART_PROPORTIONAL'>('SMART_RANDOM');
+  const [preAdjustmentItems, setPreAdjustmentItems] = useState<ValidatedItem[] | null>(null);
+  const [appliedAdjustmentMeta, setAppliedAdjustmentMeta] = useState<any | null>(null);
+  const [applyingTarget, setApplyingTarget] = useState(false);
 
   // Etapa 3: Destino Horus (PDV, Cliente) + Divisão + Financeiro
   const [selectedPdveCode, setSelectedPdveCode] = useState<number | null>(null);
@@ -449,10 +493,43 @@ export default function HorusFechamentoEventosPage() {
     return () => clearTimeout(t);
   }, [customerSearch, showCustomerDropdown, authHeaders]);
 
+  // Carrega status de fechamento por período/dia da sessão PDV Cronuz selecionada
+  useEffect(() => {
+    if (sourceType !== 'CRONUZ_POS' || !selectedSessionId) {
+      setPosPeriodStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const fetchPeriod = async () => {
+      setLoadingPosPeriod(true);
+      try {
+        const qs = new URLSearchParams();
+        if (posDateFrom) qs.set('date_from', posDateFrom);
+        if (posDateTo) qs.set('date_to', posDateTo);
+        const res = await fetch(
+          `${API_URL}/horus-event-closing/pos-sessions/${selectedSessionId}/period-status?${qs.toString()}`,
+          { headers: authHeaders() }
+        );
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          setPosPeriodStatus(data);
+        }
+      } catch {
+        // silencioso
+      } finally {
+        if (!cancelled) setLoadingPosPeriod(false);
+      }
+    };
+    fetchPeriod();
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceType, selectedSessionId, posDateFrom, posDateTo, authHeaders]);
+
   // ── Helper: Converte pagamentos detectados em lista editável ───────────────
 
   const applyDetectedPayments = useCallback(
-    (detected: { label: string; canonical: string; amount: number }[], baseDateStr: string) => {
+    (detected: { label: string; canonical: string; amount: number; installments?: number }[], baseDateStr: string) => {
       if (!detected || detected.length === 0) return;
       const entries: PaymentSummaryEntry[] = detected
         .filter((d) => d.amount > 0)
@@ -464,12 +541,13 @@ export default function HorusFechamentoEventosPage() {
             2;
           const mObj = paymentMethods.find((m) => m.cod_forma === codForma);
           const isCredit = d.canonical === 'CREDITO';
+          const inst = isCredit ? Math.max(1, Number(d.installments || 1)) : 1;
           return {
             id: `pay-${Date.now()}-${i}`,
             cod_forma: codForma,
             nom_forma: mObj?.nom_forma || d.label,
             amount: Number(d.amount.toFixed(2)),
-            installments: 1,
+            installments: inst,
             first_due_days: isCredit ? 30 : 0,
             interval_days: 30,
             base_date: baseDateStr,
@@ -629,12 +707,27 @@ export default function HorusFechamentoEventosPage() {
             setEventTitle(`PDV Cronuz — ${data.session.title}`);
           }
           setItems(data.items || []);
+          setPreAdjustmentItems(null);
+          setAppliedAdjustmentMeta(null);
           setIndividualSales(data.sales || []);
-          setSplitMode('INDIVIDUAL');
+          setLoadedPosSaleIds(data.loaded_pos_sale_ids || []);
+          setSplitMode(posClosingMode);
+          const detectedPaySum = (data.detected_payments || []).reduce((acc: number, d: any) => acc + Number(d.amount || 0), 0);
+          setEffectiveFinancialTarget(
+            Number((detectedPaySum > 0 ? detectedPaySum : Number(data.summary?.total_net || 0)).toFixed(2))
+          );
           if (data.detected_payments?.length) {
             applyDetectedPayments(data.detected_payments, eventBaseDate);
           }
           setItemsDirty(false);
+          if (!data.items || data.items.length === 0) {
+            toast.warning(
+              data.skipped_already_sent_count > 0
+                ? `Todas as ${data.skipped_already_sent_count} venda(s) deste período já foram fechadas no Horus. Marque "Incluir vendas já enviadas" se quiser reprocessar.`
+                : 'Nenhuma venda encontrada nesta sessão para o período selecionado.'
+            );
+            return;
+          }
           setStep(2);
           if (data.skipped_already_sent_count > 0) {
             toast.info(`${data.skipped_already_sent_count} venda(s) já enviada(s) anteriormente foram ocultadas por segurança.`);
@@ -692,8 +785,14 @@ export default function HorusFechamentoEventosPage() {
         }
         const data = await res.json();
         setItems(data.items || []);
+        setPreAdjustmentItems(null);
+        setAppliedAdjustmentMeta(null);
         setIndividualSales(data.individual_sales || []);
         setSplitMode(sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL' : 'AUTO_CAP');
+        const detectedPaySum = (data.detected_payments || []).reduce((acc: number, d: any) => acc + Number(d.amount || 0), 0);
+        setEffectiveFinancialTarget(
+          Number((detectedPaySum > 0 ? detectedPaySum : Number(data.summary?.total_net || 0)).toFixed(2))
+        );
         if (data.detected_payments?.length) {
           applyDetectedPayments(data.detected_payments, eventBaseDate);
         }
@@ -768,6 +867,93 @@ export default function HorusFechamentoEventosPage() {
     toast.success(`${count} linha(s) com erro bloqueante removida(s).`);
   };
 
+  const handleApplyFinancialTarget = async () => {
+    if (effectiveFinancialTarget <= 0) {
+      toast.error('Informe o valor financeiro efetivado (maior que R$ 0,00).');
+      return;
+    }
+    // Sempre aplica sobre a base original (antes do ajuste anterior) se já houver snapshot,
+    // evitando acumular distorções se o usuário testar ou alterar o valor alvo.
+    const baseItems = preAdjustmentItems
+      ? items.map((cur) => {
+          const orig = preAdjustmentItems.find((p) => p.row_id === cur.row_id);
+          return orig
+            ? {
+                ...cur,
+                net_total: orig.net_total,
+                unit_net: orig.unit_net,
+                gross_unit: orig.gross_unit,
+                gross_total: orig.gross_total,
+                discount_total: orig.discount_total,
+                financial_adjustment_delta: 0,
+              }
+            : cur;
+        })
+      : items;
+
+    setApplyingTarget(true);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/reconcile-financial-target`, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_financial_amount: effectiveFinancialTarget,
+          strategy: adjustmentStrategy,
+          items: baseItems,
+        }),
+      });
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({}));
+        toast.error(b?.detail || 'Erro ao aplicar ajuste inteligente.');
+        return;
+      }
+      const data = await res.json();
+      if (!preAdjustmentItems) {
+        setPreAdjustmentItems(baseItems);
+      }
+      setItems(data.items || []);
+      setAppliedAdjustmentMeta(data.adjustment || null);
+      setItemsDirty(false);
+
+      // Se havia apenas 1 forma de pagamento genérica no resumo e ela estava igual ao total anterior, atualiza
+      if (paymentsSummary.length === 1 && data.adjustment?.original_total) {
+        if (Math.abs(paymentsSummary[0].amount - Number(data.adjustment.original_total)) <= 0.05) {
+          setPaymentsSummary((prev) =>
+            prev.map((p, i) => (i === 0 ? { ...p, amount: Number(effectiveFinancialTarget.toFixed(2)) } : p))
+          );
+        }
+      }
+
+      const adj = data.adjustment;
+      if (adj) {
+        const sign = adj.delta >= 0 ? '+' : '';
+        toast.success(
+          `Ajuste inteligente aplicado em ${adj.adjusted_items_count} item(ns) (${sign}${fmtBRL(adj.delta)}) → Total fechado em ${fmtBRL(adj.final_total)}!`
+        );
+        if (adj.exceeded_cover_price) {
+          toast.warning('O acréscimo superou a folga total até o preço de capa; o excedente foi diluído nos itens de maior giro.');
+        }
+      }
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao aplicar ajuste financeiro.');
+    } finally {
+      setApplyingTarget(false);
+    }
+  };
+
+  const handleUndoFinancialTarget = () => {
+    if (!preAdjustmentItems) return;
+    setItems(
+      items.map((cur) => {
+        const orig = preAdjustmentItems.find((p) => p.row_id === cur.row_id);
+        return orig ? { ...orig, financial_adjustment_delta: 0 } : { ...cur, financial_adjustment_delta: 0 };
+      })
+    );
+    setPreAdjustmentItems(null);
+    setAppliedAdjustmentMeta(null);
+    toast.info('Ajuste financeiro desfeito — valores originais dos itens restaurados.');
+  };
+
   const itemStats = useMemo(() => {
     let errors = 0;
     let warnings = 0;
@@ -775,6 +961,7 @@ export default function HorusFechamentoEventosPage() {
     let totalQty = 0;
     let totalGross = 0;
     let totalNet = 0;
+    let totalCoverHeadroom = 0;
     for (const it of items) {
       if (it.status === 'ERROR') errors += 1;
       else if (it.status === 'WARNING') warnings += 1;
@@ -783,6 +970,9 @@ export default function HorusFechamentoEventosPage() {
         totalQty += Number(it.quantity || 0);
         totalGross += Number(it.gross_total || 0);
         totalNet += Number(it.net_total || 0);
+        const capaUnit = Math.max(Number(it.horus_cover_price || 0), Number(it.gross_unit || 0));
+        const capaTotal = capaUnit * Number(it.quantity || 0);
+        totalCoverHeadroom += Math.max(0, capaTotal - Number(it.net_total || 0));
       }
     }
     return {
@@ -793,6 +983,7 @@ export default function HorusFechamentoEventosPage() {
       totalQty,
       totalGross: Number(totalGross.toFixed(2)),
       totalNet: Number(totalNet.toFixed(2)),
+      totalCoverHeadroom: Number(totalCoverHeadroom.toFixed(2)),
     };
   }, [items]);
 
@@ -1078,6 +1269,9 @@ export default function HorusFechamentoEventosPage() {
               requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
               coupons: targetCoupons,
               is_test_coupon: onlyFirstAsTest,
+              financial_adjustment_meta: appliedAdjustmentMeta,
+              source_pos_sale_ids: sourceType === 'CRONUZ_POS' ? loadedPosSaleIds : null,
+              allow_duplicate_pos_sales: includeAlreadySent,
             }),
           });
           if (!res.ok) {
@@ -1088,6 +1282,7 @@ export default function HorusFechamentoEventosPage() {
           setCommitResult(data);
           if (data.sent_err === 0) {
             toast.success(`${data.sent_ok} cupom(ns) pré-salvo(s) no PDV do Horus com sucesso!`);
+            loadContext();
           } else {
             toast.warning(`${data.sent_ok} enviado(s), ${data.sent_err} com erro. Verifique os detalhes.`);
           }
@@ -1110,6 +1305,10 @@ export default function HorusFechamentoEventosPage() {
     setUploadedFile(null);
     setInspectData(null);
     setEventTitle('');
+    setEffectiveFinancialTarget(0);
+    setPreAdjustmentItems(null);
+    setAppliedAdjustmentMeta(null);
+    setLoadedPosSaleIds([]);
   };
 
   // ── Renderização ───────────────────────────────────────────────────────────
@@ -1223,7 +1422,7 @@ export default function HorusFechamentoEventosPage() {
           {/* Stepper Horizontal */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
             {[
-              { n: 1, title: '1. Origem das Vendas', sub: 'PDV Cronuz ou Planilha' },
+              { n: 1, title: '1. Origem das Vendas', sub: 'PDV B2B ou Planilha' },
               { n: 2, title: '2. Conferência & Divergências', sub: 'ISBN, Capa, Saldo e Ajustes' },
               { n: 3, title: '3. PDV Horus & Rateio', sub: 'Caixa, Cliente, Teto e Pagto' },
               { n: 4, title: '4. Prévia & Gravação', sub: 'Pré-Salvar no Horus (PDVNOV)' },
@@ -1261,52 +1460,65 @@ export default function HorusFechamentoEventosPage() {
           {step === 1 && (
             <div className="space-y-5">
               {/* Seleção da Origem */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {[
-                  {
-                    id: 'SPREADSHEET_CONSOLIDATED' as const,
-                    icon: FileSpreadsheet,
-                    title: 'Planilha Consolidada (Evento)',
-                    desc: 'Relatório Excel/CSV de sistema terceirizado (ex: Feira POA) com resumo de itens + formas de pagamento para rateio.',
-                  },
-                  {
-                    id: 'SPREADSHEET_INDIVIDUAL' as const,
-                    icon: Layers,
-                    title: 'Planilha de Cupons Individuais',
-                    desc: 'Planilha contendo coluna de Nº do Cupom, Data da Venda e Forma de Pagamento para gerar cupons 1 a 1.',
-                  },
-                  {
-                    id: 'CRONUZ_POS' as const,
-                    icon: MonitorSmartphone,
-                    title: 'PDV do Cronuz (Sessão)',
-                    desc: 'Importa direto as vendas registradas no PDV Cronuz com todas as formas, splits, parcelas e datas exatas.',
-                  },
-                ].map((opt) => {
-                  const Icon = opt.icon;
-                  const active = sourceType === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setSourceType(opt.id)}
-                      className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
-                        active
-                          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20'
-                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <div className={`p-2 rounded-xl ${active ? 'bg-emerald-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
-                          <Icon className="w-5 h-5" />
+              <div className="space-y-2">
+                <p className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                  Selecione a Origem das Vendas para Iniciar o Fechamento:
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {[
+                    {
+                      id: 'CRONUZ_POS' as const,
+                      icon: MonitorSmartphone,
+                      title: 'PDV B2B (Sessões & Eventos)',
+                      badge: `${posSessions.length} evento(s)`,
+                      desc: 'Selecione o evento e período do PDV B2B, veja dias abertos/fechados e processe cupom a cupom ou no valor total.',
+                    },
+                    {
+                      id: 'SPREADSHEET_CONSOLIDATED' as const,
+                      icon: FileSpreadsheet,
+                      title: 'Planilha Consolidada (Terceirizado)',
+                      badge: 'Excel / CSV',
+                      desc: 'Relatório Excel/CSV de sistema terceirizado (ex: Feira POA) com resumo de itens + formas de pagamento para rateio.',
+                    },
+                    {
+                      id: 'SPREADSHEET_INDIVIDUAL' as const,
+                      icon: Layers,
+                      title: 'Planilha de Cupons Individuais',
+                      badge: 'Excel / CSV',
+                      desc: 'Planilha contendo coluna de Nº do Cupom, Data da Venda e Forma de Pagamento para gerar cupons 1 a 1.',
+                    },
+                  ].map((opt) => {
+                    const Icon = opt.icon;
+                    const active = sourceType === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSourceType(opt.id)}
+                        className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+                          active
+                            ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <div className={`p-2 rounded-xl ${active ? 'bg-emerald-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
+                              <Icon className="w-5 h-5" />
+                            </div>
+                            <span className="text-sm font-bold text-slate-900 dark:text-white">{opt.title}</span>
+                          </div>
+                          <span className={`px-2 py-0.5 rounded-full text-xs font-bold shrink-0 ${active ? 'bg-emerald-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
+                            {opt.badge}
+                          </span>
                         </div>
-                        <span className="text-sm font-bold text-slate-900 dark:text-white">{opt.title}</span>
-                      </div>
-                      <p className="text-[13px] text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">
-                        {opt.desc}
-                      </p>
-                    </button>
-                  );
-                })}
+                        <p className="text-[13px] text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Identificação do Fechamento */}
@@ -1347,20 +1559,46 @@ export default function HorusFechamentoEventosPage() {
                         </label>
                         <select
                           value={selectedSessionId}
-                          onChange={(e) => setSelectedSessionId(e.target.value)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedSessionId(val);
+                            setPosDateFrom('');
+                            setPosDateTo('');
+                            const found = posSessions.find((x) => String(x.id) === val);
+                            if (found) {
+                              setEventTitle(`PDV Cronuz — ${found.title}`);
+                              if (found.first_sale_date) setEventBaseDate(found.first_sale_date);
+                            }
+                          }}
                           className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white"
                         >
-                          <option value="">Selecione uma sessão do PDV...</option>
-                          {posSessions.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              #{s.id} — {s.title} ({s.total_sales_count} vendas • {fmtBRL(s.total_sales_amount)}) [{s.status}]
-                            </option>
-                          ))}
+                          <option value="">Selecione um evento / sessão do PDV...</option>
+                          {posSessions.map((s) => {
+                            const stLabel =
+                              s.closing_status === 'CLOSED'
+                                ? 'FECHADO'
+                                : s.closing_status === 'PARTIAL'
+                                ? `PARCIAL ${s.closed_sales_count}/${s.total_sales_count}`
+                                : s.closing_status === 'EMPTY'
+                                ? 'SEM VENDAS'
+                                : 'ABERTO';
+                            const rangeTxt =
+                              s.first_sale_date && s.last_sale_date
+                                ? s.first_sale_date === s.last_sale_date
+                                  ? ` • ${fmtDateBR(s.first_sale_date)}`
+                                  : ` • ${fmtDateBR(s.first_sale_date)} a ${fmtDateBR(s.last_sale_date)}`
+                                : '';
+                            return (
+                              <option key={s.id} value={s.id}>
+                                [{stLabel}] #{s.id} — {s.title} ({s.total_sales_count} vendas • {fmtBRL(s.total_sales_amount)}){rangeTxt}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                       <div>
                         <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                          Data Inicial (Opcional)
+                          Data Inicial (Período)
                         </label>
                         <input
                           type="date"
@@ -1371,7 +1609,7 @@ export default function HorusFechamentoEventosPage() {
                       </div>
                       <div>
                         <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                          Data Final (Opcional)
+                          Data Final (Período)
                         </label>
                         <input
                           type="date"
@@ -1382,6 +1620,170 @@ export default function HorusFechamentoEventosPage() {
                       </div>
                     </div>
 
+                    {/* Painel de Status do Evento e Período (Dia a Dia) */}
+                    {selectedSessionId && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3">
+                        {loadingPosPeriod ? (
+                          <div className="flex items-center gap-2 text-[13px] text-slate-500">
+                            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                            Verificando status de fechamento do evento e período...
+                          </div>
+                        ) : posPeriodStatus ? (
+                          <>
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                                  Status do Período Selecionado
+                                </h3>
+                                {posPeriodStatus.period_summary.status === 'CLOSED' ? (
+                                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                                    PERÍODO JÁ FECHADO NO HORUS
+                                  </span>
+                                ) : posPeriodStatus.period_summary.status === 'PARTIAL' ? (
+                                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                                    PARCIALMENTE FECHADO
+                                  </span>
+                                ) : posPeriodStatus.period_summary.status === 'OPEN' ? (
+                                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                                    EM ABERTO (PENDENTE)
+                                  </span>
+                                ) : (
+                                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-200 text-slate-700">
+                                    SEM VENDAS NO PERÍODO
+                                  </span>
+                                )}
+                              </div>
+                              {(posDateFrom || posDateTo) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPosDateFrom('');
+                                    setPosDateTo('');
+                                  }}
+                                  className="text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer self-start sm:self-auto"
+                                >
+                                  Ver evento completo (limpar período)
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3">
+                                <p className="text-xs text-slate-500 font-semibold">Total no Período</p>
+                                <p className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
+                                  {posPeriodStatus.period_summary.total_sales} venda(s) • {fmtBRL(posPeriodStatus.period_summary.total_amount)}
+                                </p>
+                              </div>
+                              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900 p-3">
+                                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-semibold">Já Fechado no Horus</p>
+                                <p className="text-sm font-bold text-emerald-800 dark:text-emerald-300 mt-0.5">
+                                  {posPeriodStatus.period_summary.closed_sales} venda(s) • {fmtBRL(posPeriodStatus.period_summary.closed_amount)}
+                                </p>
+                              </div>
+                              <div className="rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900 p-3">
+                                <p className="text-xs text-amber-700 dark:text-amber-400 font-semibold">Pendente de Fechamento</p>
+                                <p className="text-sm font-bold text-amber-900 dark:text-amber-300 mt-0.5">
+                                  {posPeriodStatus.period_summary.pending_sales} venda(s) • {fmtBRL(posPeriodStatus.period_summary.pending_amount)}
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* Quebra Dia a Dia clicável */}
+                            {posPeriodStatus.days.length > 0 && (
+                              <div className="space-y-1.5">
+                                <p className="text-xs font-bold text-slate-600 dark:text-slate-400">
+                                  Dias com venda neste evento (clique em um dia para filtrar o período):
+                                </p>
+                                <div className="flex flex-wrap gap-2">
+                                  {posPeriodStatus.days.map((d) => {
+                                    const selected = posDateFrom === d.date && posDateTo === d.date;
+                                    return (
+                                      <button
+                                        key={d.date}
+                                        type="button"
+                                        onClick={() => {
+                                          setPosDateFrom(d.date);
+                                          setPosDateTo(d.date);
+                                          setEventBaseDate(d.date);
+                                        }}
+                                        className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                                          selected
+                                            ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 ring-2 ring-emerald-500/20'
+                                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-emerald-400'
+                                        }`}
+                                      >
+                                        <div className="flex items-center gap-2">
+                                          <span className="text-xs font-bold font-mono text-slate-900 dark:text-white">
+                                            {fmtDateBR(d.date)}
+                                          </span>
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded text-xs font-bold ${
+                                              d.status === 'CLOSED'
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : d.status === 'PARTIAL'
+                                                ? 'bg-amber-100 text-amber-800'
+                                                : 'bg-sky-100 text-sky-800'
+                                            }`}
+                                          >
+                                            {d.status === 'CLOSED'
+                                              ? 'Fechado'
+                                              : d.status === 'PARTIAL'
+                                              ? `Parcial (${d.closed_sales}/${d.total_sales})`
+                                              : 'Aberto'}
+                                          </span>
+                                        </div>
+                                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 font-mono">
+                                          {d.total_sales} vendas • {fmtBRL(d.total_amount)}
+                                          {d.pending_sales > 0 && d.closed_sales > 0 ? ` (Pend: ${fmtBRL(d.pending_amount)})` : ''}
+                                        </p>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        ) : null}
+                      </div>
+                    )}
+
+                    {/* Modo de Fechamento do PDV Cronuz: Cupom a Cupom vs Valor Total */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setPosClosingMode('INDIVIDUAL')}
+                        className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer ${
+                          posClosingMode === 'INDIVIDUAL'
+                            ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-slate-300'
+                        }`}
+                      >
+                        <p className="text-[13px] font-bold text-slate-900 dark:text-white">
+                          Cupom a Cupom (1 para 1 — Recomendado)
+                        </p>
+                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                          Gera 1 pré-venda no Horus por venda do PDV Cronuz, levando todos os dados exatos (itens, data real da venda, split MISTO e parcelas).
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setPosClosingMode('AUTO_CAP')}
+                        className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer ${
+                          posClosingMode === 'AUTO_CAP'
+                            ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-slate-300'
+                        }`}
+                      >
+                        <p className="text-[13px] font-bold text-slate-900 dark:text-white">
+                          Fechar Valor Total (Consolidado até R$ 10k / N vendas)
+                        </p>
+                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                          Agrupa todas as vendas do período selecionado em poucos cupons (respeitando o teto ou qtd fixa), preservando formas/parcelas e permitindo ajuste financeiro inteligente.
+                        </p>
+                      </button>
+                    </div>
+
                     <label className="inline-flex items-center gap-2 text-[13px] text-slate-600 dark:text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1389,7 +1791,7 @@ export default function HorusFechamentoEventosPage() {
                         onChange={(e) => setIncludeAlreadySent(e.target.checked)}
                         className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
                       />
-                      Incluir vendas já enviadas anteriormente ao Horus (desmarcado = proteção anti-duplicidade)
+                      Incluir vendas já fechadas anteriormente no Horus (desmarcado = traz apenas pendentes do período)
                     </label>
                   </div>
                 ) : (
@@ -1647,6 +2049,107 @@ export default function HorusFechamentoEventosPage() {
                 </div>
               </div>
 
+              {/* Card: Conciliação Inteligente pelo Financeiro Efetivado */}
+              <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/70 bg-gradient-to-r from-indigo-50/70 via-white to-emerald-50/50 dark:from-indigo-950/30 dark:via-slate-900 dark:to-emerald-950/20 p-4 space-y-3">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Financeiro Efetivado (Ajuste Inteligente dos Itens)
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
+                        Folga até capa: {fmtBRL(itemStats.totalCoverHeadroom)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                      Informe o valor real recebido (cartões, PIX, dinheiro). O motor escolhe os melhores itens com maior folga até o preço de capa e aplica a diferença para fechar o financeiro no centavo.
+                    </p>
+                  </div>
+
+                  {appliedAdjustmentMeta && (
+                    <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-100/80 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 text-xs font-bold text-emerald-900 dark:text-emerald-200 self-start lg:self-auto">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>
+                        Ajustado ({appliedAdjustmentMeta.adjusted_items_count} itens): {fmtBRL(appliedAdjustmentMeta.original_total)} → {fmtBRL(appliedAdjustmentMeta.final_total)} ({appliedAdjustmentMeta.delta >= 0 ? '+' : ''}{fmtBRL(appliedAdjustmentMeta.delta)})
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                  <div className="lg:col-span-3">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                      Valor Financeiro Efetivado (Alvo)
+                    </label>
+                    <CurrencyInput
+                      value={effectiveFinancialTarget}
+                      onChangeValue={(v) => setEffectiveFinancialTarget(v)}
+                      prefixStr="R$ "
+                      className="w-full px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 font-mono text-[13px] font-bold text-slate-900 dark:text-white"
+                    />
+                  </div>
+
+                  <div className="lg:col-span-2">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                      Diferença vs Itens
+                    </label>
+                    {(() => {
+                      const diff = Number((effectiveFinancialTarget - itemStats.totalNet).toFixed(2));
+                      const isZero = Math.abs(diff) <= 0.009;
+                      return (
+                        <div
+                          className={`px-3 py-2 rounded-xl border font-mono text-[13px] font-bold text-center ${
+                            isZero
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                              : diff > 0
+                              ? 'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300'
+                              : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                          }`}
+                        >
+                          {isZero ? 'R$ 0,00 (Batido)' : `${diff > 0 ? '+' : ''}${fmtBRL(diff)}`}
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="lg:col-span-4">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                      Estratégia de Distribuição
+                    </label>
+                    <select
+                      value={adjustmentStrategy}
+                      onChange={(e) => setAdjustmentStrategy(e.target.value as any)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                    >
+                      <option value="SMART_RANDOM">Aleatório Inteligente (melhores itens c/ folga de capa)</option>
+                      <option value="SMART_PROPORTIONAL">Proporcional Suave (todos os itens c/ folga de capa)</option>
+                    </select>
+                  </div>
+
+                  <div className="lg:col-span-3 flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={applyingTarget || effectiveFinancialTarget <= 0 || itemStats.totalNet <= 0}
+                      onClick={handleApplyFinancialTarget}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-[13px] font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {applyingTarget ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      Aplicar
+                    </button>
+                    {preAdjustmentItems && (
+                      <button
+                        type="button"
+                        onClick={handleUndoFinancialTarget}
+                        className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 text-[13px] font-semibold hover:bg-slate-50 cursor-pointer"
+                      >
+                        Desfazer
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               {/* Barra de Filtros e Ações de Correção */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -1782,12 +2285,26 @@ export default function HorusFechamentoEventosPage() {
                             {fmtBRL(it.horus_cover_price)}
                           </td>
                           <td className="px-3 py-2 text-right">
-                            <CurrencyInput
-                              value={it.net_total}
-                              onChangeValue={(v) => updateItemField(it.row_id, 'net_total', v)}
-                              prefixStr="R$ "
-                              className="w-28 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-right font-mono text-[13px]"
-                            />
+                            <div className="flex flex-col items-end gap-0.5">
+                              <CurrencyInput
+                                value={it.net_total}
+                                onChangeValue={(v) => updateItemField(it.row_id, 'net_total', v)}
+                                prefixStr="R$ "
+                                className="w-28 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-right font-mono text-[13px]"
+                              />
+                              {it.financial_adjustment_delta !== undefined && Math.abs(it.financial_adjustment_delta) >= 0.01 && (
+                                <span
+                                  className={`text-xs font-mono font-bold ${
+                                    it.financial_adjustment_delta > 0
+                                      ? 'text-indigo-700 dark:text-indigo-400'
+                                      : 'text-amber-700 dark:text-amber-400'
+                                  }`}
+                                >
+                                  {it.financial_adjustment_delta > 0 ? '+' : ''}
+                                  {fmtBRL(it.financial_adjustment_delta)}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="px-3 py-2 text-right font-mono text-[13px] text-slate-700 dark:text-slate-200 whitespace-nowrap">
                             {fmtBRL(it.unit_net)}
