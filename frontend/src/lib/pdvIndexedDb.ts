@@ -37,10 +37,12 @@ export interface PDVSaleItemRecord {
 }
 
 export interface PDVPendingSaleRecord {
+  server_id?: number;
   client_sale_uuid: string;
   sale_number: string;
   company_id?: number;
-  session_id?: number;
+  session_id?: number | null;
+  session_title?: string | null;
   sale_type?: 'CUPOM' | 'NFE';
   customer_name: string;
   customer_document?: string;
@@ -423,6 +425,37 @@ export async function markLocalSaleCancelled(
     });
   } catch {
     // Silencioso
+  }
+}
+
+export async function updateLocalSalesSession(
+  uuids: string[],
+  sessionId: number,
+  sessionTitle?: string
+): Promise<void> {
+  if (!uuids.length || !sessionId) return;
+  try {
+    const db = await openPdvDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('pdv_pending_sales', 'readwrite');
+      const store = tx.objectStore('pdv_pending_sales');
+      for (const uuid of uuids) {
+        const req = store.get(uuid);
+        req.onsuccess = () => {
+          if (req.result) {
+            store.put({
+              ...req.result,
+              session_id: Number(sessionId),
+              session_title: sessionTitle || req.result.session_title,
+            });
+          }
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Silencioso caso IndexedDB não esteja disponível
   }
 }
 

@@ -272,6 +272,7 @@ export default function POSSalesReportModal({
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500"
               >
                 <option value="">Todas as Sessões</option>
+                <option value="NONE">Sem Sessão (Geral)</option>
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.title} ({s.code})
@@ -453,9 +454,15 @@ export default function POSSalesReportModal({
                             </span>
                           </td>
                           <td className="px-3.5 py-2.5">
-                            <span className="font-medium text-slate-800 dark:text-slate-200">
-                              {row.session_name}
-                            </span>
+                            {!row.session_id ? (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                                Sem Sessão (Geral)
+                              </span>
+                            ) : (
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                {row.session_name}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3.5 py-2.5 text-center font-mono text-xs text-slate-600 dark:text-slate-400">
                             {row.barcode || '-'}

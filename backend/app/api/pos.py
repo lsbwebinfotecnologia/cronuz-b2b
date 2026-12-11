@@ -57,6 +57,7 @@ from app.schemas.pos import (
     POSSessionCloseRequest,
     POSSessionReopenRequest,
     POSSaleCancelRequest,
+    POSSalesAssignSessionRequest,
     POSSessionResponse,
     POSSessionProductOut,
     POSSessionProductsListResponse,
@@ -2227,6 +2228,237 @@ def sync_pos_sales(
     )
 
 
+def _adjust_session_products_stock(db: Session, sale: POSSale, session_id: int, direction: int) -> None:
+    """
+    Ajusta o saldo dos produtos apenas no catálogo da sessão (POSSessionProduct):
+    - direction = -1: Baixa o estoque na sessão destino ao vincular uma venda concluída.
+    - direction = +1: Devolve o estoque à sessão origem ao desvincular/mover.
+    Não altera Product geral (que já teve baixa na efetivação da venda).
+    """
+    if not session_id:
+        return
+    for it in sale.items:
+        qty = max(0.0, float(it.quantity or 0.0))
+        if qty <= 0:
+            continue
+
+        bar_clean = str(it.barcode or "").strip()
+        sku_clean = str(it.sku or "").strip()
+        horus_clean = str(it.horus_item_code or "").strip()
+
+        conds = []
+        if bar_clean and bar_clean != "SEM_BARRAS":
+            conds.append(POSSessionProduct.barcode == bar_clean)
+        if sku_clean:
+            conds.append(POSSessionProduct.sku == sku_clean)
+        if horus_clean:
+            conds.append(POSSessionProduct.horus_item_code == horus_clean)
+        if conds:
+            sess_prod = (
+                db.query(POSSessionProduct)
+                .filter(
+                    POSSessionProduct.session_id == session_id,
+                    or_(*conds),
+                )
+                .first()
+            )
+            if sess_prod:
+                updated_stock = float(sess_prod.stock or 0.0) + (direction * qty)
+                sess_prod.stock = max(0.0, round(updated_stock, 2))
+
+
+def _recalculate_pos_session_totals(db: Session, session: POSSession) -> None:
+    """
+    Recalcula de forma exata os totalizadores da sessão (quantidade, faturamento e caixa esperado)
+    a partir das vendas COMPLETED efetivamente vinculadas à sessão.
+    """
+    completed_sales = (
+        db.query(POSSale)
+        .filter(
+            POSSale.company_id == session.company_id,
+            POSSale.session_id == session.id,
+            POSSale.status == "COMPLETED",
+        )
+        .all()
+    )
+    session.total_sales_count = len(completed_sales)
+    session.total_sales_amount = round(
+        sum(float(s.total_amount or 0.0) for s in completed_sales), 2
+    )
+
+    if session.status == POSSessionStatus.CLOSED.value:
+        cash_sales = 0.0
+        for s in completed_sales:
+            _, _, c_amt, _ = _parse_payment_breakdown(
+                s.payment_method, s.payment_details, float(s.total_amount or 0.0)
+            )
+            cash_sales += c_amt
+        initial_cash = float(session.initial_cash_amount or 0.0)
+        expected_cash = round(initial_cash + cash_sales, 2)
+        session.expected_cash_amount = expected_cash
+        if session.closed_cash_amount is not None:
+            session.cash_difference = round(float(session.closed_cash_amount) - expected_cash, 2)
+
+
+def _parse_session_filter(
+    raw_session_id: Optional[str],
+    without_session: bool = False,
+):
+    """
+    Interpreta filtros de sessão para listagens/relatórios do PDV:
+    - Retorna (parsed_session_id: Optional[int], only_without_session: bool).
+    - Aceita without_session=True ou session_id in ('NONE', 'NULL', 'UNASSIGNED', 'GERAL', '0').
+    """
+    if without_session:
+        return None, True
+    if raw_session_id is None:
+        return None, False
+    if isinstance(raw_session_id, int):
+        if raw_session_id <= 0:
+            return None, True
+        return raw_session_id, False
+    cleaned = str(raw_session_id).strip()
+    if not cleaned:
+        return None, False
+    if cleaned.upper() in ("NONE", "NULL", "UNASSIGNED", "GERAL", "0"):
+        return None, True
+    if cleaned.isdigit():
+        val = int(cleaned)
+        return (val, False) if val > 0 else (None, True)
+    return None, False
+
+
+@router.put("/sales/assign-session")
+def assign_pos_sales_to_session(
+    company_id: int,
+    payload: POSSalesAssignSessionRequest,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """
+    Vincula uma ou mais vendas do PDV (que caíram sem sessão / no geral, ou realocação explícita)
+    a uma sessão de PDV válida da mesma empresa.
+    - Garante isolamento estrito por company_id (jamais permite vincular a sessão de outro seller).
+    - Recalcula com precisão os totalizadores da(s) sessão(ões) envolvida(s).
+    - Ajusta o estoque da sessão (POSSessionProduct) sem duplicar baixa no cadastro geral (Product).
+    """
+    _assert_pos_access(current_user, company_id, db)
+
+    target_session = (
+        db.query(POSSession)
+        .filter(
+            POSSession.id == payload.session_id,
+            POSSession.company_id == company_id,
+            POSSession.status != POSSessionStatus.DELETED.value,
+        )
+        .first()
+    )
+    if not target_session:
+        raise HTTPException(
+            status_code=404,
+            detail="Sessão destino não encontrada ou não pertence a esta empresa.",
+        )
+
+    clean_ids = [int(i) for i in (payload.sale_ids or []) if i is not None and int(i) > 0]
+    clean_uuids = [str(u).strip() for u in (payload.client_sale_uuids or []) if u and str(u).strip()]
+
+    if not clean_ids and not clean_uuids:
+        raise HTTPException(
+            status_code=400,
+            detail="Informe ao menos uma venda (sale_ids ou client_sale_uuids) para vincular à sessão.",
+        )
+
+    conds = []
+    if clean_ids:
+        conds.append(POSSale.id.in_(clean_ids))
+    if clean_uuids:
+        conds.append(POSSale.client_sale_uuid.in_(clean_uuids))
+
+    sales = (
+        db.query(POSSale)
+        .filter(
+            POSSale.company_id == company_id,
+            or_(*conds),
+        )
+        .all()
+    )
+    if not sales:
+        raise HTTPException(
+            status_code=404,
+            detail="Nenhuma venda correspondente foi localizada para esta empresa.",
+        )
+
+    updated_sale_ids: List[int] = []
+    updated_uuids: List[str] = []
+    already_assigned_count = 0
+    skipped_already_has_session = 0
+    affected_old_session_ids = set()
+
+    for sale in sales:
+        old_sess_id = sale.session_id
+
+        if old_sess_id == target_session.id:
+            already_assigned_count += 1
+            continue
+
+        if payload.only_unassigned and old_sess_id is not None:
+            skipped_already_has_session += 1
+            continue
+
+        if sale.status == "COMPLETED":
+            if old_sess_id is not None:
+                _adjust_session_products_stock(db, sale, old_sess_id, direction=+1)
+            _adjust_session_products_stock(db, sale, target_session.id, direction=-1)
+
+        if old_sess_id is not None:
+            affected_old_session_ids.add(old_sess_id)
+
+        sale.session_id = target_session.id
+        updated_sale_ids.append(sale.id)
+        updated_uuids.append(sale.client_sale_uuid)
+
+    db.flush()
+
+    # Recalcula totais da sessão destino e de eventuais sessões anteriores
+    _recalculate_pos_session_totals(db, target_session)
+    if affected_old_session_ids:
+        old_sessions = (
+            db.query(POSSession)
+            .filter(
+                POSSession.company_id == company_id,
+                POSSession.id.in_(list(affected_old_session_ids)),
+            )
+            .all()
+        )
+        for old_sess in old_sessions:
+            _recalculate_pos_session_totals(db, old_sess)
+
+    db.commit()
+    db.refresh(target_session)
+
+    updated_count = len(updated_sale_ids)
+    if updated_count == 1:
+        msg = f'1 venda vinculada com sucesso à sessão "{target_session.title}".'
+    elif updated_count > 1:
+        msg = f'{updated_count} vendas vinculadas com sucesso à sessão "{target_session.title}".'
+    else:
+        msg = f'As vendas selecionadas já estavam vinculadas à sessão "{target_session.title}".'
+
+    return {
+        "status": "ok",
+        "session_id": target_session.id,
+        "session_title": target_session.title,
+        "updated_count": updated_count,
+        "already_assigned_count": already_assigned_count,
+        "skipped_count": skipped_already_has_session,
+        "updated_sale_ids": updated_sale_ids,
+        "updated_uuids": updated_uuids,
+        "session_total_sales_count": target_session.total_sales_count,
+        "session_total_sales_amount": float(target_session.total_sales_amount or 0.0),
+        "message": msg,
+    }
+
+
 @router.put("/sales/{sale_identifier}/cancel")
 def cancel_pos_sale(
     company_id: int,
@@ -2305,7 +2537,8 @@ def cancel_pos_sale(
 @router.get("/sales")
 def list_pos_sales(
     company_id: int,
-    session_id: Optional[int] = Query(None),
+    session_id: Optional[str] = Query(None, description="ID da sessão ou 'NONE' para vendas sem sessão (Geral)"),
+    without_session: bool = Query(False, description="Se True, retorna apenas vendas sem sessão vinculada"),
     start_date: Optional[str] = Query(None, description="Data inicial YYYY-MM-DD"),
     end_date: Optional[str] = Query(None, description="Data final YYYY-MM-DD"),
     payment_method: Optional[str] = Query(None),
@@ -2319,8 +2552,10 @@ def list_pos_sales(
     """
     Centralização e acompanhamento em tempo real das vendas do PDV.
     Retorna métricas consolidadas (KPIs) e lista paginada com os itens.
+    Suporta filtro de vendas sem sessão via session_id='NONE' ou without_session=true.
     """
     _assert_pos_access(current_user, company_id, db)
+    parsed_session_id, only_without_session = _parse_session_filter(session_id, without_session)
 
     dt_start = None
     if isinstance(start_date, str) and start_date.strip():
@@ -2352,8 +2587,10 @@ def list_pos_sales(
 
     query = db.query(POSSale).filter(POSSale.company_id == company_id)
 
-    if session_id:
-        query = query.filter(POSSale.session_id == session_id)
+    if only_without_session:
+        query = query.filter(POSSale.session_id.is_(None))
+    elif parsed_session_id:
+        query = query.filter(POSSale.session_id == parsed_session_id)
     if dt_start:
         query = query.filter(POSSale.sold_at >= dt_start)
     if dt_end:
@@ -2374,8 +2611,10 @@ def list_pos_sales(
 
     # Métricas agregadas (separando concluídas e canceladas)
     base_kpi_filter = [POSSale.company_id == company_id]
-    if session_id:
-        base_kpi_filter.append(POSSale.session_id == session_id)
+    if only_without_session:
+        base_kpi_filter.append(POSSale.session_id.is_(None))
+    elif parsed_session_id:
+        base_kpi_filter.append(POSSale.session_id == parsed_session_id)
     if dt_start:
         base_kpi_filter.append(POSSale.sold_at >= dt_start)
     if dt_end:
@@ -2395,6 +2634,18 @@ def list_pos_sales(
         *base_kpi_filter, POSSale.status == "CANCELLED"
     ).scalar() or 0.0
 
+    # Quantidade de vendas sem sessão vinculada (no período filtrado ou total da empresa)
+    unassigned_filter = [
+        POSSale.company_id == company_id,
+        POSSale.session_id.is_(None),
+        POSSale.status == "COMPLETED",
+    ]
+    if dt_start:
+        unassigned_filter.append(POSSale.sold_at >= dt_start)
+    if dt_end:
+        unassigned_filter.append(POSSale.sold_at <= dt_end)
+    unassigned_count = db.query(func.count(POSSale.id)).filter(*unassigned_filter).scalar() or 0
+
     # Agrupamento por método de pagamento (desmembrando vendas MISTAS e considerando apenas COMPLETED)
     completed_sales_for_pay = db.query(POSSale).filter(
         *base_kpi_filter, POSSale.status == "COMPLETED"
@@ -2413,6 +2664,18 @@ def list_pos_sales(
 
     # Registros paginados
     sales = query.order_by(desc(POSSale.sold_at), POSSale.id.desc()).offset(skip).limit(limit).all()
+
+    # Mapa em lote dos nomes de sessão para evitar N+1 queries
+    sess_ids = {s.session_id for s in sales if s.session_id}
+    sess_title_map = {}
+    if sess_ids:
+        sess_rows = (
+            db.query(POSSession.id, POSSession.title)
+            .filter(POSSession.company_id == company_id, POSSession.id.in_(list(sess_ids)))
+            .all()
+        )
+        sess_title_map = {r[0]: r[1] for r in sess_rows}
+
     sales_result = []
     for s in sales:
         _, display_label, _, inst_num = _parse_payment_breakdown(
@@ -2441,6 +2704,7 @@ def list_pos_sales(
             "sale_number": s.sale_number,
             "sale_type": getattr(s, "sale_type", None) or "CUPOM",
             "session_id": s.session_id,
+            "session_title": sess_title_map.get(s.session_id) if s.session_id else None,
             "customer_name": s.customer_name,
             "customer_document": s.customer_document,
             "payment_method": s.payment_method,
@@ -2468,6 +2732,7 @@ def list_pos_sales(
             "total_amount": float(completed_amount),
             "cancelled_sales": cancelled_count,
             "cancelled_amount": float(cancelled_amount),
+            "unassigned_sales": unassigned_count,
             "by_payment_method": by_payment,
         },
         "sales": sales_result,
@@ -2518,7 +2783,8 @@ class POSReportPDF(FPDF):
 @router.get("/reports/sales")
 def get_pos_sales_report(
     company_id: int,
-    session_id: Optional[int] = Query(None, description="Filtrar por sessão específica"),
+    session_id: Optional[str] = Query(None, description="Filtrar por sessão específica ou 'NONE' para vendas sem sessão"),
+    without_session: bool = Query(False, description="Se True, retorna apenas vendas sem sessão vinculada"),
     start_date: Optional[str] = Query(None, description="Data inicial (YYYY-MM-DD ou ISO)"),
     end_date: Optional[str] = Query(None, description="Data final (YYYY-MM-DD ou ISO)"),
     payment_method: Optional[str] = Query(None, description="Filtrar por forma de pagamento"),
@@ -2541,12 +2807,16 @@ def get_pos_sales_report(
         end_date = None
     if not isinstance(payment_method, str):
         payment_method = None
-    if not isinstance(session_id, int):
+    if not isinstance(session_id, (int, str)):
         session_id = None
+    if not isinstance(without_session, bool):
+        without_session = False
     if not isinstance(status, str):
         status = "COMPLETED"
     if not isinstance(format, str):
         format = "json"
+
+    parsed_session_id, only_without_session = _parse_session_filter(session_id, without_session)
 
     dt_start = None
     if start_date:
@@ -2585,8 +2855,10 @@ def get_pos_sales_report(
 
     if status and status.upper() not in ("ALL", "TODAS", ""):
         query = query.filter(POSSale.status == status.upper())
-    if session_id:
-        query = query.filter(POSSale.session_id == session_id)
+    if only_without_session:
+        query = query.filter(POSSale.session_id.is_(None))
+    elif parsed_session_id:
+        query = query.filter(POSSale.session_id == parsed_session_id)
     if dt_start:
         query = query.filter(POSSale.sold_at >= dt_start)
     if dt_end:
@@ -2723,9 +2995,11 @@ def get_pos_sales_report(
         ws["A1"].font = title_font
 
         periodo_txt = f"Período: {start_date or 'Início'} até {end_date or 'Hoje'}"
-        if session_id:
-            sess_obj = db.query(POSSession).filter(POSSession.id == session_id).first()
-            periodo_txt += f"  |  Sessão: {sess_obj.name if sess_obj else session_id}"
+        if only_without_session:
+            periodo_txt += "  |  Sessão: Sem Sessão (Geral)"
+        elif parsed_session_id:
+            sess_obj = db.query(POSSession).filter(POSSession.id == parsed_session_id).first()
+            periodo_txt += f"  |  Sessão: {sess_obj.name if sess_obj else parsed_session_id}"
         periodo_txt += f"  |  Gerado em: {datetime.now(BRT_TZ).strftime('%d/%m/%Y %H:%M')}"
 
         ws.merge_cells("A2:M2")
@@ -2856,9 +3130,11 @@ def get_pos_sales_report(
     # 3. Retorno PDF
     if format == "pdf":
         subtitle_txt = f"Relatório Analítico de Itens Vendidos | Emissão: {datetime.now(BRT_TZ).strftime('%d/%m/%Y %H:%M')}"
-        if session_id:
-            sess_obj = db.query(POSSession).filter(POSSession.id == session_id).first()
-            subtitle_txt += f" | Sessão: {sess_obj.name if sess_obj else session_id}"
+        if only_without_session:
+            subtitle_txt += " | Sessão: Sem Sessão (Geral)"
+        elif parsed_session_id:
+            sess_obj = db.query(POSSession).filter(POSSession.id == parsed_session_id).first()
+            subtitle_txt += f" | Sessão: {sess_obj.name if sess_obj else parsed_session_id}"
         if start_date or end_date:
             subtitle_txt += f" | Período: {start_date or 'Início'} a {end_date or 'Hoje'}"
 

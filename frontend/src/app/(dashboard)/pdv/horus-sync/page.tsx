@@ -20,6 +20,8 @@ import {
   Layers,
   Sparkles,
   Save,
+  Link2,
+  AlertTriangle,
 } from 'lucide-react';
 
 import { toast } from 'sonner';
@@ -30,7 +32,8 @@ interface POSSaleRow {
   id: number;
   client_sale_uuid: string;
   sale_number: string;
-  session_id?: number;
+  session_id?: number | null;
+  session_title?: string | null;
   customer_name: string;
   customer_document?: string;
   payment_method: string;
@@ -114,6 +117,10 @@ export default function PDVHorusSyncPage() {
 
   const [sending, setSending] = useState(false);
 
+  // Vínculo de vendas sem sessão (Geral)
+  const [linkTargetSessionId, setLinkTargetSessionId] = useState<string>('');
+  const [linkingSales, setLinkingSales] = useState(false);
+
   const [lastResultOrders, setLastResultOrders] = useState<any[] | null>(null);
 
   const userStr = getUser();
@@ -157,7 +164,11 @@ export default function PDVHorusSyncPage() {
       );
       if (res.ok) {
         const data = await res.json();
-        setSessions(Array.isArray(data) ? data : []);
+        const list = Array.isArray(data) ? data : [];
+        setSessions(list);
+        if (!linkTargetSessionId && list.length > 0) {
+          setLinkTargetSessionId(String(list[0].id));
+        }
       }
     } catch (e) {
       console.error(e);
@@ -167,7 +178,8 @@ export default function PDVHorusSyncPage() {
   async function fetchHorusDefaults(sessId?: string) {
     try {
       const token = getToken();
-      const q = sessId ? `?session_id=${sessId}` : '';
+      const validSess = sessId && sessId !== 'NONE' ? sessId : '';
+      const q = validSess ? `?session_id=${validSess}` : '';
       const res = await fetch(
         `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/companies/${companyId}/pos/horus-sync/defaults${q}`,
         { headers: { Authorization: `Bearer ${token}` } }
@@ -208,7 +220,7 @@ export default function PDVHorusSyncPage() {
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            session_id: selectedSessionId ? Number(selectedSessionId) : undefined,
+            session_id: selectedSessionId && selectedSessionId !== 'NONE' ? Number(selectedSessionId) : undefined,
             cod_cli: codCli.trim(),
             client_name: lookedUpClientName || '',
             cod_transp: codTransp.trim(),
@@ -227,7 +239,7 @@ export default function PDVHorusSyncPage() {
         throw new Error(err.detail || 'Não foi possível salvar os parâmetros padrão.');
       }
       toast.success(
-        selectedSessionId
+        selectedSessionId && selectedSessionId !== 'NONE'
           ? 'Parâmetros padrão salvos para esta sessão e para o seller!'
           : 'Parâmetros padrão salvos e guardados para o seller!'
       );
@@ -581,7 +593,7 @@ export default function PDVHorusSyncPage() {
           },
           body: JSON.stringify({
             sale_ids: Array.from(selectedSaleIds),
-            session_id: selectedSessionId ? Number(selectedSessionId) : undefined,
+            session_id: selectedSessionId && selectedSessionId !== 'NONE' ? Number(selectedSessionId) : undefined,
             cod_cli: codCli.trim(),
             cod_transp: codTransp.trim() || undefined,
             cod_param_fiscal: codParamFiscal.trim() || undefined,
@@ -611,6 +623,60 @@ export default function PDVHorusSyncPage() {
       toast.error(e.message || 'Erro ao integrar vendas com o Horus ERP');
     } finally {
       setSending(false);
+    }
+  }
+
+  const orphanSalesInList = useMemo(
+    () => sales.filter((s) => !s.session_id),
+    [sales]
+  );
+
+  const selectedOrphanSalesInList = useMemo(
+    () => orphanSalesInList.filter((s) => selectedSaleIds.has(s.id)),
+    [orphanSalesInList, selectedSaleIds]
+  );
+
+  async function handleAssignOrphanSales() {
+    const destId = Number(linkTargetSessionId);
+    if (!destId || isNaN(destId)) {
+      toast.error('Selecione a sessão destino para vincular as vendas.');
+      return;
+    }
+    const targets = selectedOrphanSalesInList.length > 0 ? selectedOrphanSalesInList : orphanSalesInList;
+    if (targets.length === 0) {
+      toast.error('Nenhuma venda sem sessão disponível para vincular.');
+      return;
+    }
+
+    try {
+      setLinkingSales(true);
+      const token = getToken();
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/companies/${companyId}/pos/sales/assign-session`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            session_id: destId,
+            sale_ids: targets.map((s) => s.id),
+            only_unassigned: true,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Não foi possível vincular as vendas à sessão.');
+      }
+      toast.success(data.message || 'Vendas vinculadas à sessão com sucesso!');
+      await fetchSessions();
+      await loadSalesData();
+    } catch (e: any) {
+      toast.error(e.message || 'Erro ao vincular vendas à sessão');
+    } finally {
+      setLinkingSales(false);
     }
   }
 
@@ -695,6 +761,7 @@ export default function PDVHorusSyncPage() {
             className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-xs font-medium text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-teal-500"
           >
             <option value="">Todas as Sessões Disponíveis</option>
+            <option value="NONE">Sem Sessão (Geral)</option>
             {sessions.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.title} ({s.code})
@@ -1045,6 +1112,48 @@ export default function PDVHorusSyncPage() {
           </div>
         </div>
 
+        {orphanSalesInList.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-amber-50/80 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                <b>{orphanSalesInList.length}</b>{' '}
+                {orphanSalesInList.length === 1
+                  ? 'venda listada está sem sessão vinculada (no Geral).'
+                  : 'vendas listadas estão sem sessão vinculada (no Geral).'}
+              </span>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+              <select
+                value={linkTargetSessionId}
+                onChange={(e) => setLinkTargetSessionId(e.target.value)}
+                disabled={linkingSales || sessions.length === 0}
+                className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-amber-500 min-w-[210px]"
+              >
+                <option value="">Escolha a sessão destino...</option>
+                {sessions.map((sess) => (
+                  <option key={sess.id} value={String(sess.id)}>
+                    {sess.title} ({sess.status === 'CLOSED' ? 'Fechada' : 'Aberta'})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={handleAssignOrphanSales}
+                disabled={linkingSales || !linkTargetSessionId || sessions.length === 0}
+                className="px-3.5 py-1.5 text-xs font-bold rounded-lg bg-amber-600 hover:bg-amber-700 text-white flex items-center justify-center gap-1.5 transition shadow-xs disabled:opacity-50 shrink-0"
+              >
+                {linkingSales ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                {selectedOrphanSalesInList.length > 0 && selectedOrphanSalesInList.length < orphanSalesInList.length
+                  ? `Vincular ${selectedOrphanSalesInList.length} Selecionada(s)`
+                  : `Vincular ${orphanSalesInList.length} à Sessão`}
+              </button>
+            </div>
+          </div>
+        )}
+
         {loadingSales ? (
           <div className="py-16 flex flex-col items-center justify-center gap-2 text-slate-400">
             <Loader2 className="w-7 h-7 animate-spin text-teal-500" />
@@ -1131,6 +1240,7 @@ export default function PDVHorusSyncPage() {
                   <th className="px-3.5 py-3 text-center w-10">Enviar</th>
                   <th className="px-3.5 py-3">Data / Hora (BRT)</th>
                   <th className="px-3.5 py-3">Nº Venda</th>
+                  <th className="px-3.5 py-3">Sessão</th>
                   <th className="px-3.5 py-3">Cliente na Venda</th>
                   <th className="px-3.5 py-3 text-center">Pagamento</th>
                   <th className="px-3.5 py-3 text-center">Itens</th>
@@ -1167,6 +1277,17 @@ export default function PDVHorusSyncPage() {
                       </td>
                       <td className="px-3.5 py-2.5 font-bold text-slate-900 dark:text-white">
                         {s.sale_number}
+                      </td>
+                      <td className="px-3.5 py-2.5">
+                        {s.session_id ? (
+                          <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                            {s.session_title || `Sessão #${s.session_id}`}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300">
+                            Sem Sessão (Geral)
+                          </span>
+                        )}
                       </td>
                       <td className="px-3.5 py-2.5">{s.customer_name}</td>
                       <td className="px-3.5 py-2.5 text-center">

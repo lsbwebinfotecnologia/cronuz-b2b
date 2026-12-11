@@ -13,7 +13,9 @@ import {
   EyeOff,
   Ban,
   KeyRound,
-  Store
+  Store,
+  Link2,
+  AlertTriangle
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getToken, getUser } from '@/lib/auth';
@@ -24,6 +26,7 @@ import {
   setPdvSetting,
   markLocalSaleCancelled,
   adjustLocalCatalogStock,
+  updateLocalSalesSession,
   PDVPendingSaleRecord 
 } from '@/lib/pdvIndexedDb';
 
@@ -67,10 +70,22 @@ export default function POSSalesHistoryModal({
   const [showSupervisorPass, setShowSupervisorPass] = useState(false);
   const [cancelling, setCancelling] = useState(false);
 
+  // Estado para vinculação de vendas sem sessão (individual e em lote)
+  const [serverUnassignedCount, setServerUnassignedCount] = useState<number>(0);
+  const [linkingUuid, setLinkingUuid] = useState<string | null>(null);
+  const [singleTargetSessionId, setSingleTargetSessionId] = useState<string>('');
+  const [selectedOrphanUuids, setSelectedOrphanUuids] = useState<Set<string>>(new Set());
+  const [bulkTargetSessionId, setBulkTargetSessionId] = useState<string>('');
+  const [assigningSession, setAssigningSession] = useState(false);
+
   useEffect(() => {
     if (isOpen) {
       const initSessionId = activeSession?.id ? String(activeSession.id) : '';
       setSelectedSessionId(initSessionId);
+      setBulkTargetSessionId(initSessionId);
+      setSingleTargetSessionId(initSessionId);
+      setSelectedOrphanUuids(new Set());
+      setLinkingUuid(null);
       fetchSessionsList();
       loadSales(initSessionId);
       setCancellingUuid(null);
@@ -93,7 +108,17 @@ export default function POSSalesHistoryModal({
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data)) {
-            setSessions(data);
+            const sellerSessions = data.filter(
+              (sess: any) => !sess.company_id || Number(sess.company_id) === Number(companyId)
+            );
+            setSessions(sellerSessions);
+            if (!bulkTargetSessionId && sellerSessions.length > 0) {
+              const preferred = activeSession?.id
+                ? String(activeSession.id)
+                : String(sellerSessions[0].id);
+              setBulkTargetSessionId(preferred);
+              setSingleTargetSessionId(preferred);
+            }
             return;
           }
         }
@@ -130,8 +155,10 @@ export default function POSSalesHistoryModal({
         const userObj = typeof userRaw === 'string' ? JSON.parse(userRaw) : userRaw;
         const companyId = userObj?.company_id;
         if (token && companyId && navigator.onLine) {
-          const queryParams = new URLSearchParams({ limit: '250', status: 'ALL' });
-          if (sFilter && sFilter !== 'NONE') {
+          const queryParams = new URLSearchParams({ limit: '500', status: 'ALL' });
+          if (sFilter === 'NONE') {
+            queryParams.append('session_id', 'NONE');
+          } else if (sFilter) {
             queryParams.append('session_id', sFilter);
           }
           const res = await fetch(
@@ -140,6 +167,9 @@ export default function POSSalesHistoryModal({
           );
           if (res.ok) {
             const payload = await res.json();
+            if (typeof payload?.kpis?.unassigned_sales === 'number') {
+              setServerUnassignedCount(payload.kpis.unassigned_sales);
+            }
             const serverSales = Array.isArray(payload)
               ? payload
               : Array.isArray(payload?.sales)
@@ -168,9 +198,11 @@ export default function POSSalesHistoryModal({
                       }))
                     : [];
                   mergedMap.set(uuid, {
+                    server_id: srv.id ? Number(srv.id) : undefined,
                     client_sale_uuid: uuid,
                     sale_number: srv.sale_number || `PDV-${srv.id}`,
-                    session_id: srv.session_id,
+                    session_id: srv.session_id ?? null,
+                    session_title: srv.session_title ?? null,
                     customer_name: srv.customer_name || 'Consumidor Final',
                     customer_document: srv.customer_document || '',
                     sale_type: ((srv.sale_type || 'CUPOM').toUpperCase() === 'NFE' ? 'NFE' : 'CUPOM') as PDVPendingSaleRecord['sale_type'],
@@ -191,10 +223,18 @@ export default function POSSalesHistoryModal({
                   const existing = mergedMap.get(uuid)!;
                   // Se foi cancelada localmente offline e ainda aguarda envio, preserva status pending + CANCELLED
                   if (existing.sale_status === 'CANCELLED' && existing.status === 'pending' && srvSaleStatus !== 'CANCELLED') {
-                    mergedMap.set(uuid, existing);
+                    mergedMap.set(uuid, {
+                      ...existing,
+                      server_id: srv.id ? Number(srv.id) : existing.server_id,
+                      session_id: srv.session_id ?? existing.session_id ?? null,
+                      session_title: srv.session_title ?? existing.session_title ?? null,
+                    });
                   } else {
                     mergedMap.set(uuid, {
                       ...existing,
+                      server_id: srv.id ? Number(srv.id) : existing.server_id,
+                      session_id: srv.session_id ?? null,
+                      session_title: srv.session_title ?? null,
                       status: 'synced',
                       sale_status: srvSaleStatus,
                     });
@@ -341,7 +381,112 @@ export default function POSSalesHistoryModal({
     }
   }
 
+  function toggleOrphanSelection(uuid: string) {
+    setSelectedOrphanUuids((prev) => {
+      const next = new Set(prev);
+      if (next.has(uuid)) next.delete(uuid);
+      else next.add(uuid);
+      return next;
+    });
+  }
+
+  async function handleAssignSalesToSession(
+    targetSales: PDVPendingSaleRecord[],
+    destSessionIdStr: string
+  ) {
+    const destId = Number(destSessionIdStr);
+    if (!destId || isNaN(destId)) {
+      toast.error('Selecione uma sessão destino para vincular a(s) venda(s).');
+      return;
+    }
+    if (!targetSales.length) {
+      toast.error('Nenhuma venda selecionada para vincular.');
+      return;
+    }
+
+    const destSession = sessions.find((sess) => Number(sess.id) === destId);
+    const destTitle = destSession?.title || `Sessão #${destId}`;
+
+    try {
+      setAssigningSession(true);
+      const userRaw = getUser();
+      const userObj = typeof userRaw === 'string' ? JSON.parse(userRaw) : userRaw;
+      const companyId = userObj?.company_id;
+      const token = getToken();
+
+      const syncedSales = targetSales.filter((s) => s.status === 'synced');
+      const pendingSales = targetSales.filter((s) => s.status === 'pending');
+
+      if (syncedSales.length > 0) {
+        if (!navigator.onLine || !token || !companyId) {
+          throw new Error('É necessário estar online para vincular vendas já sincronizadas à sessão.');
+        }
+
+        const saleIds = syncedSales
+          .map((s) => s.server_id)
+          .filter((id): id is number => typeof id === 'number' && id > 0);
+        const uuids = syncedSales
+          .map((s) => s.client_sale_uuid)
+          .filter((u) => Boolean(u) && !u.startsWith('srv-'));
+
+        const res = await fetch(
+          `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/companies/${companyId}/pos/sales/assign-session`,
+          {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              session_id: destId,
+              sale_ids: saleIds.length > 0 ? saleIds : undefined,
+              client_sale_uuids: uuids.length > 0 ? uuids : undefined,
+            }),
+          }
+        );
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || 'Não foi possível vincular as vendas à sessão.');
+        }
+      }
+
+      // Atualiza também os registros salvos localmente no IndexedDB (pendentes ou sincronizados)
+      const allUuids = targetSales.map((s) => s.client_sale_uuid).filter(Boolean);
+      await updateLocalSalesSession(allUuids, destId, destTitle);
+
+      // Se havia vendas pendentes offline e estamos online, dispara a sincronização já com a sessão vinculada
+      if (pendingSales.length > 0 && navigator.onLine) {
+        await onTriggerSync();
+      }
+
+      setLinkingUuid(null);
+      setSelectedOrphanUuids(new Set());
+
+      toast.success(
+        targetSales.length === 1
+          ? `Venda ${targetSales[0].sale_number} vinculada à sessão "${destTitle}"!`
+          : `${targetSales.length} vendas vinculadas à sessão "${destTitle}"!`
+      );
+
+      await fetchSessionsList();
+      await loadSales();
+      if (onSaleCancelled) {
+        await onSaleCancelled();
+      }
+    } catch (e: any) {
+      toast.error(e.message || 'Erro ao vincular venda(s) à sessão.');
+    } finally {
+      setAssigningSession(false);
+    }
+  }
+
   if (!isOpen) return null;
+
+  const sessionTitleById = new Map<number, string>();
+  for (const sess of sessions) {
+    sessionTitleById.set(Number(sess.id), sess.title);
+  }
 
   // Filtra primeiro pela sessão selecionada
   const sessionSales = sales.filter((s) => {
@@ -365,6 +510,11 @@ export default function POSSalesHistoryModal({
       s.payment_method.toLowerCase().includes(q)
     );
   });
+
+  const orphanSalesInView = filteredSales.filter((s) => !s.session_id);
+  const selectedOrphanSales = orphanSalesInView.filter((s) => selectedOrphanUuids.has(s.client_sale_uuid));
+  const localUnassignedCount = sales.filter((s) => !s.session_id && s.sale_status !== 'CANCELLED').length;
+  const totalUnassignedNotice = Math.max(serverUnassignedCount, localUnassignedCount);
 
   // KPIs (calculados sobre vendas concretas da sessão filtrada, separando canceladas)
   const totalRevenue = completedSales.reduce((acc, s) => acc + (s.total_amount || 0), 0);
@@ -494,12 +644,12 @@ export default function POSSalesHistoryModal({
               className="w-full pl-8 pr-3 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-purple-500"
             >
               <option value="">Todas as Sessões</option>
+              <option value="NONE">Sem Sessão (Geral)</option>
               {sessions.map((sess) => (
                 <option key={sess.id} value={String(sess.id)}>
                   {sess.title}
                 </option>
               ))}
-              <option value="NONE">Sem Sessão (Avulsas)</option>
             </select>
           </div>
 
@@ -551,6 +701,90 @@ export default function POSSalesHistoryModal({
           </div>
         </div>
 
+        {/* Alerta e barra de vinculação em lote para vendas sem sessão (Geral) */}
+        {selectedSessionId !== 'NONE' && selectedSessionId !== '' && totalUnassignedNotice > 0 && (
+          <div className="px-4 py-2.5 bg-amber-50 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                Existem <b>{totalUnassignedNotice}</b> {totalUnassignedNotice === 1 ? 'venda sem sessão vinculada' : 'vendas sem sessão vinculada'} (no Geral).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedSessionId('NONE');
+                setSelectedOrphanUuids(new Set());
+                loadSales('NONE');
+              }}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              Ver e Vincular Sem Sessão
+            </button>
+          </div>
+        )}
+
+        {orphanSalesInView.length > 0 && (
+          <div className="px-4 py-3 bg-indigo-50/70 dark:bg-indigo-950/25 border-b border-indigo-200 dark:border-indigo-800/70 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-800 dark:text-indigo-200">
+                <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span>
+                  {orphanSalesInView.length}{' '}
+                  {orphanSalesInView.length === 1 ? 'venda sem sessão (Geral)' : 'vendas sem sessão (Geral)'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedOrphanSales.length === orphanSalesInView.length) {
+                    setSelectedOrphanUuids(new Set());
+                  } else {
+                    setSelectedOrphanUuids(new Set(orphanSalesInView.map((s) => s.client_sale_uuid)));
+                  }
+                }}
+                className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 underline hover:text-indigo-900 dark:hover:text-indigo-100"
+              >
+                {selectedOrphanSales.length === orphanSalesInView.length
+                  ? 'Desmarcar todas'
+                  : `Selecionar todas (${orphanSalesInView.length})`}
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+              <select
+                value={bulkTargetSessionId}
+                onChange={(e) => setBulkTargetSessionId(e.target.value)}
+                disabled={assigningSession || sessions.length === 0}
+                className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500 min-w-[200px]"
+              >
+                <option value="">Escolha a sessão destino...</option>
+                {sessions.map((sess) => (
+                  <option key={sess.id} value={String(sess.id)}>
+                    {sess.title} ({sess.status === 'CLOSED' ? 'Fechada' : 'Aberta'})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={assigningSession || !bulkTargetSessionId || sessions.length === 0}
+                onClick={() => {
+                  const targets = selectedOrphanSales.length > 0 ? selectedOrphanSales : orphanSalesInView;
+                  handleAssignSalesToSession(targets, bulkTargetSessionId);
+                }}
+                className="px-3.5 py-1.5 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center gap-1.5 transition shadow-xs disabled:opacity-50 shrink-0"
+              >
+                {assigningSession ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                {selectedOrphanSales.length > 0
+                  ? `Vincular Selecionadas (${selectedOrphanSales.length})`
+                  : `Vincular Todas (${orphanSalesInView.length})`}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Sales List */}
         <div className="flex-1 overflow-y-auto p-4 space-y-2">
           {loading ? (
@@ -567,6 +801,12 @@ export default function POSSalesHistoryModal({
                 const isPending = s.status === 'pending';
                 const isCancelled = s.sale_status === 'CANCELLED';
                 const isCancellingThis = cancellingUuid === s.client_sale_uuid;
+                const isOrphan = !s.session_id;
+                const isLinkingThis = linkingUuid === s.client_sale_uuid;
+                const isSelectedOrphan = selectedOrphanUuids.has(s.client_sale_uuid);
+                const resolvedSessionName = s.session_id
+                  ? s.session_title || sessionTitleById.get(Number(s.session_id)) || `Sessão #${s.session_id}`
+                  : null;
 
                 return (
                   <div
@@ -574,57 +814,103 @@ export default function POSSalesHistoryModal({
                     className={`p-3.5 rounded-xl border transition flex flex-col gap-3 ${
                       isCancelled
                         ? 'border-rose-200 dark:border-rose-900/50 bg-rose-50/30 dark:bg-rose-950/10'
-                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/40 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        : isOrphan
+                          ? 'border-amber-200 dark:border-amber-800/70 bg-amber-50/25 dark:bg-amber-950/10 hover:bg-amber-50/50 dark:hover:bg-amber-950/20'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/40 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className={`font-bold text-sm ${isCancelled ? 'line-through text-slate-400 dark:text-slate-500' : 'text-slate-900 dark:text-white'}`}>
-                            {s.sale_number}
-                          </span>
-                          {isCancelled && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 flex items-center gap-1">
-                              <Ban className="w-3 h-3" />
-                              Cancelada
+                      <div className="flex items-start gap-2.5">
+                        {isOrphan && (
+                          <input
+                            type="checkbox"
+                            checked={isSelectedOrphan}
+                            onChange={() => toggleOrphanSelection(s.client_sale_uuid)}
+                            className="mt-1 w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                            title="Selecionar venda para vincular em lote"
+                          />
+                        )}
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`font-bold text-sm ${isCancelled ? 'line-through text-slate-400 dark:text-slate-500' : 'text-slate-900 dark:text-white'}`}>
+                              {s.sale_number}
                             </span>
-                          )}
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${
-                              isPending
-                                ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300'
-                                : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
-                            }`}
-                          >
-                            {isPending ? <Clock className="w-3 h-3" /> : <CheckCircle2 className="w-3 h-3" />}
-                            {isPending ? 'Pendente de Envio' : 'Sincronizado'}
-                          </span>
-                          <span className="text-[10px] bg-slate-100 dark:bg-slate-700 px-2 py-0.5 rounded-full font-medium text-slate-600 dark:text-slate-300">
-                            {s.payment_method}
-                          </span>
-                          <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                            (s.sale_type || 'CUPOM') === 'NFE'
-                              ? 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300'
-                              : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
-                          }`}>
-                            {(s.sale_type || 'CUPOM') === 'NFE' ? 'NF-e' : 'Cupom'}
-                          </span>
-                        </div>
+                            {isCancelled && (
+                              <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 flex items-center gap-1">
+                                <Ban className="w-3 h-3" />
+                                Cancelada
+                              </span>
+                            )}
+                            <span
+                              className={`text-xs font-bold px-2 py-0.5 rounded-full flex items-center gap-1 ${
+                                isPending
+                                  ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300'
+                                  : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {isPending ? <Clock className="w-3 h-3" /> : <CheckCircle2 className="w-3 h-3" />}
+                              {isPending ? 'Pendente de Envio' : 'Sincronizado'}
+                            </span>
+                            <span className="text-xs bg-slate-100 dark:bg-slate-700 px-2 py-0.5 rounded-full font-medium text-slate-600 dark:text-slate-300">
+                              {s.payment_method}
+                            </span>
+                            <span className={`text-xs px-2 py-0.5 rounded-full font-bold ${
+                              (s.sale_type || 'CUPOM') === 'NFE'
+                                ? 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300'
+                                : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                            }`}>
+                              {(s.sale_type || 'CUPOM') === 'NFE' ? 'NF-e' : 'Cupom'}
+                            </span>
+                            {isOrphan ? (
+                              <span className="text-xs px-2 py-0.5 rounded-full font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" />
+                                Sem Sessão (Geral)
+                              </span>
+                            ) : (
+                              <span className="text-xs px-2 py-0.5 rounded-full font-semibold bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200/70 dark:border-purple-800/60">
+                                {resolvedSessionName}
+                              </span>
+                            )}
+                          </div>
 
-                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
-                          <span>👤 {s.customer_name} {s.customer_document ? `(${s.customer_document})` : ''}</span>
-                          <span>📦 {s.items_count} {s.items_count === 1 ? 'item' : 'itens'}</span>
-                          <span>🕒 {new Date(s.sold_at).toLocaleTimeString('pt-BR')} ({new Date(s.sold_at).toLocaleDateString('pt-BR')})</span>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>👤 {s.customer_name} {s.customer_document ? `(${s.customer_document})` : ''}</span>
+                            <span>📦 {s.items_count} {s.items_count === 1 ? 'item' : 'itens'}</span>
+                            <span>🕒 {new Date(s.sold_at).toLocaleTimeString('pt-BR')} ({new Date(s.sold_at).toLocaleDateString('pt-BR')})</span>
+                          </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between sm:justify-end gap-2 border-t sm:border-t-0 pt-2 sm:pt-0">
+                      <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 border-t sm:border-t-0 pt-2 sm:pt-0">
                         <div className="text-right mr-1">
                           <span className="text-xs text-slate-400 block">Total</span>
                           <span className={`text-base font-black ${isCancelled ? 'line-through text-rose-500 dark:text-rose-400' : 'text-slate-900 dark:text-white'}`}>
                             R$ {Number(s.total_amount || 0).toFixed(2)}
                           </span>
                         </div>
+
+                        {isOrphan && !isLinkingThis && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLinkingUuid(s.client_sale_uuid);
+                              setCancellingUuid(null);
+                              if (!singleTargetSessionId) {
+                                const pref = activeSession?.id
+                                  ? String(activeSession.id)
+                                  : sessions[0]?.id
+                                    ? String(sessions[0].id)
+                                    : '';
+                                setSingleTargetSessionId(pref);
+                              }
+                            }}
+                            className="px-3 py-1.5 text-xs font-bold rounded-lg border border-indigo-200 dark:border-indigo-700 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 flex items-center gap-1 transition"
+                            title="Vincular esta venda a uma sessão do PDV"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            Vincular Sessão
+                          </button>
+                        )}
 
                         <button
                           onClick={() => setSelectedSale(s)}
@@ -639,6 +925,7 @@ export default function POSSalesHistoryModal({
                             type="button"
                             onClick={() => {
                               setCancellingUuid(s.client_sale_uuid);
+                              setLinkingUuid(null);
                               setSupervisorPassword('');
                               setCancelReason('');
                               setShowSupervisorPass(false);
@@ -652,6 +939,57 @@ export default function POSSalesHistoryModal({
                         )}
                       </div>
                     </div>
+
+                    {/* Painel Inline para Vincular Venda Sem Sessão */}
+                    {isOrphan && isLinkingThis && (
+                      <div className="pt-3 border-t border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/50 dark:bg-indigo-950/30 -mx-3.5 -mb-3.5 p-3.5 rounded-b-xl space-y-2.5 animate-in fade-in">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-800 dark:text-indigo-200">
+                            <Link2 className="w-3.5 h-3.5" />
+                            <span>Vincular Venda {s.sale_number} a uma Sessão do PDV</span>
+                          </div>
+                          <span className="text-xs font-medium text-indigo-700/80 dark:text-indigo-300/80">
+                            Recalcula os totais e o relatório da sessão automaticamente
+                          </span>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                          <select
+                            value={singleTargetSessionId}
+                            onChange={(e) => setSingleTargetSessionId(e.target.value)}
+                            disabled={assigningSession || sessions.length === 0}
+                            className="flex-1 px-3 py-2 text-xs font-semibold rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
+                          >
+                            <option value="">Selecione a sessão destino...</option>
+                            {sessions.map((sess) => (
+                              <option key={sess.id} value={String(sess.id)}>
+                                {sess.title} ({sess.code}) — {sess.status === 'CLOSED' ? 'Fechada' : 'Aberta'}
+                              </option>
+                            ))}
+                          </select>
+
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setLinkingUuid(null)}
+                              disabled={assigningSession}
+                              className="px-3 py-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition"
+                            >
+                              Voltar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleAssignSalesToSession([s], singleTargetSessionId)}
+                              disabled={assigningSession || !singleTargetSessionId}
+                              className="px-3.5 py-2 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 transition disabled:opacity-50 shadow-xs"
+                            >
+                              {assigningSession ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                              Confirmar Vínculo
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Prompt de Senha do Supervisor para Cancelar Venda */}
                     {!isCancelled && isCancellingThis && (

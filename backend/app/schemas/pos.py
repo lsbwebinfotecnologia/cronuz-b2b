@@ -31,6 +31,16 @@ class POSSaleCancelRequest(BaseModel):
     reason: Optional[str] = None
 
 
+class POSSalesAssignSessionRequest(BaseModel):
+    session_id: int = Field(..., description="ID da sessão de PDV destino (obrigatório pertencer à mesma empresa)")
+    sale_ids: Optional[List[int]] = Field(None, description="IDs numéricos das vendas (pos_sale.id) a vincular")
+    client_sale_uuids: Optional[List[str]] = Field(None, description="UUIDs (client_sale_uuid) das vendas a vincular")
+    only_unassigned: bool = Field(
+        False,
+        description="Quando True, vincula apenas vendas que ainda estão sem sessão (session_id IS NULL)"
+    )
+
+
 class POSSessionResponse(BaseModel):
     id: int
     company_id: int
