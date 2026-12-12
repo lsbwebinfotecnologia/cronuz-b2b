@@ -419,6 +419,7 @@ def get_dashboard_metrics(
         "user_allowed_modules": getattr(current_user, "allowed_modules", None) if current_user else None,
         "user_allowed_branch_ids": getattr(current_user, "allowed_branch_ids", None) if current_user else None,
         "user_allowed_report_topics": getattr(current_user, "allowed_report_topics", None) if current_user else None,
+        "user_horus_compras_only_direct_consig": bool(getattr(current_user, "horus_compras_only_direct_consig", False)) if current_user else False,
         "user_sidebar_collapsed": bool(getattr(current_user, "sidebar_collapsed", False)) if current_user else False,
         "module_agents": module_agents,
 

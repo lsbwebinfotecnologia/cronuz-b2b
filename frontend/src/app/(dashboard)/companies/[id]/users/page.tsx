@@ -17,7 +17,8 @@ import {
   Lock,
   Power,
   Building2,
-  BarChart3
+  BarChart3,
+  ShoppingBag
 } from 'lucide-react';
 import { getToken } from '@/lib/auth';
 import { toast } from 'sonner';
@@ -36,6 +37,7 @@ interface UserItem {
   allowed_modules?: string[];
   allowed_branch_ids?: number[] | null;
   allowed_report_topics?: string[] | null;
+  horus_compras_only_direct_consig?: boolean;
 }
 
 export default function CompanyUsersPage() {
@@ -67,6 +69,7 @@ export default function CompanyUsersPage() {
     allowedBranchIds: [],
     grantAllReportTopics: true,
     allowedReportTopics: [],
+    horusComprasOnlyDirectConsig: false,
   });
 
   useEffect(() => {
@@ -111,6 +114,7 @@ export default function CompanyUsersPage() {
       allowedBranchIds: [],
       grantAllReportTopics: true,
       allowedReportTopics: [],
+      horusComprasOnlyDirectConsig: false,
     });
     setModalMode('create');
   };
@@ -133,6 +137,7 @@ export default function CompanyUsersPage() {
       allowedBranchIds: hasBranchRestriction ? user.allowed_branch_ids!.map(Number) : [],
       grantAllReportTopics: !hasTopicRestriction,
       allowedReportTopics: hasTopicRestriction ? [...user.allowed_report_topics!] : [],
+      horusComprasOnlyDirectConsig: Boolean(user.horus_compras_only_direct_consig),
     });
     setModalMode('edit');
   };
@@ -164,6 +169,7 @@ export default function CompanyUsersPage() {
           allowed_modules: formValues.grantFullAccess ? null : formValues.allowedModules,
           allowed_branch_ids: formValues.grantAllBranches ? null : formValues.allowedBranchIds,
           allowed_report_topics: formValues.grantAllReportTopics ? null : formValues.allowedReportTopics,
+          horus_compras_only_direct_consig: Boolean(formValues.horusComprasOnlyDirectConsig),
         };
 
         const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/users`, {
@@ -194,6 +200,7 @@ export default function CompanyUsersPage() {
           allowed_modules: formValues.grantFullAccess ? null : formValues.allowedModules,
           allowed_branch_ids: formValues.grantAllBranches ? null : formValues.allowedBranchIds,
           allowed_report_topics: formValues.grantAllReportTopics ? null : formValues.allowedReportTopics,
+          horus_compras_only_direct_consig: Boolean(formValues.horusComprasOnlyDirectConsig),
         };
         if (formValues.password.trim()) {
           payload.password = formValues.password.trim();
@@ -459,6 +466,16 @@ export default function CompanyUsersPage() {
                       <span className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-violet-50 text-violet-800 border border-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:border-violet-500/20">
                         <BarChart3 className="w-3.5 h-3.5" />
                         {user.allowed_report_topics.length} assunto(s)
+                      </span>
+                    )}
+
+                    {user.horus_compras_only_direct_consig && (
+                      <span
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-teal-50 text-teal-800 border border-teal-200 dark:bg-teal-500/10 dark:text-teal-300 dark:border-teal-500/20"
+                        title="Sincroniza e visualiza apenas Compra Direta (N) e Entrada em Consignação (S), sem Acertos (P/F)"
+                      >
+                        <ShoppingBag className="w-3.5 h-3.5" />
+                        Compras: Direta + Consig
                       </span>
                     )}
                   </div>

@@ -15,6 +15,7 @@ class UserBase(BaseModel):
     allowed_modules: Optional[list] = None
     allowed_branch_ids: Optional[list] = None
     allowed_report_topics: Optional[list] = None
+    horus_compras_only_direct_consig: Optional[bool] = False
     sidebar_collapsed: Optional[bool] = False
 
 class UserCreate(UserBase):
@@ -32,6 +33,7 @@ class UserUpdate(BaseModel):
     allowed_modules: Optional[list] = None
     allowed_branch_ids: Optional[list] = None
     allowed_report_topics: Optional[list] = None
+    horus_compras_only_direct_consig: Optional[bool] = None
     sidebar_collapsed: Optional[bool] = False
 
 class UserEmailUpdate(BaseModel):

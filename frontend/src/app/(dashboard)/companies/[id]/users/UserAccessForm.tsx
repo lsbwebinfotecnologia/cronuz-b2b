@@ -19,6 +19,7 @@ import {
   Layers,
   Building2,
   BarChart3,
+  ShoppingBag,
   Loader2,
   AlertTriangle
 } from 'lucide-react';
@@ -55,6 +56,7 @@ export interface UserAccessFormValues {
   allowedBranchIds: number[];
   grantAllReportTopics: boolean;
   allowedReportTopics: string[];
+  horusComprasOnlyDirectConsig: boolean;
 }
 
 interface UserAccessFormProps {
@@ -72,6 +74,7 @@ export function UserAccessForm({ mode, values, onChange, company, companyId }: U
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
   const [branches, setBranches] = useState<CompanyBranchOption[]>([]);
   const [loadingBranches, setLoadingBranches] = useState(false);
+  const [sellerGlobalOnlyDirectConsig, setSellerGlobalOnlyDirectConsig] = useState(false);
 
   const effectiveCompanyId = companyId ?? company?.id;
 
@@ -83,15 +86,22 @@ export function UserAccessForm({ mode, values, onChange, company, companyId }: U
       try {
         const token = getToken();
         if (!token) return;
-        const res = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/companies/${effectiveCompanyId}/branches`,
-          {
+        const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+        const [res, featRes] = await Promise.all([
+          fetch(`${apiBase}/companies/${effectiveCompanyId}/branches`, {
             headers: { Authorization: `Bearer ${token}` },
-          }
-        );
+          }),
+          fetch(`${apiBase}/companies/${effectiveCompanyId}/horus-sql/features`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => null),
+        ]);
         if (res.ok && !cancelled) {
           const data = await res.json();
           setBranches(Array.isArray(data) ? data : []);
+        }
+        if (featRes && featRes.ok && !cancelled) {
+          const fData = await featRes.json();
+          setSellerGlobalOnlyDirectConsig(Boolean(fData?.features?.compras_only_direct_consig));
         }
       } catch {
         if (!cancelled) setBranches([]);
@@ -1014,6 +1024,88 @@ export function UserAccessForm({ mode, values, onChange, company, companyId }: U
                 </div>
               );
             })}
+          </div>
+        )}
+      </div>
+
+      {/* Card 6: Visibilidade na Sincronização de Pedidos de Compra (Horus Direct — Compras) */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/50 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 pb-3">
+          <div>
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <ShoppingBag className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              6. Pedidos de Compra Horus — Filtro de Sincronização &amp; Listagem
+            </h4>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Defina quais modalidades do identificador <code className="font-mono font-bold">COMPRA_CONSIG</code> do Horus este usuário poderá sincronizar e visualizar na listagem de compras.
+            </p>
+          </div>
+
+          <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => onChange({ ...values, horusComprasOnlyDirectConsig: false })}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                !values.horusComprasOnlyDirectConsig
+                  ? 'bg-slate-900 text-white dark:bg-slate-700 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Todos os Pedidos
+            </button>
+            <button
+              type="button"
+              onClick={() => onChange({ ...values, horusComprasOnlyDirectConsig: true })}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                values.horusComprasOnlyDirectConsig
+                  ? 'bg-teal-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Só Compra Direta + Consig.
+            </button>
+          </div>
+        </div>
+
+        <div
+          onClick={() =>
+            onChange({
+              ...values,
+              horusComprasOnlyDirectConsig: !values.horusComprasOnlyDirectConsig,
+            })
+          }
+          className={`flex items-start gap-3 p-4 rounded-xl border transition-all cursor-pointer select-none ${
+            values.horusComprasOnlyDirectConsig
+              ? 'border-teal-500 bg-teal-50/70 dark:bg-teal-950/30 text-slate-900 dark:text-white ring-1 ring-teal-500/20'
+              : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900/60 text-slate-700 dark:text-slate-300'
+          }`}
+        >
+          <div className="mt-0.5 shrink-0">
+            {values.horusComprasOnlyDirectConsig ? (
+              <CheckSquare className="w-5 h-5 text-teal-600 dark:text-teal-400" />
+            ) : (
+              <Square className="w-5 h-5 text-slate-300 dark:text-slate-600" />
+            )}
+          </div>
+          <div className="space-y-1 flex-1 min-w-0">
+            <div className="text-[13px] font-bold flex flex-wrap items-center gap-2">
+              <span>Visualizar apenas pedidos de Compra Direta (N) e Entrada em Consignação (S)</span>
+              {values.horusComprasOnlyDirectConsig && (
+                <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-teal-600 text-white">
+                  Flegado (Sem Acertos)
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Quando marcado, no momento da sincronização com o Horus SQL e na listagem de pedidos de compra (<code className="font-mono">/horus-direct/compras</code>), serão trazidos exclusivamente pedidos de <strong>Compra Direta (<code className="font-mono">COMPRA_CONSIG = N</code>)</strong> e <strong>Remessa/Entrada em Consignação (<code className="font-mono">S</code>)</strong>, ocultando pedidos de <strong>Acerto de Consignação (<code className="font-mono">P / F</code>)</strong>.
+            </p>
+          </div>
+        </div>
+
+        {sellerGlobalOnlyDirectConsig && (
+          <div className="rounded-xl border border-teal-200 dark:border-teal-800/50 bg-teal-50/60 dark:bg-teal-950/20 px-3.5 py-2.5 flex items-center gap-2 text-xs text-teal-800 dark:text-teal-300 font-medium">
+            <Check className="w-4 h-4 shrink-0 text-teal-600" />
+            Nota: Esta restrição já está ativada globalmente no cadastro deste Seller (Módulos → Horus Direct Compras), aplicando-se automaticamente a todos os logins da empresa.
           </div>
         )}
       </div>

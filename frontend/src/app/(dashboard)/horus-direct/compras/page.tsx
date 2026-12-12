@@ -232,6 +232,7 @@ interface SavedPurchaseOrder {
   horus_cod_pedido_origem?: number | null;
   order_origin?: string;
   compra_consig: string;
+  compra_consig_label?: string;
   gerar_pendencia?: string;
   status: string;
   horus_status: string;
@@ -623,6 +624,7 @@ export default function HorusDirectComprasPage() {
     nome_editora: string;
   } | null>(null);
   const [savingReconcile, setSavingReconcile] = useState<boolean>(false);
+  const [onlyDirectConsigActive, setOnlyDirectConsigActive] = useState<boolean>(false);
 
   // ── ABA 3: CONFERÊNCIA XML (LISTA + WORKSPACE INLINE) ──────────────────────
   const [xmlAuditsList, setXmlAuditsList] = useState<XmlAuditSummary[]>([]);
@@ -759,6 +761,7 @@ export default function HorusDirectComprasPage() {
           const d = await res.json();
           const list: SavedPurchaseOrder[] = d.orders || [];
           setOrdersList(list);
+          setOnlyDirectConsigActive(Boolean(d.only_direct_consig_active));
           setSelectedOrderIndex((prev) => (list.length === 0 ? 0 : Math.min(prev, list.length - 1)));
           if (!silent && Number(d.imported_from_horus || 0) > 0) {
             toast.info(
@@ -2748,7 +2751,15 @@ export default function HorusDirectComprasPage() {
                 </div>
 
                 {/* Ações únicas no topo */}
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {onlyDirectConsigActive && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-xs font-bold text-teal-800 dark:text-teal-300"
+                      title="Filtro ativo no perfil do seller/usuário: exibe apenas Compra Direta (N) e Entrada em Consignação (S), ocultando Acertos (P/F)."
+                    >
+                      Compra Direta + Consig.
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() => fetchOrdersList(false)}
@@ -2858,9 +2869,37 @@ export default function HorusDirectComprasPage() {
                                 #{ord.cod_fornecedor} — {ord.nome_fornecedor}
                               </td>
                               <td className="py-1.5 px-2.5 text-center">
-                                <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                                  {ord.compra_consig === 'S' ? 'Consig.' : 'Firme'}
-                                </span>
+                                {(() => {
+                                  const ccCode = String(ord.compra_consig || 'N').trim().toUpperCase();
+                                  if (ccCode === 'S') {
+                                    return (
+                                      <span
+                                        className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800 text-xs font-bold"
+                                        title="Entrada / Remessa em Consignação (COMPRA_CONSIG = S)"
+                                      >
+                                        Consig. (S)
+                                      </span>
+                                    );
+                                  }
+                                  if (ccCode === 'P' || ccCode === 'F') {
+                                    return (
+                                      <span
+                                        className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800 text-xs font-bold"
+                                        title={`Acerto de Consignação no Horus (COMPRA_CONSIG = ${ccCode})`}
+                                      >
+                                        Acerto ({ccCode})
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800 text-xs font-bold"
+                                      title="Compra Direta / Firme (COMPRA_CONSIG = N)"
+                                    >
+                                      Direta (N)
+                                    </span>
+                                  );
+                                })()}
                               </td>
                               <td className="py-1.5 px-2.5 text-center">
                                 {canQuickTogglePend ? (

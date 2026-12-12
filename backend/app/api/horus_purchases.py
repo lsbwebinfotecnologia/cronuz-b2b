@@ -133,6 +133,64 @@ XML_DECISION_TO_ORDER_STATUS = {
     "REJECTED": "XML_REJECTED",
 }
 
+COMPRA_CONSIG_LABELS = {
+    "N": "Compra Direta (N)",
+    "S": "Entrada Consig. (S)",
+    "P": "Acerto Consig. (P)",
+    "F": "Acerto Final (F)",
+}
+
+
+def _normalize_compra_consig(raw: Any) -> str:
+    """
+    Preserva o identificador real COMPRA_CONSIG de PEDIDOS_COMPRA no Horus:
+      - 'N' (ou vazio): Compra Direta / Compra Firme
+      - 'S': Entrada / Remessa em Consignação
+      - 'P' / 'F': Acerto de Consignação (Parcial / Final)
+    """
+    val = str(raw or "").strip().upper()
+    if not val:
+        return "N"
+    return val[:1]
+
+
+def _should_restrict_to_direct_and_consig(
+    db: Session,
+    seller_id: int,
+    current_user: Any = None,
+) -> bool:
+    """
+    Retorna True quando o cadastro do Seller (cmp_settings.horus_compras_only_direct_consig)
+    OU o perfil do Usuário (usr_user.horus_compras_only_direct_consig) estiver flegado para
+    sincronizar e visualizar apenas pedidos de Compra Direta ('N') e Entrada em Consignação ('S'),
+    ocultando pedidos de Acerto de Consignação ('P', 'F').
+    """
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == seller_id).first()
+    seller_only = bool(getattr(settings, "horus_compras_only_direct_consig", False)) if settings else False
+    if seller_only:
+        return True
+
+    if current_user is None:
+        return False
+    utype = (
+        str(current_user.get("type") or "").upper()
+        if isinstance(current_user, dict)
+        else str(
+            getattr(current_user.type, "value", current_user.type)
+            if hasattr(current_user, "type")
+            else ""
+        ).upper()
+    )
+    if utype == "MASTER":
+        return False
+
+    user_only = (
+        bool(current_user.get("horus_compras_only_direct_consig"))
+        if isinstance(current_user, dict)
+        else bool(getattr(current_user, "horus_compras_only_direct_consig", False))
+    )
+    return user_only
+
 
 # ── Helpers de Usuário, Formatação UPPERCASE e Conexão Transacional Horus ─────
 
@@ -1015,8 +1073,14 @@ def get_supplier_branch_overview(
                     pass
 
             try:
+                only_dc_sup = _should_restrict_to_direct_and_consig(db, seller_id, current_user)
+                cc_sup_clause = (
+                    "AND RTRIM(LTRIM(ISNULL(PC.COMPRA_CONSIG, 'N'))) IN ('N', 'S', '')"
+                    if only_dc_sup
+                    else ""
+                )
                 cur.execute(
-                    """
+                    f"""
                     SELECT TOP 10
                         PC.COD_PEDIDO AS cod_pedido,
                         PC.DAT_PEDIDO AS dat_pedido,
@@ -1030,6 +1094,7 @@ def get_supplier_branch_overview(
                     FROM PEDIDOS_COMPRA PC WITH (NOLOCK)
                     WHERE PC.COD_EMPRESA = %s AND PC.COD_FILIAL = %s
                       AND PC.COD_GRP_FORNECEDOR = %s AND PC.COD_FORNECEDOR = %s
+                      {cc_sup_clause}
                     ORDER BY PC.DAT_PEDIDO DESC, PC.COD_PEDIDO DESC
                     """,
                     (emp, fil, cod_grp_fornecedor, cod_fornecedor),
@@ -2877,12 +2942,13 @@ def _sync_and_import_active_horus_orders(
     Retorna a quantidade de novos pedidos importados do Horus nesta execução.
     """
     imported_count = 0
+    only_direct_consig = _should_restrict_to_direct_and_consig(db, seller_id, current_user)
     try:
         sql_client = HorusSQLClient(db, seller_id)
     except Exception:
         return 0
 
-    # Fase 1: Atualiza status e GERAR_PEND dos pedidos não finalizados já existentes no Cronuz
+    # Fase 1: Atualiza status, COMPRA_CONSIG e GERAR_PEND dos pedidos não finalizados já existentes no Cronuz
     try:
         open_orders = (
             db.query(HorusPurchaseOrder)
@@ -2913,6 +2979,7 @@ def _sync_and_import_active_horus_orders(
                     SELECT
                         COD_PEDIDO AS cod_pedido,
                         RTRIM(LTRIM(ISNULL(STATUS_PEDIDO_COMPRA, ''))) AS st,
+                        RTRIM(LTRIM(ISNULL(COMPRA_CONSIG, 'N'))) AS cc,
                         RTRIM(LTRIM(ISNULL(GERAR_PEND, 'S'))) AS gp,
                         COD_PEDIDO_ORIGEM AS cod_ped_origem
                     FROM PEDIDOS_COMPRA WITH (NOLOCK)
@@ -2927,9 +2994,13 @@ def _sync_and_import_active_horus_orders(
                     if not lr:
                         continue
                     live_hs = str(lr.get("st") or "").strip().upper()
+                    live_cc = _normalize_compra_consig(lr.get("cc"))
                     live_gp = "N" if str(lr.get("gp") or "S").strip().upper() == "N" else "S"
                     orig_raw = lr.get("cod_ped_origem")
                     orig_int = int(orig_raw) if orig_raw not in (None, 0, "") else None
+                    if o.compra_consig != live_cc:
+                        o.compra_consig = live_cc
+                        changed_any = True
                     if orig_int and getattr(o, "horus_cod_pedido_origem", None) != orig_int:
                         o.horus_cod_pedido_origem = orig_int
                         if getattr(o, "order_origin", "CRONUZ") == "HORUS_EXTERNO":
@@ -2980,6 +3051,11 @@ def _sync_and_import_active_horus_orders(
             if pair not in branch_by_pair:
                 branch_by_pair[pair] = b
 
+        cc_sync_clause = (
+            "AND RTRIM(LTRIM(ISNULL(PC.COMPRA_CONSIG, 'N'))) IN ('N', 'S', '')"
+            if only_direct_consig
+            else ""
+        )
         for (emp, fil), b_info in branch_by_pair.items():
             cand_rows = sql_client.query(
                 f"""
@@ -2991,6 +3067,7 @@ def _sync_and_import_active_horus_orders(
                   AND PC.STATUS_PEDIDO_COMPRA IN ('AB', 'AP', 'AE')
                   AND PC.DAT_ENCERRAMENTO IS NULL
                   AND PC.DAT_CANCELAMENTO IS NULL
+                  {cc_sync_clause}
                 ORDER BY PC.DAT_PEDIDO DESC, PC.COD_PEDIDO DESC
                 """,
                 (emp, fil),
@@ -3121,7 +3198,9 @@ def _sync_and_import_active_horus_orders(
                     if hs_code in ("EE", "FE", "CA"):
                         continue
                     cronuz_st = HORUS_TO_CRONUZ_STATUS.get(hs_code, "APPROVED")
-                    consig_flag = "S" if str(hr.get("compra_consig") or "N").strip().upper() == "S" else "N"
+                    consig_flag = _normalize_compra_consig(hr.get("compra_consig"))
+                    if only_direct_consig and consig_flag not in ("N", "S"):
+                        continue
                     gp_flag = "N" if str(hr.get("gerar_pend") or "S").strip().upper() == "N" else "S"
                     orig_raw = hr.get("cod_pedido_origem")
                     orig_ped_int = int(orig_raw) if orig_raw not in (None, 0, "") else None
@@ -3325,6 +3404,7 @@ def list_horus_purchase_orders(
     allowed_bids = get_user_allowed_branch_ids(current_user)
     if branch_id is not None:
         assert_branch_allowed(branch_id, current_user)
+    only_direct_consig = _should_restrict_to_direct_and_consig(db, seller_id, current_user)
 
     imported_from_horus = 0
     if sync_horus_status:
@@ -3337,9 +3417,11 @@ def list_horus_purchase_orders(
         )
 
     q_db = db.query(HorusPurchaseOrder).filter(HorusPurchaseOrder.company_id == seller_id)
+    if only_direct_consig:
+        q_db = q_db.filter(HorusPurchaseOrder.compra_consig.in_(["N", "S"]))
     if allowed_bids is not None:
         if not allowed_bids:
-            return {"orders": [], "total": 0, "imported_from_horus": 0}
+            return {"orders": [], "total": 0, "imported_from_horus": 0, "only_direct_consig_active": only_direct_consig}
         q_db = q_db.filter(HorusPurchaseOrder.branch_id.in_(allowed_bids))
     if branch_id is not None:
         q_db = q_db.filter(HorusPurchaseOrder.branch_id == int(branch_id))
@@ -3390,6 +3472,7 @@ def list_horus_purchase_orders(
 
     return {
         "imported_from_horus": imported_from_horus,
+        "only_direct_consig_active": only_direct_consig,
         "orders": [
             {
                 "id": o.id,
@@ -3406,6 +3489,7 @@ def list_horus_purchase_orders(
                 "horus_cod_pedido_origem": getattr(o, "horus_cod_pedido_origem", None),
                 "order_origin": getattr(o, "order_origin", "CRONUZ") or "CRONUZ",
                 "compra_consig": o.compra_consig,
+                "compra_consig_label": COMPRA_CONSIG_LABELS.get(_normalize_compra_consig(o.compra_consig), f"Tipo ({o.compra_consig})"),
                 "gerar_pendencia": getattr(o, "gerar_pendencia", "S") or "S",
                 "status": o.status,
                 "horus_status": o.horus_status,
@@ -3459,6 +3543,7 @@ def list_open_mergeable_orders_for_supplier(
         seller_id=seller_id,
         branch_id=branch_id,
         max_import_per_branch=80,
+        current_user=current_user,
     )
 
     rows = (
@@ -3469,6 +3554,7 @@ def list_open_mergeable_orders_for_supplier(
             HorusPurchaseOrder.cod_grp_fornecedor == int(cod_grp_fornecedor),
             HorusPurchaseOrder.cod_fornecedor == int(cod_fornecedor),
             HorusPurchaseOrder.horus_status.notin_(["EE", "FE", "CA"]),
+            HorusPurchaseOrder.compra_consig.in_(["N", "S"]),
         )
         .order_by(HorusPurchaseOrder.created_at.desc())
         .limit(20)
@@ -4024,6 +4110,11 @@ def update_horus_purchase_order_items(
     )
     if not order:
         raise HTTPException(status_code=404, detail="Pedido de compra não encontrado.")
+    if _should_restrict_to_direct_and_consig(db, seller_id, current_user) and _normalize_compra_consig(order.compra_consig) not in ("N", "S"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu perfil está configurado para visualizar apenas pedidos de Compra Direta (N) e Entrada em Consignação (S).",
+        )
 
     return _execute_purchase_order_full_update(
         db=db,
@@ -4056,6 +4147,11 @@ def get_horus_purchase_order_detail(
     )
     if not order:
         raise HTTPException(status_code=404, detail="Pedido de compra não encontrado.")
+    if _should_restrict_to_direct_and_consig(db, seller_id, current_user) and _normalize_compra_consig(order.compra_consig) not in ("N", "S"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu perfil está configurado para visualizar apenas pedidos de Compra Direta (N) e Entrada em Consignação (S).",
+        )
 
     safety = _inspect_order_horus_safety_ro(db, seller_id, order)
     live_hs = safety.get("live_horus_status")
@@ -4186,6 +4282,11 @@ def change_horus_purchase_order_status(
     )
     if not order:
         raise HTTPException(status_code=404, detail="Pedido de compra não encontrado.")
+    if _should_restrict_to_direct_and_consig(db, seller_id, current_user) and _normalize_compra_consig(order.compra_consig) not in ("N", "S"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu perfil está configurado para visualizar apenas pedidos de Compra Direta (N) e Entrada em Consignação (S).",
+        )
 
     _transition_order_status_in_horus_and_cronuz(
         db=db,
@@ -4226,6 +4327,11 @@ def change_horus_purchase_order_pendencia(
     )
     if not order:
         raise HTTPException(status_code=404, detail="Pedido de compra não encontrado.")
+    if _should_restrict_to_direct_and_consig(db, seller_id, current_user) and _normalize_compra_consig(order.compra_consig) not in ("N", "S"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu perfil está configurado para visualizar apenas pedidos de Compra Direta (N) e Entrada em Consignação (S).",
+        )
 
     target_gp = "N" if str(payload.gerar_pendencia or "S").strip().upper() == "N" else "S"
     old_gp = getattr(order, "gerar_pendencia", "S") or "S"
@@ -4345,6 +4451,11 @@ def export_horus_purchase_order_excel(
     )
     if not order:
         raise HTTPException(status_code=404, detail="Pedido de compra não encontrado.")
+    if _should_restrict_to_direct_and_consig(db, seller_id, current_user) and _normalize_compra_consig(order.compra_consig) not in ("N", "S"):
+        raise HTTPException(
+            status_code=403,
+            detail="Seu perfil está configurado para visualizar apenas pedidos de Compra Direta (N) e Entrada em Consignação (S).",
+        )
 
     status_changed_now = False
     if change_to_ae and order.horus_status == "AP":

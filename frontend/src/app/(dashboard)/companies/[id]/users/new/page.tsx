@@ -29,6 +29,7 @@ export default function NewSellerPage() {
     allowedBranchIds: [],
     grantAllReportTopics: true,
     allowedReportTopics: [],
+    horusComprasOnlyDirectConsig: false,
   });
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -60,6 +61,7 @@ export default function NewSellerPage() {
           allowed_modules: formValues.grantFullAccess ? null : formValues.allowedModules,
           allowed_branch_ids: formValues.grantAllBranches ? null : formValues.allowedBranchIds,
           allowed_report_topics: formValues.grantAllReportTopics ? null : formValues.allowedReportTopics,
+          horus_compras_only_direct_consig: Boolean(formValues.horusComprasOnlyDirectConsig),
         }),
       });
 

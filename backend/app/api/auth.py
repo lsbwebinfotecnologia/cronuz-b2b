@@ -189,6 +189,7 @@ def login_for_access_token(
         "allowed_modules": getattr(user, "allowed_modules", None),
         "allowed_branch_ids": getattr(user, "allowed_branch_ids", None),
         "allowed_report_topics": getattr(user, "allowed_report_topics", None),
+        "horus_compras_only_direct_consig": bool(getattr(user, "horus_compras_only_direct_consig", False)),
         "sidebar_collapsed": bool(getattr(user, "sidebar_collapsed", False))
     }}
     

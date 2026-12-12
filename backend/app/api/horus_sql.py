@@ -421,6 +421,8 @@ class HorusSQLFeaturesUpdate(BaseModel):
     horus_sql_feature_dbm: Optional[bool] = None
     horus_sql_feature_analise_itens: Optional[bool] = None
     horus_sql_feature_compras: Optional[bool] = None
+    horus_sql_feature_compras_only_direct_consig: Optional[bool] = None
+    horus_compras_only_direct_consig: Optional[bool] = None
     horus_sql_feature_relatorios_dinamicos: Optional[bool] = None
     horus_sql_feature_consignacao_fornecedores: Optional[bool] = None
     horus_sql_feature_financeiro_dia: Optional[bool] = None
@@ -461,6 +463,7 @@ def get_horus_sql_features(
             "dbm": getattr(settings, "horus_sql_feature_dbm", False),
             "analise_itens": getattr(settings, "horus_sql_feature_analise_itens", False),
             "compras": getattr(settings, "horus_sql_feature_compras", False),
+            "compras_only_direct_consig": bool(getattr(settings, "horus_compras_only_direct_consig", False)),
             "relatorios_dinamicos": getattr(settings, "horus_sql_feature_relatorios_dinamicos", False),
             "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
             "financeiro_dia": getattr(settings, "horus_sql_feature_financeiro_dia", False),
@@ -519,6 +522,13 @@ def update_horus_sql_features(
 
     if payload.horus_sql_feature_compras is not None:
         settings.horus_sql_feature_compras = payload.horus_sql_feature_compras
+        changed = True
+
+    if payload.horus_compras_only_direct_consig is not None:
+        settings.horus_compras_only_direct_consig = bool(payload.horus_compras_only_direct_consig)
+        changed = True
+    if payload.horus_sql_feature_compras_only_direct_consig is not None:
+        settings.horus_compras_only_direct_consig = bool(payload.horus_sql_feature_compras_only_direct_consig)
         changed = True
 
     if payload.horus_sql_feature_relatorios_dinamicos is not None:
@@ -629,6 +639,7 @@ def update_horus_sql_features(
             "dbm": getattr(settings, "horus_sql_feature_dbm", False),
             "analise_itens": getattr(settings, "horus_sql_feature_analise_itens", False),
             "compras": getattr(settings, "horus_sql_feature_compras", False),
+            "compras_only_direct_consig": bool(getattr(settings, "horus_compras_only_direct_consig", False)),
             "relatorios_dinamicos": getattr(settings, "horus_sql_feature_relatorios_dinamicos", False),
             "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
             "financeiro_dia": getattr(settings, "horus_sql_feature_financeiro_dia", False),

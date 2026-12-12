@@ -32,6 +32,7 @@ class User(Base):
     allowed_modules = Column(JSON, nullable=True)     # e.g. ['pdv'], ['busca_preco'], None = All modules
     allowed_branch_ids = Column(JSON, nullable=True)  # e.g. [1, 2] (cmp_seller_branch.id), None = All branches
     allowed_report_topics = Column(JSON, nullable=True) # e.g. ['estoque_produtos', 'vendas_faturamento'], None = All topics
+    horus_compras_only_direct_consig = Column(Boolean, default=False, nullable=False, server_default="false") # Quando True, usuário visualiza/sincroniza apenas Compra Direta ('N') e Entrada Consig ('S'), sem Acertos ('P'/'F')
     sidebar_collapsed = Column(Boolean, default=False, nullable=False)
     
     # Security & 2FA

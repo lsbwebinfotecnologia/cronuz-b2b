@@ -81,6 +81,7 @@ export default function CompanyModulesPage() {
     dbm?: boolean;
     analise_itens?: boolean;
     compras?: boolean;
+    compras_only_direct_consig?: boolean;
     relatorios_dinamicos?: boolean;
     consignacao_fornecedores?: boolean;
     financeiro_dia?: boolean;
@@ -1320,26 +1321,49 @@ export default function CompanyModulesPage() {
                                   />
                                 </div>
 
-                                <div className="p-4 flex items-center justify-between gap-3 bg-indigo-50/40 dark:bg-indigo-950/20 border-t border-slate-100 dark:border-slate-800">
-                                  <div>
-                                    <div className="flex items-center gap-2">
-                                      <p className="text-xs font-bold text-indigo-900 dark:text-indigo-300">
-                                        Horus Direct — Compras &amp; Reposição Multi-Filial (PEDIDOS_COMPRA)
+                                <div className="p-4 space-y-3 bg-indigo-50/40 dark:bg-indigo-950/20 border-t border-slate-100 dark:border-slate-800">
+                                  <div className="flex items-center justify-between gap-3">
+                                    <div>
+                                      <div className="flex items-center gap-2">
+                                        <p className="text-xs font-bold text-indigo-900 dark:text-indigo-300">
+                                          Horus Direct — Compras &amp; Reposição Multi-Filial (PEDIDOS_COMPRA)
+                                        </p>
+                                        <span className="px-1.5 py-0.5 text-xs font-bold uppercase rounded bg-indigo-600 text-white">
+                                          COMPRAS AP/AE
+                                        </span>
+                                      </div>
+                                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                        Geração de pedidos de compra por filial (AP → AE), dossiê 360° do fornecedor (entradas, consignação, acertos e devoluções), descontos por editora/selo, planilha ISBN+Qtd e conciliação de editora no Horus.
                                       </p>
-                                      <span className="px-1.5 py-0.5 text-[9px] font-black uppercase rounded bg-indigo-600 text-white">
-                                        COMPRAS AP/AE
-                                      </span>
                                     </div>
-                                    <p className="text-[11px] text-slate-500">
-                                      Geração de pedidos de compra por filial (AP → AE), dossiê 360° do fornecedor (entradas, consignação, acertos e devoluções), descontos por editora/selo, planilha ISBN+Qtd e conciliação de editora no Horus.
-                                    </p>
+                                    <Switch
+                                      active={horusSQLData?.features.compras ?? false}
+                                      onClick={() => handleToggleHorusSQLFeature('compras')}
+                                      disabled={togglingHorusFeature !== null}
+                                      colorClass="bg-indigo-600"
+                                    />
                                   </div>
-                                  <Switch
-                                    active={horusSQLData?.features.compras ?? false}
-                                    onClick={() => handleToggleHorusSQLFeature('compras')}
-                                    disabled={togglingHorusFeature !== null}
-                                    colorClass="bg-indigo-600"
-                                  />
+
+                                  {horusSQLData?.features.compras && (
+                                    <div className="pt-2.5 border-t border-indigo-200/60 dark:border-indigo-500/20">
+                                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl bg-white/90 dark:bg-slate-900/70 border border-indigo-100 dark:border-slate-800 px-3.5 py-3">
+                                        <div>
+                                          <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                                            Sincronizar Apenas Compra Direta (N) e Entrada em Consignação (S)
+                                          </p>
+                                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                            Quando flegado para o seller, oculta pedidos de Acerto de Consignação (identificador Horus <code className="font-mono font-bold">COMPRA_CONSIG = P / F</code>) para todos os usuários no momento da sincronização e na listagem de pedidos de compra. Também pode ser configurado individualmente por usuário em <strong>Acessos e Logins</strong>.
+                                          </p>
+                                        </div>
+                                        <Switch
+                                          active={horusSQLData?.features.compras_only_direct_consig ?? false}
+                                          onClick={() => handleToggleHorusSQLFeature('compras_only_direct_consig')}
+                                          disabled={togglingHorusFeature !== null}
+                                          colorClass="bg-teal-600"
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
 
                                 <div className="p-4 flex items-center justify-between gap-3 bg-violet-50/40 dark:bg-violet-950/20 border-t border-slate-100 dark:border-slate-800">
