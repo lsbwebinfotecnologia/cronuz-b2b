@@ -277,6 +277,8 @@ class QuickAnswerPayload(BaseModel):
         "stock_scope",
         "grouping",
         "publisher_scope",
+        "genre_scope",
+        "sorting",
         "date_range",
         "fiscal_scope",
         "invoice_direction",
@@ -1460,6 +1462,53 @@ def search_horus_publishers(
         return {"publishers": pubs}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Falha ao consultar editoras no Horus: {exc}")
+
+
+@router.get("/genres")
+def search_horus_genres(
+    q: str = Query(default="", max_length=80),
+    company_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    _, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, company_id)
+    settings = _assert_feature_access(db, cid, is_master)
+
+    if not settings.horus_sql_enabled:
+        return {"genres": []}
+
+    term = (q or "").strip()
+    try:
+        sql_client = HorusSQLClient(db, cid, pool_slot="dynamic_reports")
+        if term:
+            sql = """
+                SELECT TOP 40
+                    COD_GENERO AS cod_genero,
+                    CAST(RTRIM(LTRIM(ISNULL(NOM_GENERO, ''))) AS NVARCHAR(200)) AS nome
+                FROM TABELA_GENERO WITH (NOLOCK)
+                WHERE UPPER(ISNULL(NOM_GENERO, '')) LIKE UPPER(%s)
+                ORDER BY NOM_GENERO ASC
+            """
+            rows = sql_client.query(sql, (f"%{term}%",), max_rows=40)
+        else:
+            sql = """
+                SELECT TOP 40
+                    COD_GENERO AS cod_genero,
+                    CAST(RTRIM(LTRIM(ISNULL(NOM_GENERO, ''))) AS NVARCHAR(200)) AS nome
+                FROM TABELA_GENERO WITH (NOLOCK)
+                WHERE RTRIM(LTRIM(ISNULL(NOM_GENERO, ''))) <> ''
+                ORDER BY NOM_GENERO ASC
+            """
+            rows = sql_client.query(sql, None, max_rows=40)
+        genres = [
+            {"cod_genero": int(r["cod_genero"]), "nome": str(r.get("nome") or "").strip()}
+            for r in (rows or [])
+            if str(r.get("nome") or "").strip()
+        ]
+        return {"genres": genres}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao consultar gêneros no Horus: {exc}")
 
 
 # ── CRUD de Modelos Salvos por Seller ────────────────────────────────────────

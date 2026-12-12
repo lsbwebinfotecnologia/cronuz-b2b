@@ -67,10 +67,16 @@ def build_sargable_cfop_in(raw_cfops: Optional[str] = None) -> str:
 def _build_branches_cte(target_branches: List[Dict[str, Any]], include_locals: bool = False) -> Tuple[str, str, bool]:
     branch_selects: List[str] = []
     local_selects: List[str] = []
+    seen_emp_fil = set()
     for b in target_branches:
         bid = int(b["id"])
         emp = int(b["cod_empresa"])
         fil = int(b["cod_filial"])
+        # Evita multiplicação (2x) em relatórios por (COD_EMPRESA, COD_FILIAL) caso existam filiais duplicadas no cadastro
+        if not include_locals:
+            if (emp, fil) in seen_emp_fil:
+                continue
+            seen_emp_fil.add((emp, fil))
         bname = _sql_escape_nstr(str(b["nome"])[:120])
         cnpj = _sql_escape_nstr(str(b.get("cnpj") or "")[:30])
         locais = [int(x) for x in (b.get("locais") or [])]
@@ -434,6 +440,28 @@ def _compile_estoque(
         FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END
     )"""
         tie = "F.editora ASC"
+    elif clean_spec.group_by == "GENERO":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            0 AS cod_item, N'' AS isbn, N'' AS titulo, N'' AS editora,
+            CASE WHEN RTRIM(LTRIM(ISNULL(assunto, ''))) = '' THEN N'(SEM GÊNERO)' ELSE assunto END AS assunto,
+            N'' AS situacao, 0 AS qtd_caixa, N'Todas' AS filial_nome,
+            COUNT(DISTINCT CASE WHEN saldo_disponivel > 0 THEN cod_item ELSE NULL END) AS qtd_skus,
+            SUM(saldo_disponivel) AS saldo_disponivel, SUM(saldo_fisico) AS saldo_fisico,
+            SUM(saldo_consignado_recebido) AS saldo_consignado_recebido, SUM(saldo_consignado_enviado) AS saldo_consignado_enviado,
+            ROUND(AVG(NULLIF(preco_capa, 0)), 2) AS preco_capa,
+            CASE WHEN SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END) > 0
+                THEN ROUND(SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel * custo_medio ELSE 0 END) / SUM(CASE WHEN saldo_disponivel > 0 THEN saldo_disponivel ELSE 0 END), 2)
+                ELSE ROUND(AVG(NULLIF(custo_medio, 0)), 2) END AS custo_medio,
+            ROUND(SUM(saldo_disponivel * custo_medio), 2) AS valor_estoque_custo,
+            ROUND(SUM(saldo_disponivel * preco_capa), 2) AS valor_estoque_capa,
+            CASE WHEN SUM(saldo_disponivel * preco_capa) > 0
+                THEN ROUND(((SUM(saldo_disponivel * preco_capa) - SUM(saldo_disponivel * custo_medio)) / SUM(saldo_disponivel * preco_capa)) * 100.0, 2)
+                ELSE 0.0 END AS margem_bruta_pct
+        FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(assunto, ''))) = '' THEN N'(SEM GÊNERO)' ELSE assunto END
+    )"""
+        tie = "F.assunto ASC"
     else:
         cte_final = """
     FinalSet AS (
@@ -535,7 +563,7 @@ def _compile_vendas(
     }
     shared_dim_fields = {
         "nro_nf", "cod_local", "local_estoque", "cod_cli", "cliente_nome",
-        "cliente_documento", "isbn", "titulo", "editora",
+        "cliente_documento", "isbn", "titulo", "editora", "assunto",
     }
     shared_dim_map = {k: f"U.{k}" for k in shared_dim_fields}
     post_fields = {
@@ -618,6 +646,7 @@ def _compile_vendas(
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(G.NOM_GENERO, ''), N'(SEM GÊNERO)'))) AS NVARCHAR(250)) AS assunto,
             CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_vendida,
             CAST(0.0 AS FLOAT) AS qtd_devolvida,
             CAST(ISNULL(NFI.VLR_BRUTO_ITEM, ISNULL(NFI.VLR_LIQUIDO_ITEM, 0)) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_bruto,
@@ -636,6 +665,7 @@ def _compile_vendas(
             ON LE.COD_EMPRESA = NF.COD_EMPRESA AND LE.COD_FILIAL = NF.COD_FILIAL AND LE.COD_LOCAL = COALESCE(PV.COD_LOCAL, PF.COD_LOCAL)
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO G WITH (NOLOCK) ON G.COD_GENERO = I.COD_GENERO
         LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NF.COD_CLI
         WHERE {' AND '.join(pre_parts)}
     """
@@ -651,6 +681,7 @@ def _compile_vendas(
         "LANCTOS_CRECEBER (NOLOCK)",
         "ITENS_ESTOQUE_GERAL (NOLOCK)",
         "EDITORA (NOLOCK)",
+        "TABELA_GENERO (NOLOCK)",
         "CLIENTES (NOLOCK)",
     ]
 
@@ -688,6 +719,7 @@ def _compile_vendas(
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(G.NOM_GENERO, ''), N'(SEM GÊNERO)'))) AS NVARCHAR(250)) AS assunto,
             CAST(0.0 AS FLOAT) AS qtd_vendida,
             CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_devolvida,
             CAST(0.0 AS FLOAT) AS valor_bruto,
@@ -706,6 +738,7 @@ def _compile_vendas(
             ON LE.COD_EMPRESA = NF.COD_EMPRESA AND LE.COD_FILIAL = NF.COD_FILIAL AND LE.COD_LOCAL = COALESCE(PV.COD_LOCAL, PF.COD_LOCAL)
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO G WITH (NOLOCK) ON G.COD_GENERO = I.COD_GENERO
         LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NF.COD_CLI
         WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
           AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
@@ -736,6 +769,7 @@ def _compile_vendas(
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(400)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(ED.NOM_FANTASIA, ISNULL(ED.NOM_EDITORA, N'(SEM EDITORA)')))) AS NVARCHAR(250)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(G.NOM_GENERO, ''), N'(SEM GÊNERO)'))) AS NVARCHAR(250)) AS assunto,
             CAST(0.0 AS FLOAT) AS qtd_vendida,
             CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT) AS qtd_devolvida,
             CAST(0.0 AS FLOAT) AS valor_bruto,
@@ -752,6 +786,7 @@ def _compile_vendas(
             ON LE.COD_EMPRESA = NE.COD_EMPRESA AND LE.COD_FILIAL = NE.COD_FILIAL AND LE.COD_LOCAL = COALESCE(NE.COD_LOCAL, PF.COD_LOCAL)
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = INF.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO G WITH (NOLOCK) ON G.COD_GENERO = I.COD_GENERO
         LEFT JOIN CLIENTES C WITH (NOLOCK) ON C.COD_CLI = NE.COD_CLI
         WHERE NE.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
           AND NE.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
@@ -781,7 +816,7 @@ def _compile_vendas(
         SELECT
             data_emissao, nro_nf, identificador_fiscal, operacao_fiscal, parametro_fiscal, gerou_financeiro,
             cfop, filial_nome, cod_local, local_estoque, cod_cli, cliente_nome, cliente_documento,
-            isbn, titulo, editora,
+            isbn, titulo, editora, assunto,
             CASE WHEN cod_nf_venda IS NOT NULL THEN 1 ELSE 0 END AS qtd_nfs,
             1 AS qtd_skus,
             qtd_vendida,
@@ -801,7 +836,7 @@ def _compile_vendas(
         SELECT
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
-            MAX(isbn) AS isbn, MAX(titulo) AS titulo, MAX(editora) AS editora,
+            MAX(isbn) AS isbn, MAX(titulo) AS titulo, MAX(editora) AS editora, MAX(assunto) AS assunto,
             COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, 1 AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
             SUM(qtd_devolvida) AS qtd_devolvida,
@@ -822,6 +857,7 @@ def _compile_vendas(
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
             N'' AS isbn, N'' AS titulo,
             CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END AS editora,
+            N'' AS assunto,
             COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
             SUM(qtd_devolvida) AS qtd_devolvida,
@@ -834,6 +870,26 @@ def _compile_vendas(
         FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(editora, ''))) = '' THEN N'(SEM EDITORA)' ELSE editora END
     )"""
         tie = "F.editora ASC"
+    elif clean_spec.group_by == "GENERO":
+        cte_final = """
+    FinalSet AS (
+        SELECT
+            NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
+            N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
+            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            CASE WHEN RTRIM(LTRIM(ISNULL(assunto, ''))) = '' THEN N'(SEM GÊNERO)' ELSE assunto END AS assunto,
+            COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
+            SUM(qtd_vendida) AS qtd_vendida,
+            SUM(qtd_devolvida) AS qtd_devolvida,
+            CASE WHEN SUM(qtd_vendida) > 0 THEN ROUND(SUM(valor_liquido) / SUM(qtd_vendida), 2) ELSE 0.0 END AS preco_unitario,
+            ROUND(SUM(valor_bruto), 2) AS valor_bruto,
+            ROUND(SUM(valor_liquido), 2) AS valor_liquido,
+            ROUND(SUM(valor_devolvido), 2) AS valor_devolvido,
+            ROUND(SUM(valor_liquido) - SUM(valor_devolvido), 2) AS venda_liquida_real,
+            CASE WHEN SUM(valor_bruto) > 0 THEN ROUND(((SUM(valor_bruto) - SUM(valor_liquido)) / SUM(valor_bruto)) * 100.0, 2) ELSE 0.0 END AS desconto_pct
+        FROM BaseRows GROUP BY CASE WHEN RTRIM(LTRIM(ISNULL(assunto, ''))) = '' THEN N'(SEM GÊNERO)' ELSE assunto END
+    )"""
+        tie = "F.assunto ASC"
     elif clean_spec.group_by == "CLIENTE":
         cte_final = """
     FinalSet AS (
@@ -841,7 +897,7 @@ def _compile_vendas(
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque,
             cod_cli, MAX(cliente_nome) AS cliente_nome, MAX(cliente_documento) AS cliente_documento,
-            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            N'' AS isbn, N'' AS titulo, N'' AS editora, N'' AS assunto,
             COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
             SUM(qtd_devolvida) AS qtd_devolvida,
@@ -860,7 +916,7 @@ def _compile_vendas(
         SELECT
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, filial_nome, cod_local, local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
-            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            N'' AS isbn, N'' AS titulo, N'' AS editora, N'' AS assunto,
             COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
             SUM(qtd_devolvida) AS qtd_devolvida,
@@ -879,7 +935,7 @@ def _compile_vendas(
         SELECT
             NULL AS data_emissao, N'' AS nro_nf, identificador_fiscal, operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, N'Todas' AS filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
-            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            N'' AS isbn, N'' AS titulo, N'' AS editora, N'' AS assunto,
             COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
             SUM(qtd_devolvida) AS qtd_devolvida,
@@ -898,7 +954,7 @@ def _compile_vendas(
         SELECT
             NULL AS data_emissao, N'' AS nro_nf, N'' AS identificador_fiscal, N'' AS operacao_fiscal, N'' AS parametro_fiscal, N'' AS gerou_financeiro,
             N'' AS cfop, filial_nome, 0 AS cod_local, N'' AS local_estoque, 0 AS cod_cli, N'' AS cliente_nome, N'' AS cliente_documento,
-            N'' AS isbn, N'' AS titulo, N'' AS editora,
+            N'' AS isbn, N'' AS titulo, N'' AS editora, N'' AS assunto,
             COUNT(DISTINCT cod_nf_venda) AS qtd_nfs, COUNT(DISTINCT cod_item) AS qtd_skus,
             SUM(qtd_vendida) AS qtd_vendida,
             SUM(qtd_devolvida) AS qtd_devolvida,

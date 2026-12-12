@@ -236,12 +236,14 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             {"id": "NONE", "label": "Analítico por Item e Filial", "description": "1 linha por produto em cada filial selecionada."},
             {"id": "ITEM", "label": "Consolidado por Item", "description": "Soma os saldos das filiais selecionadas por produto."},
             {"id": "EDITORA", "label": "Resumo por Editora", "description": "Total de SKUs, unidades e valorização por editora."},
+            {"id": "GENERO", "label": "Resumo por Gênero / Assunto", "description": "Total de SKUs, unidades e valorização por gênero / categoria."},
             {"id": "FILIAL", "label": "Resumo por Filial", "description": "Comparativo consolidado entre filiais."},
         ],
         "default_columns_by_group": {
-            "NONE": ["isbn", "titulo", "editora", "filial_nome", "saldo_disponivel", "preco_capa", "custo_medio", "valor_estoque_custo"],
-            "ITEM": ["isbn", "titulo", "editora", "saldo_disponivel", "preco_capa", "custo_medio", "valor_estoque_custo"],
+            "NONE": ["isbn", "titulo", "editora", "assunto", "filial_nome", "saldo_disponivel", "preco_capa", "custo_medio", "valor_estoque_custo"],
+            "ITEM": ["isbn", "titulo", "editora", "assunto", "saldo_disponivel", "preco_capa", "custo_medio", "valor_estoque_custo"],
             "EDITORA": ["editora", "qtd_skus", "saldo_disponivel", "saldo_fisico", "valor_estoque_custo", "valor_estoque_capa", "margem_bruta_pct"],
+            "GENERO": ["assunto", "qtd_skus", "saldo_disponivel", "saldo_fisico", "valor_estoque_custo", "valor_estoque_capa", "margem_bruta_pct"],
             "FILIAL": ["filial_nome", "qtd_skus", "saldo_disponivel", "saldo_fisico", "valor_estoque_custo", "valor_estoque_capa"],
         },
         "fields": {
@@ -249,20 +251,20 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "isbn": _f("isbn", "ISBN / EAN", "Identificação", "code", ["NONE", "ITEM"], default_visible=True),
             "titulo": _f("titulo", "Título do Produto", "Identificação", "text", ["NONE", "ITEM"], default_visible=True),
             "editora": _f("editora", "Editora / Selo", "Classificação", "text", ["NONE", "ITEM", "EDITORA"], default_visible=True),
-            "assunto": _f("assunto", "Assunto / Gênero", "Classificação", "text", ["NONE", "ITEM"]),
+            "assunto": _f("assunto", "Gênero / Assunto", "Classificação", "text", ["NONE", "ITEM", "GENERO"], default_visible=True),
             "situacao": _f("situacao", "Situação", "Classificação", "text", ["NONE", "ITEM"], align="center"),
             "qtd_caixa": _f("qtd_caixa", "Qtd/Caixa", "Identificação", "integer", ["NONE", "ITEM"]),
             "filial_nome": _f("filial_nome", "Filial", "Filial", "text", ["NONE", "FILIAL"], filterable=False, default_visible=True),
-            "qtd_skus": _f("qtd_skus", "Qtd. SKUs", "Estoque", "integer", ["EDITORA", "FILIAL"], filterable=False),
-            "saldo_disponivel": _f("saldo_disponivel", "Saldo Disponível", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "FILIAL"], default_visible=True),
-            "saldo_fisico": _f("saldo_fisico", "Saldo Físico", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "FILIAL"]),
-            "saldo_consignado_recebido": _f("saldo_consignado_recebido", "Consig. Recebido (Ref.)", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "FILIAL"]),
-            "saldo_consignado_enviado": _f("saldo_consignado_enviado", "Consig. Enviado (Ref.)", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "FILIAL"]),
-            "preco_capa": _f("preco_capa", "Preço de Capa", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "FILIAL"], default_visible=True),
-            "custo_medio": _f("custo_medio", "Custo Médio", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "FILIAL"], default_visible=True),
-            "valor_estoque_custo": _f("valor_estoque_custo", "Valor Estoque (Custo)", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "FILIAL"], default_visible=True),
-            "valor_estoque_capa": _f("valor_estoque_capa", "Valor Estoque (Capa)", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "FILIAL"]),
-            "margem_bruta_pct": _f("margem_bruta_pct", "Margem Bruta %", "Preços & Custos", "percent", ["NONE", "ITEM", "EDITORA", "FILIAL"]),
+            "qtd_skus": _f("qtd_skus", "Qtd. SKUs", "Estoque", "integer", ["EDITORA", "GENERO", "FILIAL"], filterable=False),
+            "saldo_disponivel": _f("saldo_disponivel", "Saldo Disponível", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"], default_visible=True),
+            "saldo_fisico": _f("saldo_fisico", "Saldo Físico", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"]),
+            "saldo_consignado_recebido": _f("saldo_consignado_recebido", "Consig. Recebido (Ref.)", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"]),
+            "saldo_consignado_enviado": _f("saldo_consignado_enviado", "Consig. Enviado (Ref.)", "Estoque", "integer", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"]),
+            "preco_capa": _f("preco_capa", "Preço de Capa", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"], default_visible=True),
+            "custo_medio": _f("custo_medio", "Custo Médio", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"], default_visible=True),
+            "valor_estoque_custo": _f("valor_estoque_custo", "Valor Estoque (Custo)", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"], default_visible=True),
+            "valor_estoque_capa": _f("valor_estoque_capa", "Valor Estoque (Capa)", "Preços & Custos", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"]),
+            "margem_bruta_pct": _f("margem_bruta_pct", "Margem Bruta %", "Preços & Custos", "percent", ["NONE", "ITEM", "EDITORA", "GENERO", "FILIAL"]),
         },
     },
 
@@ -291,6 +293,7 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "group_modes": [
             {"id": "ITEM", "label": "Ranking por Produto (ISBN)", "description": "Consolida unidades vendidas, devoluções (NF emitida + recebida) e venda líquida real por título."},
             {"id": "EDITORA", "label": "Vendas por Editora", "description": "Total vendido, devoluções e faturamento líquido real por editora."},
+            {"id": "GENERO", "label": "Vendas por Gênero / Assunto", "description": "Total vendido, devoluções e faturamento líquido real por gênero / categoria."},
             {"id": "CLIENTE", "label": "Vendas por Cliente", "description": "Ranking de clientes por faturamento, devoluções e venda líquida real."},
             {"id": "LOCAL_ESTOQUE", "label": "Vendas por Local de Estoque", "description": "Consolida vendas e devoluções por Local de Estoque (Pedido de Venda / NF Entrada)."},
             {"id": "OPERACAO", "label": "Resumo por Operação Fiscal", "description": "Separa Venda Normal, Acerto de Consignação e Devoluções (Emitidas × Recebidas)."},
@@ -298,9 +301,10 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             {"id": "NONE", "label": "Analítico por NF e Item", "description": "Detalhamento completo nota a nota e item a item (vendas e devoluções)."},
         ],
         "default_columns_by_group": {
-            "NONE": ["data_emissao", "nro_nf", "operacao_fiscal", "gerou_financeiro", "filial_nome", "local_estoque", "cliente_nome", "isbn", "titulo", "editora", "qtd_vendida", "valor_liquido", "qtd_devolvida", "valor_devolvido", "venda_liquida_real"],
-            "ITEM": ["isbn", "titulo", "editora", "qtd_vendida", "qtd_devolvida", "qtd_nfs", "valor_liquido", "valor_devolvido", "venda_liquida_real"],
+            "NONE": ["data_emissao", "nro_nf", "operacao_fiscal", "gerou_financeiro", "filial_nome", "local_estoque", "cliente_nome", "isbn", "titulo", "editora", "assunto", "qtd_vendida", "valor_liquido", "qtd_devolvida", "valor_devolvido", "venda_liquida_real"],
+            "ITEM": ["isbn", "titulo", "editora", "assunto", "qtd_vendida", "qtd_devolvida", "qtd_nfs", "valor_liquido", "valor_devolvido", "venda_liquida_real"],
             "EDITORA": ["editora", "qtd_skus", "qtd_vendida", "qtd_devolvida", "valor_liquido", "valor_devolvido", "venda_liquida_real", "desconto_pct"],
+            "GENERO": ["assunto", "qtd_skus", "qtd_vendida", "qtd_devolvida", "valor_liquido", "valor_devolvido", "venda_liquida_real", "desconto_pct"],
             "CLIENTE": ["cliente_nome", "cliente_documento", "qtd_nfs", "qtd_vendida", "qtd_devolvida", "valor_liquido", "valor_devolvido", "venda_liquida_real"],
             "LOCAL_ESTOQUE": ["filial_nome", "cod_local", "local_estoque", "qtd_nfs", "qtd_vendida", "qtd_devolvida", "valor_liquido", "valor_devolvido", "venda_liquida_real"],
             "OPERACAO": ["identificador_fiscal", "operacao_fiscal", "qtd_nfs", "qtd_skus", "qtd_vendida", "qtd_devolvida", "valor_liquido", "valor_devolvido", "venda_liquida_real"],
@@ -348,16 +352,17 @@ DATASETS: Dict[str, Dict[str, Any]] = {
             "isbn": _f("isbn", "ISBN / EAN", "Produto", "code", ["NONE", "ITEM"], default_visible=True),
             "titulo": _f("titulo", "Título do Produto", "Produto", "text", ["NONE", "ITEM"], default_visible=True),
             "editora": _f("editora", "Editora / Selo", "Produto", "text", ["NONE", "ITEM", "EDITORA"], default_visible=True),
-            "qtd_nfs": _f("qtd_nfs", "Qtd. NFs", "Métricas", "integer", ["ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], filterable=False),
-            "qtd_skus": _f("qtd_skus", "Qtd. Títulos", "Métricas", "integer", ["EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], filterable=False),
-            "qtd_vendida": _f("qtd_vendida", "Qtd. Vendida", "Métricas", "integer", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
-            "qtd_devolvida": _f("qtd_devolvida", "Qtd. Devolvida", "Devoluções", "integer", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
-            "preco_unitario": _f("preco_unitario", "Preço Médio Líq.", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
-            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
-            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
-            "valor_devolvido": _f("valor_devolvido", "Devoluções (R$)", "Devoluções", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
-            "venda_liquida_real": _f("venda_liquida_real", "Venda Líq. Real", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
-            "desconto_pct": _f("desconto_pct", "Desconto Médio %", "Métricas", "percent", ["NONE", "ITEM", "EDITORA", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
+            "assunto": _f("assunto", "Gênero / Assunto", "Produto", "text", ["NONE", "ITEM", "GENERO"], default_visible=True),
+            "qtd_nfs": _f("qtd_nfs", "Qtd. NFs", "Métricas", "integer", ["ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], filterable=False),
+            "qtd_skus": _f("qtd_skus", "Qtd. Títulos", "Métricas", "integer", ["EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], filterable=False),
+            "qtd_vendida": _f("qtd_vendida", "Qtd. Vendida", "Métricas", "integer", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "qtd_devolvida": _f("qtd_devolvida", "Qtd. Devolvida", "Devoluções", "integer", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "preco_unitario": _f("preco_unitario", "Preço Médio Líq.", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
+            "valor_bruto": _f("valor_bruto", "Valor Bruto", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
+            "valor_liquido": _f("valor_liquido", "Valor Líquido", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "valor_devolvido": _f("valor_devolvido", "Devoluções (R$)", "Devoluções", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "venda_liquida_real": _f("venda_liquida_real", "Venda Líq. Real", "Métricas", "currency", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"], default_visible=True),
+            "desconto_pct": _f("desconto_pct", "Desconto Médio %", "Métricas", "percent", ["NONE", "ITEM", "EDITORA", "GENERO", "CLIENTE", "LOCAL_ESTOQUE", "OPERACAO", "FILIAL"]),
         },
     },
 
@@ -1401,6 +1406,11 @@ def _parse_local_report_intent(
             spec.group_by = "EDITORA"
             spec.columns = list(ds_meta["default_columns_by_group"]["EDITORA"])
             steps.append("grouping")
+        elif any(k in txt for k in ("por genero", "por assunto", "por categoria", "resumo genero", "agrupado por genero")):
+            spec.group_by = "GENERO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["GENERO"])
+            steps.append("grouping")
+            notes.append("agrupado por Gênero")
         elif any(k in txt for k in ("por filial", "comparar filiais", "comparativo filial")):
             spec.group_by = "FILIAL"
             spec.columns = list(ds_meta["default_columns_by_group"]["FILIAL"])
@@ -1448,11 +1458,20 @@ def _parse_local_report_intent(
 
         m_ed = re.search(r"(?:da\s+|de\s+)?editora\s+([a-z0-9\s&\-\.]{2,40})", txt)
         if m_ed:
-            raw_ed = re.split(r"\b(?:com|da filial|na filial|filial|onde|que|saldo|preco|custo)\b", m_ed.group(1).strip())[0].strip()
+            raw_ed = re.split(r"\b(?:com|da filial|na filial|filial|onde|que|saldo|preco|custo|do genero|genero|assunto|ordenado|por)\b", m_ed.group(1).strip())[0].strip()
             if raw_ed and raw_ed not in ("s", "todas", "especifica"):
                 spec.filters = [f for f in spec.filters if f.field != "editora"]
                 spec.filters.append(ReportFilter(field="editora", operator="contains", value=raw_ed.upper()))
                 steps.append("publisher_scope")
+
+        m_gen = re.search(r"(?:do\s+|de\s+|no\s+)?(?:genero|assunto)\s+([a-z0-9\s&\-\.]{2,40})", txt)
+        if m_gen:
+            raw_g = re.split(r"\b(?:com|da filial|na filial|filial|da editora|editora|onde|que|saldo|preco|custo|ordenado|por)\b", m_gen.group(1).strip())[0].strip()
+            if raw_g and raw_g not in ("s", "todos", "especifico"):
+                spec.filters = [f for f in spec.filters if f.field != "assunto"]
+                spec.filters.append(ReportFilter(field="assunto", operator="contains", value=raw_g.upper()))
+                steps.append("genre_scope")
+                notes.append(f"gênero '{raw_g.upper()}'")
 
     elif spec.dataset_id == "vendas_faturamento":
         if any(k in txt for k in ("por editora", "editoras")):
@@ -1460,6 +1479,11 @@ def _parse_local_report_intent(
             spec.columns = list(ds_meta["default_columns_by_group"]["EDITORA"])
             steps.append("grouping")
             notes.append("agrupado por Editora")
+        elif any(k in txt for k in ("por genero", "por assunto", "por categoria", "generos")):
+            spec.group_by = "GENERO"
+            spec.columns = list(ds_meta["default_columns_by_group"]["GENERO"])
+            steps.append("grouping")
+            notes.append("agrupado por Gênero")
         elif any(k in txt for k in ("por cliente", "clientes")):
             spec.group_by = "CLIENTE"
             spec.columns = list(ds_meta["default_columns_by_group"]["CLIENTE"])
@@ -1546,6 +1570,15 @@ def _parse_local_report_intent(
             spec.filters = [f for f in spec.filters if f.field != "isbn"]
             spec.filters.append(ReportFilter(field="isbn", operator="eq", value=m_isbn_v.group(1)))
             notes.append(f"ISBN {m_isbn_v.group(1)}")
+
+        m_gen_v = re.search(r"(?:do\s+|de\s+|no\s+)?(?:genero|assunto)\s+([a-z0-9\s&\-\.]{2,40})", txt)
+        if m_gen_v:
+            raw_gv = re.split(r"\b(?:por|agrupado|ordenado|com|da filial|na filial|filial|da editora|editora|do cliente|cliente|onde|que|no mes|mes|em|de 20|entre)\b", m_gen_v.group(1).strip())[0].strip()
+            if raw_gv and raw_gv not in ("s", "todos", "especifico"):
+                spec.filters = [f for f in spec.filters if f.field != "assunto"]
+                spec.filters.append(ReportFilter(field="assunto", operator="contains", value=raw_gv.upper()))
+                steps.append("genre_scope")
+                notes.append(f"gênero '{raw_gv.upper()}'")
 
         # Filtro explícito por Local de Estoque (código ou nome) em Vendas
         m_loc_num = re.search(r"\b(?:cod_local|local\s+de\s+estoque|local)\s*(?:n[oº°]?\.?\s*)?(\d{1,5})\b", txt)
@@ -1881,6 +1914,59 @@ def _parse_local_report_intent(
             steps.append("cashflow_origin")
             notes.append("somente Manuais")
 
+    # Detecção natural de ordenação (por quantidade, por valor, devoluções, alfabética)
+    if any(k in txt for k in ("ordenar por quantidade", "ordenado por quantidade", "por quantidade", "maior quantidade", "mais vendidos em quantidade")):
+        if spec.dataset_id == "vendas_faturamento":
+            spec.sort_by, spec.sort_dir = "qtd_vendida", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Quantidade Vendida")
+        elif spec.dataset_id == "estoque_produtos":
+            spec.sort_by, spec.sort_dir = "saldo_disponivel", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Quantidade em Estoque")
+        elif spec.dataset_id == "notas_fiscais":
+            spec.sort_by, spec.sort_dir = "qtd_exemplares", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Quantidade de Exemplares")
+    elif any(k in txt for k in ("ordenar por devoluc", "ordenado por devoluc", "mais devoluc")):
+        if spec.dataset_id == "vendas_faturamento":
+            spec.sort_by, spec.sort_dir = "valor_devolvido", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Devoluções")
+    elif any(k in txt for k in ("ordenar por valor", "ordenado por valor", "maior valor", "por faturamento", "maior faturamento")):
+        if spec.dataset_id == "vendas_faturamento":
+            spec.sort_by, spec.sort_dir = "venda_liquida_real", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Valor (Venda Líq. Real)")
+        elif spec.dataset_id == "estoque_produtos":
+            spec.sort_by, spec.sort_dir = "valor_estoque_custo", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Valor em Estoque (Custo)")
+        elif spec.dataset_id == "notas_fiscais":
+            spec.sort_by, spec.sort_dir = "valor_liquido", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Valor Líquido")
+        elif spec.dataset_id in ("financeiro_receber", "financeiro_pagar"):
+            spec.sort_by, spec.sort_dir = "saldo_aberto", "DESC"
+            steps.append("sorting")
+            notes.append("ordenado por Saldo em Aberto")
+    elif any(k in txt for k in ("ordem alfabetica", "ordenar por nome", "ordenado por nome", "de a a z")):
+        alpha_map = {
+            ("estoque_produtos", "EDITORA"): "editora",
+            ("estoque_produtos", "GENERO"): "assunto",
+            ("estoque_produtos", "FILIAL"): "filial_nome",
+            ("vendas_faturamento", "EDITORA"): "editora",
+            ("vendas_faturamento", "GENERO"): "assunto",
+            ("vendas_faturamento", "CLIENTE"): "cliente_nome",
+            ("vendas_faturamento", "LOCAL_ESTOQUE"): "local_estoque",
+            ("vendas_faturamento", "OPERACAO"): "operacao_fiscal",
+            ("vendas_faturamento", "FILIAL"): "filial_nome",
+        }
+        alpha_col = alpha_map.get((spec.dataset_id, spec.group_by), "titulo" if spec.dataset_id in ("estoque_produtos", "vendas_faturamento") else ds_meta["default_sort_by"])
+        spec.sort_by, spec.sort_dir = alpha_col, "ASC"
+        steps.append("sorting")
+        notes.append("em ordem alfabética (A → Z)")
+
     steps_unique = list(dict.fromkeys(steps))
     spec = spec.sanitize()
     summary = f"Preparei seu relatório de {', '.join(notes)}."
@@ -1946,6 +2032,7 @@ def build_next_guided_question(
             opts = [
                 {"id": "grouping:NONE", "label": "Analítico por Item e Filial", "step": "grouping", "value": "NONE"},
                 {"id": "grouping:EDITORA", "label": "Resumo por Editora", "step": "grouping", "value": "EDITORA"},
+                {"id": "grouping:GENERO", "label": "Resumo por Gênero / Assunto", "step": "grouping", "value": "GENERO"},
             ]
             if len(branches) > 1 and (not spec.branch_ids or len(spec.branch_ids) > 1):
                 opts.insert(1, {"id": "grouping:ITEM", "label": "Consolidado por Item (soma filiais)", "step": "grouping", "value": "ITEM"})
@@ -1958,7 +2045,7 @@ def build_next_guided_question(
                 },
                 False,
             )
-        if "publisher_scope" not in answered_steps and not any(f.field == "editora" for f in spec.filters) and spec.group_by != "FILIAL":
+        if "publisher_scope" not in answered_steps and not any(f.field == "editora" for f in spec.filters) and spec.group_by not in ("FILIAL", "GENERO"):
             return (
                 {
                     "step": "publisher_scope",
@@ -1966,6 +2053,17 @@ def build_next_guided_question(
                     "allow_text_input": True,
                     "text_placeholder": "Digite o nome da editora (ex.: Companhia das Letras)...",
                     "options": [{"id": "publisher_scope:ALL", "label": "Todas as editoras", "step": "publisher_scope", "value": "ALL"}],
+                },
+                False,
+            )
+        if "genre_scope" not in answered_steps and not any(f.field == "assunto" for f in spec.filters) and spec.group_by != "FILIAL":
+            return (
+                {
+                    "step": "genre_scope",
+                    "question": "Deseja trazer todos os gêneros ou filtrar por um Gênero / Assunto específico?",
+                    "allow_text_input": True,
+                    "text_placeholder": "Digite o gênero (ex.: Infantil, Literatura, Arte)...",
+                    "options": [{"id": "genre_scope:ALL", "label": "Todos os gêneros", "step": "genre_scope", "value": "ALL"}],
                 },
                 False,
             )
@@ -2013,12 +2111,24 @@ def build_next_guided_question(
                     "options": [
                         {"id": "grouping:ITEM", "label": "Por Produto (Ranking ISBN)", "step": "grouping", "value": "ITEM"},
                         {"id": "grouping:EDITORA", "label": "Por Editora", "step": "grouping", "value": "EDITORA"},
+                        {"id": "grouping:GENERO", "label": "Por Gênero / Assunto", "step": "grouping", "value": "GENERO"},
                         {"id": "grouping:CLIENTE", "label": "Por Cliente", "step": "grouping", "value": "CLIENTE"},
                         {"id": "grouping:LOCAL_ESTOQUE", "label": "Por Local de Estoque", "step": "grouping", "value": "LOCAL_ESTOQUE"},
                         {"id": "grouping:OPERACAO", "label": "Por Operação Fiscal (Venda x Acerto x Remessa)", "step": "grouping", "value": "OPERACAO"},
                         {"id": "grouping:FILIAL", "label": "Por Filial", "step": "grouping", "value": "FILIAL"},
                         {"id": "grouping:NONE", "label": "Analítico (Nota a Nota / Item)", "step": "grouping", "value": "NONE"},
                     ],
+                },
+                False,
+            )
+        if "genre_scope" not in answered_steps and not any(f.field == "assunto" for f in spec.filters) and spec.group_by not in ("FILIAL", "OPERACAO"):
+            return (
+                {
+                    "step": "genre_scope",
+                    "question": "Deseja trazer todos os gêneros ou filtrar por um Gênero / Assunto específico?",
+                    "allow_text_input": True,
+                    "text_placeholder": "Digite o gênero (ex.: Infantil, Literatura, Arte)...",
+                    "options": [{"id": "genre_scope:ALL", "label": "Todos os gêneros", "step": "genre_scope", "value": "ALL"}],
                 },
                 False,
             )
@@ -2242,7 +2352,108 @@ def build_next_guided_question(
                 False,
             )
 
+    # Etapa final antes de executar: escolha da ordenação (Quantidade, Valor, Alfabética, etc.)
+    if "sorting" not in answered_steps:
+        sort_q = _build_sorting_question(spec)
+        if sort_q is not None:
+            return sort_q, False
+
     return None, True
+
+
+def _build_sorting_question(spec: ReportSpec) -> Optional[Dict[str, Any]]:
+    ds = get_dataset_meta(spec.dataset_id)
+    fields = ds["fields"]
+    g = spec.group_by
+    raw_opts: List[Tuple[str, str, str, Optional[str]]] = []
+
+    if spec.dataset_id == "estoque_produtos":
+        alpha_col = {"EDITORA": "editora", "GENERO": "assunto", "FILIAL": "filial_nome"}.get(g, "titulo")
+        raw_opts = [
+            ("saldo_disponivel", "DESC", "Maior Quantidade (Saldo Disponível)", "Recomendado"),
+            ("valor_estoque_custo", "DESC", "Maior Valor em Estoque (Custo R$)", None),
+            ("valor_estoque_capa", "DESC", "Maior Valor em Estoque (Capa R$)", None),
+            ("preco_capa", "DESC", "Maior Preço de Capa (R$)", None),
+            (alpha_col, "ASC", "Ordem Alfabética (A → Z)", None),
+        ]
+    elif spec.dataset_id == "vendas_faturamento":
+        alpha_col = {
+            "EDITORA": "editora",
+            "GENERO": "assunto",
+            "CLIENTE": "cliente_nome",
+            "LOCAL_ESTOQUE": "local_estoque",
+            "OPERACAO": "operacao_fiscal",
+            "FILIAL": "filial_nome",
+        }.get(g, "titulo")
+        raw_opts = [
+            ("venda_liquida_real", "DESC", "Maior Valor (Venda Líq. Real R$)", "Recomendado"),
+            ("qtd_vendida", "DESC", "Maior Quantidade Vendida (Unidades)", None),
+            ("valor_liquido", "DESC", "Maior Valor Líquido Faturado (R$)", None),
+            ("valor_bruto", "DESC", "Maior Valor Bruto (R$)", None),
+            ("valor_devolvido", "DESC", "Mais Devoluções (R$)", None),
+            (alpha_col, "ASC", "Ordem Alfabética (A → Z)", None),
+        ]
+    elif spec.dataset_id == "notas_fiscais":
+        raw_opts = [
+            ("data_emissao", "DESC", "Mais Recentes (Data Emissão)", "Recomendado"),
+            ("valor_liquido", "DESC", "Maior Valor Líquido (R$)", None),
+            ("qtd_exemplares", "DESC", "Maior Quantidade de Exemplares", None),
+            ("volume_nf", "DESC", "Maior Volume (Qtd. Volumes)", None),
+        ]
+    elif spec.dataset_id in ("financeiro_receber", "financeiro_pagar"):
+        raw_opts = [
+            ("saldo_aberto", "DESC", "Maior Saldo em Aberto (R$)", "Recomendado"),
+            ("valor_vencido", "DESC", "Maior Valor Vencido (R$)", None),
+            ("valor_pago", "DESC", "Maior Valor Pago (R$)", None),
+            ("qtd_titulos", "DESC", "Maior Quantidade de Títulos", None),
+            ("data_vencimento", "ASC", "Vencimento Mais Antigo", None),
+        ]
+    elif spec.dataset_id == "fluxo_caixa":
+        raw_opts = [
+            ("data_referencia", "ASC", "Ordem Cronológica (Dia a Dia)", "Recomendado"),
+            ("competencia", "ASC", "Ordem Cronológica (Mês a Mês)", "Recomendado"),
+            ("saldo_liquido", "DESC", "Maior Saldo Líquido (R$)", None),
+            ("valor_a_receber", "DESC", "Maior Valor a Receber (R$)", None),
+            ("valor_a_pagar", "DESC", "Maior Valor a Pagar (R$)", None),
+        ]
+    elif spec.dataset_id == "fornecedores_cadastro":
+        raw_opts = [
+            ("qtd_fornecedores", "DESC", "Maior Quantidade de Fornecedores", "Recomendado"),
+            ("razao_social", "ASC", "Ordem Alfabética (A → Z)", "Recomendado"),
+            ("qtd_editoras", "DESC", "Mais Editoras Vinculadas", None),
+            ("faturamento_minimo", "DESC", "Maior Faturamento Mínimo (R$)", None),
+        ]
+    elif spec.dataset_id == "clientes_cnpj":
+        raw_opts = [
+            ("qtd_cadastros", "DESC", "Maior Quantidade de Cadastros", "Recomendado"),
+            ("razao_social", "ASC", "Ordem Alfabética (A → Z)", "Recomendado"),
+            ("filial_nome", "ASC", "Ordem Alfabética por Filial", "Recomendado"),
+        ]
+
+    options: List[Dict[str, Any]] = []
+    for col_key, direction, label, badge in raw_opts:
+        meta = fields.get(col_key)
+        if not meta or not meta.get("sortable") or g not in meta.get("modes", []):
+            continue
+        opt: Dict[str, Any] = {
+            "id": f"sorting:{col_key}:{direction}",
+            "label": label,
+            "step": "sorting",
+            "value": f"{col_key}:{direction}",
+        }
+        if badge:
+            opt["badge"] = badge
+        options.append(opt)
+
+    if len(options) <= 1:
+        return None
+
+    return {
+        "step": "sorting",
+        "question": "Antes de gerar o relatório, como deseja ordenar os resultados?",
+        "helper": "Você pode ordenar por quantidade, por valores (R$) ou em ordem alfabética — e alterar depois clicando no cabeçalho da coluna.",
+        "options": options,
+    }
 
 
 def apply_quick_answer(
@@ -2373,6 +2584,38 @@ def apply_quick_answer(
             new_spec.filters = [f for f in new_spec.filters if f.field != "editora"]
             new_spec.filters.append(ReportFilter(field="editora", operator="contains", value=ed_val))
             ack = f"Filtro de editora aplicado: '{ed_val}'."
+
+    elif step == "genre_scope":
+        if value == "ALL" or not str(value or "").strip():
+            new_spec.filters = [f for f in new_spec.filters if f.field != "assunto"]
+            ack = "Certo! Considerando todos os gêneros / assuntos."
+        else:
+            gen_val = str(value).strip().upper()
+            new_spec.filters = [f for f in new_spec.filters if f.field != "assunto"]
+            new_spec.filters.append(ReportFilter(field="assunto", operator="contains", value=gen_val))
+            ack = f"Filtro de gênero / assunto aplicado: '{gen_val}'."
+
+    elif step == "sorting":
+        sort_col = ""
+        sort_dir = "DESC"
+        if isinstance(value, dict):
+            sort_col = str(value.get("sort_by") or "").strip()
+            sort_dir = "ASC" if str(value.get("sort_dir") or "").upper() == "ASC" else "DESC"
+        elif isinstance(value, str) and ":" in value:
+            parts = value.split(":", 1)
+            sort_col = parts[0].strip()
+            sort_dir = "ASC" if parts[1].strip().upper() == "ASC" else "DESC"
+        else:
+            sort_col = str(value or "").strip()
+
+        fmeta = ds_meta["fields"].get(sort_col)
+        if fmeta and fmeta.get("sortable") and new_spec.group_by in fmeta.get("modes", []):
+            new_spec.sort_by = sort_col
+            new_spec.sort_dir = sort_dir
+            dir_lbl = "Crescente (A → Z / Menor → Maior)" if sort_dir == "ASC" else "Decrescente (Maior → Menor)"
+            ack = f"Ordenação definida: {fmeta['label']} — {dir_lbl}."
+        else:
+            ack = "Ordenação padrão mantida."
 
     elif step == "fiscal_scope":
         new_spec.filters = [

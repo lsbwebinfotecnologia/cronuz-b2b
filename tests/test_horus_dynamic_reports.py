@@ -472,6 +472,73 @@ def test_vendas_devolucoes_nf_mestre_e_nf_entrada():
     assert vkpis[3]["value"] == 58000.0 and vkpis[3]["type"] == "currency" and vkpis[3]["sub_type"] == "percent"
 
 
+def test_branches_cte_deduplicates_company_filial_and_helpers():
+    from app.api.horus_logistics import _format_cnpj_br, _norm_horus_code
+    from app.core.horus_report_compilers import _build_branches_cte
+
+    assert _norm_horus_code("01") == "1"
+    assert _norm_horus_code(" 09 ") == "9"
+    assert _format_cnpj_br("41778264000310") == "41.778.264/0003-10"
+
+    dup_branches = [
+        {"id": 4, "nome": "Matarazzo", "cnpj": "41778264000662", "cod_empresa": 1, "cod_filial": 9, "locais": [165]},
+        {"id": 14, "nome": "Country Duplicada", "cnpj": "41778264000310", "cod_empresa": 1, "cod_filial": 9, "locais": [9]},
+        {"id": 3, "nome": "Pompeia", "cnpj": "41778264000581", "cod_empresa": 1, "cod_filial": 8, "locais": [162]},
+    ]
+    cte_no_loc, _, _ = _build_branches_cte(dup_branches, include_locals=False)
+    assert cte_no_loc.count("1 AS cod_empresa, 9 AS cod_filial") == 1, "Par (1, 9) deve ser deduplicado quando include_locals=False"
+    assert "1 AS cod_empresa, 8 AS cod_filial" in cte_no_loc
+
+
+def test_genero_and_guided_sorting_vendas_estoque():
+    base = make_default_spec_for_dataset("estoque_produtos")
+
+    # 1. Estoque por Gênero + ordenação por valor
+    e_gen, e_steps, _ = _parse_local_report_intent("estoque por genero ordenado por valor", base, SAMPLE_BRANCHES, [])
+    assert e_gen.dataset_id == "estoque_produtos"
+    assert e_gen.group_by == "GENERO"
+    assert e_gen.sort_by == "valor_estoque_custo" and e_gen.sort_dir == "DESC"
+    assert "sorting" in e_steps
+    comp_eg = compile_report_sql(e_gen, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "TABELA_GENERO" in comp_eg["data_sql"]
+    assert "F.valor_estoque_custo DESC" in comp_eg["data_sql"]
+    assert comp_eg["data_sql"].count("%s") == len(comp_eg["params"])
+
+    # 2. Vendas por Gênero + ordenação por quantidade + filtro de gênero
+    v_gen, v_steps, _ = _parse_local_report_intent("vendas do genero infantil por genero ordenado por quantidade em novembro de 2026", base, SAMPLE_BRANCHES, [])
+    assert v_gen.dataset_id == "vendas_faturamento"
+    assert v_gen.group_by == "GENERO"
+    assert v_gen.sort_by == "qtd_vendida" and v_gen.sort_dir == "DESC"
+    assert any(f.field == "assunto" and f.value == "INFANTIL" for f in v_gen.filters)
+    assert "genre_scope" in v_steps and "sorting" in v_steps
+    comp_vg = compile_report_sql(v_gen, SAMPLE_BRANCHES, legacy_pagination=False)
+    assert "TABELA_GENERO" in comp_vg["data_sql"]
+    assert "F.qtd_vendida DESC" in comp_vg["data_sql"]
+    assert comp_vg["data_sql"].count("%s") == len(comp_vg["params"])
+    _ = comp_vg["data_sql"] % tuple(["'x'"] * len(comp_vg["params"]))
+
+    # 3. Fluxo guiado pergunta genre_scope e depois sorting antes de liberar Execução
+    v_base = make_default_spec_for_dataset("vendas_faturamento")
+    q_gen, r1 = build_next_guided_question(v_base, [SAMPLE_BRANCHES[0]], ["date_range", "fiscal_scope", "grouping"], is_master=False)
+    assert not r1 and q_gen is not None and q_gen["step"] == "genre_scope"
+
+    v_after_gen, st_after_gen, ack_g = apply_quick_answer(v_base, ["date_range", "fiscal_scope", "grouping"], "genre_scope", "ARTE")
+    assert any(f.field == "assunto" and f.value == "ARTE" for f in v_after_gen.filters)
+    assert "ARTE" in ack_g
+
+    q_sort, r2 = build_next_guided_question(v_after_gen, [SAMPLE_BRANCHES[0]], st_after_gen, is_master=False)
+    assert not r2 and q_sort is not None and q_sort["step"] == "sorting"
+    assert any(opt["value"] == "qtd_vendida:DESC" for opt in q_sort["options"])
+    assert any(opt["value"] == "venda_liquida_real:DESC" for opt in q_sort["options"])
+
+    v_after_sort, st_after_sort, ack_s = apply_quick_answer(v_after_gen, st_after_gen, "sorting", "qtd_vendida:DESC")
+    assert v_after_sort.sort_by == "qtd_vendida" and v_after_sort.sort_dir == "DESC"
+    assert "Ordenação definida" in ack_s
+
+    q_done, r3 = build_next_guided_question(v_after_sort, [SAMPLE_BRANCHES[0]], st_after_sort, is_master=False)
+    assert r3 is True and q_done is None
+
+
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()
     test_order_by_never_repeats_columns()
@@ -480,5 +547,7 @@ if __name__ == "__main__":
     test_parametros_fiscais_vendas_and_notas_fiscais()
     test_financeiro_classifications_and_fluxo_caixa()
     test_vendas_devolucoes_nf_mestre_e_nf_entrada()
+    test_branches_cte_deduplicates_company_filial_and_helpers()
+    test_genero_and_guided_sorting_vendas_estoque()
     test_seller_guided_question_hides_technical_branch_codes()
     print("ALL HORUS DYNAMIC REPORTS V4 TESTS PASSED OK!")

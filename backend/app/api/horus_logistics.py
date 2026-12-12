@@ -21,12 +21,162 @@ from app.schemas.order_conference import (
     OrderConferenceVolumeResponse
 )
 from app.integrators.horus_logistics import HorusLogisticsClient
+from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
 
 router = APIRouter()
+
+
+def _norm_horus_code(val: Optional[str]) -> str:
+    s = str(val or "").strip()
+    if s.isdigit():
+        return str(int(s))
+    return s
+
+
+def _format_cnpj_br(raw: Optional[str]) -> str:
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if len(digits) == 14:
+        return f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
+    return str(raw or "").strip()
+
+
+def _assert_unique_active_branch(
+    db: Session,
+    company_id: int,
+    cod_empresa: str,
+    cod_filial: str,
+    exclude_branch_id: Optional[int] = None,
+) -> None:
+    target_emp = _norm_horus_code(cod_empresa)
+    target_fil = _norm_horus_code(cod_filial)
+    if not target_emp or not target_fil:
+        return
+    q = db.query(SellerBranch).filter(
+        SellerBranch.company_id == company_id,
+        SellerBranch.active == True,
+    )
+    if exclude_branch_id is not None:
+        q = q.filter(SellerBranch.id != exclude_branch_id)
+    for existing in q.all():
+        if (
+            _norm_horus_code(existing.cod_empresa) == target_emp
+            and _norm_horus_code(existing.cod_filial) == target_fil
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Já existe uma filial ativa cadastrada para Empresa {target_emp} / Filial {target_fil} "
+                    f"({existing.nome}). Edite a filial existente em vez de duplicar."
+                ),
+            )
+
 
 # ==============================================================================
 # SELLER BRANCH CRUD ENDPOINTS
 # ==============================================================================
+
+@router.get("/branches/horus-catalog")
+def get_horus_branches_catalog(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Para empresas com Horus Direct (SQL) habilitado, retorna a lista oficial de
+    Filiais (FILIAL_GERAL) e seus respectivos Locais de Estoque (LOCAL_ESTOQUE)
+    em modo 100% somente-leitura (WITH NOLOCK), evitando erros manuais de cadastro.
+    """
+    settings = (
+        db.query(CompanySettings)
+        .filter(CompanySettings.company_id == current_user.company_id)
+        .first()
+    )
+    if not settings or not bool(getattr(settings, "horus_sql_enabled", False)):
+        return {
+            "horus_sql_enabled": False,
+            "error": None,
+            "branches": [],
+        }
+
+    try:
+        sql_client = HorusSQLClient(db, current_user.company_id, pool_slot="logistics_branches_catalog")
+        filial_rows = sql_client.query(
+            """
+            SELECT
+                F.COD_EMPRESA AS cod_empresa,
+                F.COD_FILIAL AS cod_filial,
+                RTRIM(LTRIM(ISNULL(NULLIF(F.NOM_FANTASIA, ''), ISNULL(F.NOM_FILIAL, '')))) AS nome,
+                RTRIM(LTRIM(ISNULL(F.NOM_FILIAL, ''))) AS razao_social,
+                RTRIM(LTRIM(ISNULL(F.CNPJ, ''))) AS cnpj
+            FROM FILIAL_GERAL F WITH (NOLOCK)
+            ORDER BY F.COD_EMPRESA ASC, F.COD_FILIAL ASC
+            """,
+            max_rows=500,
+        )
+        local_rows = sql_client.query(
+            """
+            SELECT
+                L.COD_EMPRESA AS cod_empresa,
+                L.COD_FILIAL AS cod_filial,
+                L.COD_LOCAL AS cod_local,
+                RTRIM(LTRIM(ISNULL(L.NOM_LOCAL, ''))) AS nom_local
+            FROM LOCAL_ESTOQUE L WITH (NOLOCK)
+            ORDER BY L.COD_EMPRESA ASC, L.COD_FILIAL ASC, L.COD_LOCAL ASC
+            """,
+            max_rows=2000,
+        )
+    except HorusSQLConfigError as cfg_err:
+        return {
+            "horus_sql_enabled": True,
+            "error": f"Configuração Horus SQL Direct incompleta: {cfg_err}",
+            "branches": [],
+        }
+    except Exception as exc:
+        return {
+            "horus_sql_enabled": True,
+            "error": f"Não foi possível consultar filiais no Horus Direct agora: {exc}",
+            "branches": [],
+        }
+
+    locals_by_key = {}
+    for lrow in local_rows or []:
+        emp_s = _norm_horus_code(lrow.get("cod_empresa"))
+        fil_s = _norm_horus_code(lrow.get("cod_filial"))
+        loc_s = _norm_horus_code(lrow.get("cod_local"))
+        if not emp_s or not fil_s or not loc_s:
+            continue
+        locals_by_key.setdefault((emp_s, fil_s), []).append(
+            {
+                "cod_local": loc_s,
+                "nom_local": str(lrow.get("nom_local") or f"Local {loc_s}").strip(),
+            }
+        )
+
+    branches_out = []
+    for frow in filial_rows or []:
+        emp_s = _norm_horus_code(frow.get("cod_empresa"))
+        fil_s = _norm_horus_code(frow.get("cod_filial"))
+        if not emp_s or not fil_s:
+            continue
+        raw_cnpj = str(frow.get("cnpj") or "").strip()
+        cnpj_digits = "".join(ch for ch in raw_cnpj if ch.isdigit())
+        branches_out.append(
+            {
+                "cod_empresa": emp_s,
+                "cod_filial": fil_s,
+                "nome": str(frow.get("nome") or f"Filial {fil_s}").strip(),
+                "razao_social": str(frow.get("razao_social") or "").strip(),
+                "cnpj": _format_cnpj_br(raw_cnpj),
+                "cnpj_digits": cnpj_digits,
+                "locals": locals_by_key.get((emp_s, fil_s), []),
+            }
+        )
+
+    return {
+        "horus_sql_enabled": True,
+        "error": None,
+        "branches": branches_out,
+    }
+
 
 @router.get("/branches", response_model=List[SellerBranchResponse])
 def get_branches(
@@ -52,13 +202,20 @@ def create_branch(
     """
     Create a new seller branch.
     """
+    cod_emp = str(branch_in.cod_empresa or "").strip()
+    cod_fil = str(branch_in.cod_filial or "").strip()
+    cod_loc = str(branch_in.cod_local).strip() if branch_in.cod_local is not None and str(branch_in.cod_local).strip() else None
+
+    if branch_in.active:
+        _assert_unique_active_branch(db, current_user.company_id, cod_emp, cod_fil)
+
     new_branch = SellerBranch(
         company_id=current_user.company_id,
-        nome=branch_in.nome,
-        cnpj=branch_in.cnpj,
-        cod_empresa=branch_in.cod_empresa,
-        cod_filial=branch_in.cod_filial,
-        cod_local=branch_in.cod_local,
+        nome=branch_in.nome.strip(),
+        cnpj=branch_in.cnpj.strip() if branch_in.cnpj else None,
+        cod_empresa=cod_emp,
+        cod_filial=cod_fil,
+        cod_local=cod_loc,
         active=branch_in.active
     )
     db.add(new_branch)
@@ -85,6 +242,23 @@ def update_branch(
         raise HTTPException(status_code=404, detail="Filial não encontrada")
         
     update_data = branch_in.model_dump(exclude_unset=True)
+    for k in ("nome", "cnpj", "cod_empresa", "cod_filial", "cod_local"):
+        if k in update_data and isinstance(update_data[k], str):
+            val = update_data[k].strip()
+            update_data[k] = val if (val or k not in ("cnpj", "cod_local")) else None
+
+    next_emp = update_data.get("cod_empresa", branch.cod_empresa)
+    next_fil = update_data.get("cod_filial", branch.cod_filial)
+    next_active = update_data.get("active", branch.active)
+    if next_active:
+        _assert_unique_active_branch(
+            db,
+            current_user.company_id,
+            next_emp,
+            next_fil,
+            exclude_branch_id=branch.id,
+        )
+
     for field, value in update_data.items():
         setattr(branch, field, value)
         

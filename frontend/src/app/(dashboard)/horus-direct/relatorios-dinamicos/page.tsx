@@ -224,6 +224,8 @@ interface GuidedOption {
     | 'stock_scope'
     | 'grouping'
     | 'publisher_scope'
+    | 'genre_scope'
+    | 'sorting'
     | 'date_range'
     | 'fiscal_scope'
     | 'invoice_direction'
@@ -788,6 +790,8 @@ export default function HorusRelatoriosDinamicosPage() {
   const [loadingPublishers, setLoadingPublishers] = useState(false);
   const [stockLocationSuggestions, setStockLocationSuggestions] = useState<{ cod_local: number; nome: string }[]>([]);
   const [loadingStockLocations, setLoadingStockLocations] = useState(false);
+  const [genreSuggestions, setGenreSuggestions] = useState<{ cod_genero: number; nome: string }[]>([]);
+  const [loadingGenres, setLoadingGenres] = useState(false);
 
   // ── Resultado & Planilha ───────────────────────────────────────────────────
   const [executing, setExecuting] = useState(false);
@@ -1412,6 +1416,26 @@ export default function HorusRelatoriosDinamicosPage() {
     }
   };
 
+  const searchGenres = async (term: string) => {
+    const token = getToken();
+    if (!token || !horusSqlEnabled) return;
+    setLoadingGenres(true);
+    try {
+      const res = await fetch(
+        `${API}/horus-direct/reports/genres?q=${encodeURIComponent(term)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setGenreSuggestions(data.genres || []);
+      }
+    } catch {
+      // silencioso
+    } finally {
+      setLoadingGenres(false);
+    }
+  };
+
   // ── Salvar / Carregar / Excluir Modelos ────────────────────────────────────
   const openSaveModal = () => {
     setSaveName(activeTemplateId ? activeTemplateName : '');
@@ -1503,6 +1527,8 @@ export default function HorusRelatoriosDinamicosPage() {
       'stock_scope',
       'grouping',
       'publisher_scope',
+      'genre_scope',
+      'sorting',
       'date_range',
       'fiscal_scope',
       'invoice_direction',
@@ -1916,8 +1942,31 @@ export default function HorusRelatoriosDinamicosPage() {
                     <div className="flex flex-col sm:flex-row gap-2 pt-1">
                       <input
                         type="text"
+                        list={
+                          nextQuestion.step === 'genre_scope'
+                            ? 'inline-genre-list'
+                            : nextQuestion.step === 'publisher_scope'
+                            ? 'inline-pub-list'
+                            : undefined
+                        }
                         value={inlineStepInput}
-                        onChange={(e) => setInlineStepInput(e.target.value)}
+                        onFocus={() => {
+                          if (nextQuestion.step === 'genre_scope' && genreSuggestions.length === 0) {
+                            searchGenres(inlineStepInput);
+                          }
+                          if (nextQuestion.step === 'publisher_scope' && publisherSuggestions.length === 0) {
+                            searchPublishers(inlineStepInput);
+                          }
+                        }}
+                        onChange={(e) => {
+                          setInlineStepInput(e.target.value);
+                          if (nextQuestion.step === 'genre_scope' && e.target.value.length >= 2) {
+                            searchGenres(e.target.value);
+                          }
+                          if (nextQuestion.step === 'publisher_scope' && e.target.value.length >= 2) {
+                            searchPublishers(e.target.value);
+                          }
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && inlineStepInput.trim()) {
                             handleQuickAnswer({
@@ -1932,6 +1981,20 @@ export default function HorusRelatoriosDinamicosPage() {
                         placeholder={nextQuestion.text_placeholder || 'Digite para filtrar...'}
                         className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
+                      {nextQuestion.step === 'genre_scope' && (
+                        <datalist id="inline-genre-list">
+                          {genreSuggestions.map((g) => (
+                            <option key={g.cod_genero} value={g.nome} />
+                          ))}
+                        </datalist>
+                      )}
+                      {nextQuestion.step === 'publisher_scope' && (
+                        <datalist id="inline-pub-list">
+                          {publisherSuggestions.map((p) => (
+                            <option key={p.cod_editora} value={p.nome} />
+                          ))}
+                        </datalist>
+                      )}
                       <button
                         type="button"
                         disabled={!inlineStepInput.trim() || assistantLoading}
@@ -2082,6 +2145,41 @@ export default function HorusRelatoriosDinamicosPage() {
                     <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
                     <span>{groupModes.find((m) => m.id === spec.group_by)?.label || spec.group_by}</span>
                   </p>
+                </div>
+
+                {/* Ordenação rápida antes de gerar */}
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 space-y-2">
+                  <p className="text-xs font-semibold text-slate-500 uppercase flex items-center gap-1.5">
+                    <ArrowUpDown className="w-3.5 h-3.5 text-indigo-600" />
+                    Ordenação (antes de gerar)
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <select
+                      aria-label="Ordenar relatório por"
+                      value={spec.sort_by}
+                      onChange={(e) => setSpec((p) => ({ ...p, sort_by: e.target.value }))}
+                      className="sm:col-span-7 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-white"
+                    >
+                      {allowedFieldsForMode
+                        .filter((f) => f.sortable)
+                        .map((f) => (
+                          <option key={f.key} value={f.key}>
+                            {f.label}
+                          </option>
+                        ))}
+                    </select>
+                    <select
+                      aria-label="Direção da ordenação"
+                      value={spec.sort_dir}
+                      onChange={(e) =>
+                        setSpec((p) => ({ ...p, sort_dir: e.target.value as 'ASC' | 'DESC' }))
+                      }
+                      className="sm:col-span-5 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-semibold text-slate-900 dark:text-white"
+                    >
+                      <option value="DESC">Maior → Menor</option>
+                      <option value="ASC">A → Z / Menor</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div>
@@ -2540,6 +2638,8 @@ export default function HorusRelatoriosDinamicosPage() {
                                 list={
                                   flt.field === 'editora'
                                     ? `pub-list-${idx}`
+                                    : flt.field === 'assunto'
+                                    ? `genre-list-${idx}`
                                     : flt.field === 'local_estoque' || flt.field === 'cod_local'
                                     ? `loc-list-${idx}`
                                     : undefined
@@ -2548,6 +2648,9 @@ export default function HorusRelatoriosDinamicosPage() {
                                 onFocus={() => {
                                   if (flt.field === 'editora' && publisherSuggestions.length === 0) {
                                     searchPublishers(String(flt.value || ''));
+                                  }
+                                  if (flt.field === 'assunto' && genreSuggestions.length === 0) {
+                                    searchGenres(String(flt.value || ''));
                                   }
                                   if (
                                     (flt.field === 'local_estoque' || flt.field === 'cod_local') &&
@@ -2561,6 +2664,9 @@ export default function HorusRelatoriosDinamicosPage() {
                                   if (flt.field === 'editora' && e.target.value.length >= 2) {
                                     searchPublishers(e.target.value);
                                   }
+                                  if (flt.field === 'assunto' && e.target.value.length >= 2) {
+                                    searchGenres(e.target.value);
+                                  }
                                   if (
                                     (flt.field === 'local_estoque' || flt.field === 'cod_local') &&
                                     e.target.value.length >= 2
@@ -2571,6 +2677,8 @@ export default function HorusRelatoriosDinamicosPage() {
                                 placeholder={
                                   flt.field === 'editora'
                                     ? 'Digite a editora...'
+                                    : flt.field === 'assunto'
+                                    ? 'Digite o gênero / assunto...'
                                     : flt.field === 'local_estoque'
                                     ? 'Digite o nome do local de estoque...'
                                     : flt.field === 'cod_local'
@@ -2583,6 +2691,13 @@ export default function HorusRelatoriosDinamicosPage() {
                                 <datalist id={`pub-list-${idx}`}>
                                   {publisherSuggestions.map((p) => (
                                     <option key={p.cod_editora} value={p.nome} />
+                                  ))}
+                                </datalist>
+                              )}
+                              {flt.field === 'assunto' && (
+                                <datalist id={`genre-list-${idx}`}>
+                                  {genreSuggestions.map((g) => (
+                                    <option key={g.cod_genero} value={g.nome} />
                                   ))}
                                 </datalist>
                               )}
@@ -2599,6 +2714,7 @@ export default function HorusRelatoriosDinamicosPage() {
                                 </datalist>
                               )}
                               {((flt.field === 'editora' && loadingPublishers) ||
+                                (flt.field === 'assunto' && loadingGenres) ||
                                 ((flt.field === 'local_estoque' || flt.field === 'cod_local') &&
                                   loadingStockLocations)) && (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
