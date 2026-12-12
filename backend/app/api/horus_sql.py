@@ -425,6 +425,10 @@ class HorusSQLFeaturesUpdate(BaseModel):
     horus_sql_feature_consignacao_fornecedores: Optional[bool] = None
     horus_sql_feature_financeiro_dia: Optional[bool] = None
     horus_sql_feature_fechamento_eventos: Optional[bool] = None
+    horus_sql_feature_dashboard_vendas: Optional[bool] = None
+    horus_sql_feature_dashboard_consig_fornecedores: Optional[bool] = None
+    horus_sql_feature_dashboard_consig_clientes: Optional[bool] = None
+    horus_sql_feature_dashboard_consig_exposicao: Optional[bool] = None
 
 
 @router.get("/companies/{company_id}/horus-sql/features")
@@ -461,6 +465,10 @@ def get_horus_sql_features(
             "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
             "financeiro_dia": getattr(settings, "horus_sql_feature_financeiro_dia", False),
             "fechamento_eventos": getattr(settings, "horus_sql_feature_fechamento_eventos", False),
+            "dashboard_vendas": getattr(settings, "horus_sql_feature_dashboard_vendas", False),
+            "dashboard_consig_fornecedores": getattr(settings, "horus_sql_feature_dashboard_consig_fornecedores", False),
+            "dashboard_consig_clientes": getattr(settings, "horus_sql_feature_dashboard_consig_clientes", False),
+            "dashboard_consig_exposicao": getattr(settings, "horus_sql_feature_dashboard_consig_exposicao", False),
         }
     }
 
@@ -529,6 +537,22 @@ def update_horus_sql_features(
         settings.horus_sql_feature_fechamento_eventos = payload.horus_sql_feature_fechamento_eventos
         changed = True
 
+    if payload.horus_sql_feature_dashboard_vendas is not None:
+        settings.horus_sql_feature_dashboard_vendas = payload.horus_sql_feature_dashboard_vendas
+        changed = True
+
+    if payload.horus_sql_feature_dashboard_consig_fornecedores is not None:
+        settings.horus_sql_feature_dashboard_consig_fornecedores = payload.horus_sql_feature_dashboard_consig_fornecedores
+        changed = True
+
+    if payload.horus_sql_feature_dashboard_consig_clientes is not None:
+        settings.horus_sql_feature_dashboard_consig_clientes = payload.horus_sql_feature_dashboard_consig_clientes
+        changed = True
+
+    if payload.horus_sql_feature_dashboard_consig_exposicao is not None:
+        settings.horus_sql_feature_dashboard_consig_exposicao = payload.horus_sql_feature_dashboard_consig_exposicao
+        changed = True
+
     if changed:
         # Se alguma feature do Horus SQL foi ativada, garante que usuários Seller com lista restrita enxerguem o módulo
         perms_to_add = []
@@ -542,6 +566,10 @@ def update_horus_sql_features(
             or payload.horus_sql_feature_consignacao_fornecedores is True
             or payload.horus_sql_feature_financeiro_dia is True
             or payload.horus_sql_feature_fechamento_eventos is True
+            or payload.horus_sql_feature_dashboard_vendas is True
+            or payload.horus_sql_feature_dashboard_consig_fornecedores is True
+            or payload.horus_sql_feature_dashboard_consig_clientes is True
+            or payload.horus_sql_feature_dashboard_consig_exposicao is True
         ):
             perms_to_add.append("horus_sql")
         if payload.horus_sql_feature_pedidos is True:
@@ -562,6 +590,14 @@ def update_horus_sql_features(
             perms_to_add.append("horus_financeiro_dia")
         if payload.horus_sql_feature_fechamento_eventos is True:
             perms_to_add.append("horus_fechamento_eventos")
+        if payload.horus_sql_feature_dashboard_vendas is True:
+            perms_to_add.append("horus_dashboard_vendas")
+        if payload.horus_sql_feature_dashboard_consig_fornecedores is True:
+            perms_to_add.append("horus_dashboard_consig_fornecedores")
+        if payload.horus_sql_feature_dashboard_consig_clientes is True:
+            perms_to_add.append("horus_dashboard_consig_clientes")
+        if payload.horus_sql_feature_dashboard_consig_exposicao is True:
+            perms_to_add.append("horus_dashboard_consig_exposicao")
         if payload.horus_sql_feature_dbm is True:
             perms_to_add.extend(["horus_sql", "dbm"])
         if perms_to_add:
@@ -597,6 +633,10 @@ def update_horus_sql_features(
             "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
             "financeiro_dia": getattr(settings, "horus_sql_feature_financeiro_dia", False),
             "fechamento_eventos": getattr(settings, "horus_sql_feature_fechamento_eventos", False),
+            "dashboard_vendas": getattr(settings, "horus_sql_feature_dashboard_vendas", False),
+            "dashboard_consig_fornecedores": getattr(settings, "horus_sql_feature_dashboard_consig_fornecedores", False),
+            "dashboard_consig_clientes": getattr(settings, "horus_sql_feature_dashboard_consig_clientes", False),
+            "dashboard_consig_exposicao": getattr(settings, "horus_sql_feature_dashboard_consig_exposicao", False),
         }
     }
 

@@ -117,6 +117,8 @@ from app.api import horus_daily_financial as horus_daily_financial_api
 from app.models import horus_daily_financial_audit as horus_daily_financial_audit_models
 from app.api import horus_event_closing as horus_event_closing_api
 from app.models import horus_event_closing as horus_event_closing_models
+from app.api import horus_sales_dashboard as horus_sales_dashboard_api
+from app.models import horus_sales_goal as horus_sales_goal_models
 from app.api import cafeteria as cafeteria_api
 from app.api import bookinfo_metadata
 from app.api import backorders as backorders_api
@@ -210,6 +212,7 @@ horus_dynamic_report_models.Base.metadata.create_all(bind=engine)
 horus_supplier_consignment_models.Base.metadata.create_all(bind=engine)
 horus_daily_financial_audit_models.Base.metadata.create_all(bind=engine)
 horus_event_closing_models.Base.metadata.create_all(bind=engine)
+horus_sales_goal_models.Base.metadata.create_all(bind=engine)
 try:
     from sqlalchemy import text as _sql_text
     with engine.begin() as _conn:
@@ -217,6 +220,10 @@ try:
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_consignacao_fornecedores BOOLEAN NOT NULL DEFAULT FALSE"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_financeiro_dia BOOLEAN NOT NULL DEFAULT FALSE"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_fechamento_eventos BOOLEAN NOT NULL DEFAULT FALSE"))
+        _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_dashboard_vendas BOOLEAN NOT NULL DEFAULT FALSE"))
+        _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_dashboard_consig_fornecedores BOOLEAN NOT NULL DEFAULT FALSE"))
+        _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_dashboard_consig_clientes BOOLEAN NOT NULL DEFAULT FALSE"))
+        _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_dashboard_consig_exposicao BOOLEAN NOT NULL DEFAULT FALSE"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS b2c_showcases_config JSON"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS dbm_pdf_catalog_config JSON"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS acerto_cfops VARCHAR(500) DEFAULT '5113,5114,6113,6114'"))
@@ -467,6 +474,7 @@ if _SERVER_ROLE != "horus_api_only":
     app.include_router(horus_supplier_consignment_api.router)
     app.include_router(horus_daily_financial_api.router)
     app.include_router(horus_event_closing_api.router)
+    app.include_router(horus_sales_dashboard_api.router)
     app.include_router(cafeteria_api.router)
     app.include_router(cafeteria_api.public_router)
     app.include_router(bookinfo_metadata.router)

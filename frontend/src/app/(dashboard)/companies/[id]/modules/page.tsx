@@ -85,6 +85,10 @@ export default function CompanyModulesPage() {
     consignacao_fornecedores?: boolean;
     financeiro_dia?: boolean;
     fechamento_eventos?: boolean;
+    dashboard_vendas?: boolean;
+    dashboard_consig_fornecedores?: boolean;
+    dashboard_consig_clientes?: boolean;
+    dashboard_consig_exposicao?: boolean;
   }
   const [horusSQLData, setHorusSQLData] = useState<{
     sql_configured: boolean;
@@ -1424,6 +1428,85 @@ export default function CompanyModulesPage() {
                                     disabled={togglingHorusFeature !== null}
                                     colorClass="bg-emerald-600"
                                   />
+                                </div>
+
+                                <div className="p-4 space-y-3 bg-indigo-50/30 dark:bg-indigo-950/20">
+                                  <div className="flex items-center justify-between gap-3">
+                                    <div>
+                                      <div className="flex items-center gap-2 flex-wrap">
+                                        <p className="text-xs font-bold text-indigo-900 dark:text-indigo-300">
+                                          Horus Direct — Dashboard de Vendas &amp; Metas Multi-Loja
+                                        </p>
+                                        <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-indigo-600 text-white">
+                                          EXECUTIVO MOBILE
+                                        </span>
+                                      </div>
+                                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                        Painel executivo Mobile-First conectado ao Horus SQL: rankings por Local de Estoque (Lojas), Editoras e Itens com comparativo de período, acompanhamento de metas mensais e ritmo (pacing), margem estimada, alerta de ruptura nos best-sellers e cobrança rápida via WhatsApp.
+                                      </p>
+                                    </div>
+                                    <Switch
+                                      active={horusSQLData?.features.dashboard_vendas ?? false}
+                                      onClick={() => handleToggleHorusSQLFeature('dashboard_vendas')}
+                                      disabled={togglingHorusFeature !== null}
+                                      colorClass="bg-indigo-600"
+                                    />
+                                  </div>
+
+                                  {horusSQLData?.features.dashboard_vendas && (
+                                    <div className="pt-2.5 border-t border-indigo-200/60 dark:border-indigo-500/20 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                      <div className="flex items-center justify-between gap-2 rounded-xl bg-white/80 dark:bg-slate-900/70 border border-indigo-100 dark:border-slate-800 px-3 py-2.5">
+                                        <div>
+                                          <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                                            Consig. Fornecedores (Compra)
+                                          </p>
+                                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                                            Contratos tipo &apos;C&apos; (Livraria)
+                                          </p>
+                                        </div>
+                                        <Switch
+                                          active={horusSQLData?.features.dashboard_consig_fornecedores ?? false}
+                                          onClick={() => handleToggleHorusSQLFeature('dashboard_consig_fornecedores')}
+                                          disabled={togglingHorusFeature !== null}
+                                          colorClass="bg-indigo-600"
+                                        />
+                                      </div>
+
+                                      <div className="flex items-center justify-between gap-2 rounded-xl bg-white/80 dark:bg-slate-900/70 border border-indigo-100 dark:border-slate-800 px-3 py-2.5">
+                                        <div>
+                                          <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                                            Consig. Clientes (Venda)
+                                          </p>
+                                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                                            Contratos tipo &apos;V&apos;
+                                          </p>
+                                        </div>
+                                        <Switch
+                                          active={horusSQLData?.features.dashboard_consig_clientes ?? false}
+                                          onClick={() => handleToggleHorusSQLFeature('dashboard_consig_clientes')}
+                                          disabled={togglingHorusFeature !== null}
+                                          colorClass="bg-violet-600"
+                                        />
+                                      </div>
+
+                                      <div className="flex items-center justify-between gap-2 rounded-xl bg-white/80 dark:bg-slate-900/70 border border-indigo-100 dark:border-slate-800 px-3 py-2.5">
+                                        <div>
+                                          <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                                            Feiras &amp; Eventos (Exposição)
+                                          </p>
+                                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                                            Contratos tipo &apos;E&apos;
+                                          </p>
+                                        </div>
+                                        <Switch
+                                          active={horusSQLData?.features.dashboard_consig_exposicao ?? false}
+                                          onClick={() => handleToggleHorusSQLFeature('dashboard_consig_exposicao')}
+                                          disabled={togglingHorusFeature !== null}
+                                          colorClass="bg-amber-600"
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
                               </div>
                             )}

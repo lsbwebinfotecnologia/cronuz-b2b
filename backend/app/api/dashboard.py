@@ -115,6 +115,9 @@ def get_dashboard_metrics(
     horus_sql_feature_financeiro_dia = getattr(settings, "horus_sql_feature_financeiro_dia", False) if settings else False
     horus_sql_feature_fechamento_eventos = getattr(settings, "horus_sql_feature_fechamento_eventos", False) if settings else False
     horus_sql_feature_dashboard_vendas = getattr(settings, "horus_sql_feature_dashboard_vendas", False) if settings else False
+    horus_sql_feature_dashboard_consig_fornecedores = getattr(settings, "horus_sql_feature_dashboard_consig_fornecedores", False) if settings else False
+    horus_sql_feature_dashboard_consig_clientes = getattr(settings, "horus_sql_feature_dashboard_consig_clientes", False) if settings else False
+    horus_sql_feature_dashboard_consig_exposicao = getattr(settings, "horus_sql_feature_dashboard_consig_exposicao", False) if settings else False
     company_logo = getattr(company, "logo", None) if company else None
 
     reconciliation_profiles_enabled = []
@@ -452,6 +455,9 @@ def get_dashboard_metrics(
         "horus_sql_feature_financeiro_dia": horus_sql_feature_financeiro_dia,
         "horus_sql_feature_fechamento_eventos": horus_sql_feature_fechamento_eventos,
         "horus_sql_feature_dashboard_vendas": horus_sql_feature_dashboard_vendas,
+        "horus_sql_feature_dashboard_consig_fornecedores": horus_sql_feature_dashboard_consig_fornecedores,
+        "horus_sql_feature_dashboard_consig_clientes": horus_sql_feature_dashboard_consig_clientes,
+        "horus_sql_feature_dashboard_consig_exposicao": horus_sql_feature_dashboard_consig_exposicao,
         "reconciliation_profiles_enabled": reconciliation_profiles_enabled,
         "company_logo": company_logo,
     }
