@@ -187,6 +187,8 @@ def login_for_access_token(
         "tenant_id": user.tenant_id,
         "initial_page": getattr(user, "initial_page", None),
         "allowed_modules": getattr(user, "allowed_modules", None),
+        "allowed_branch_ids": getattr(user, "allowed_branch_ids", None),
+        "allowed_report_topics": getattr(user, "allowed_report_topics", None),
         "sidebar_collapsed": bool(getattr(user, "sidebar_collapsed", False))
     }}
     

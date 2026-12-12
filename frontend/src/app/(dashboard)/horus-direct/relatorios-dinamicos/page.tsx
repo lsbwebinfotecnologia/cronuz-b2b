@@ -873,16 +873,27 @@ export default function HorusRelatoriosDinamicosPage() {
       setIsMaster(Boolean(data.is_master));
       setHorusSqlEnabled(Boolean(data.horus_sql_enabled));
       setBranches(data.branches || []);
-      setDatasets(data.catalog?.datasets || {});
-      setDatasetOrder(data.catalog?.dataset_order || []);
+      const catalogDatasets = data.catalog?.datasets || {};
+      const order: DatasetId[] = data.catalog?.dataset_order || [];
+      setDatasets(catalogDatasets);
+      setDatasetOrder(order);
       setOperators(data.catalog?.operators || []);
       setSystemPresets(data.catalog?.system_presets || []);
       setTemplates(data.templates || []);
       setQuota(data.quota || null);
       setRoadmapNote(data.roadmap_note || '');
 
-      const initSpec = data.catalog?.datasets?.estoque_produtos?.default_spec || FALLBACK_SPEC;
+      const firstDatasetId = order[0];
+      if (!firstDatasetId || !catalogDatasets[firstDatasetId]) {
+        setBootstrapError(
+          'Nenhum assunto de relatório dinâmico está liberado para este usuário. Solicite ao administrador a liberação dos assuntos desejados no cadastro do login.'
+        );
+        return;
+      }
+
+      const initSpec = catalogDatasets[firstDatasetId]?.default_spec || FALLBACK_SPEC;
       setSpec(initSpec);
+      setActiveTemplateName(catalogDatasets[firstDatasetId]?.label || 'Novo Relatório');
       await fetchInitialQuestionForSpec(initSpec);
     } catch (err: any) {
       setBootstrapError(`Erro de comunicação com o servidor: ${err?.message || err}`);

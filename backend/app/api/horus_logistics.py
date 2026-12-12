@@ -36,10 +36,12 @@ def get_branches(
     """
     Get all active branches for the seller's company.
     """
-    return db.query(SellerBranch).filter(
+    from app.core.user_scope import filter_branches_for_user
+    rows = db.query(SellerBranch).filter(
         SellerBranch.company_id == current_user.company_id,
         SellerBranch.active == True
-    ).all()
+    ).order_by(SellerBranch.id.asc()).all()
+    return filter_branches_for_user(rows, current_user)
 
 @router.post("/branches", response_model=SellerBranchResponse)
 def create_branch(

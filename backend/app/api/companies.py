@@ -350,6 +350,38 @@ def update_company_modules(
     return company
 
 
+@router.get("/companies/{company_id}/branches")
+def list_company_branches(
+    company_id: int,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """Lista as filiais ativas (cmp_seller_branch) de uma empresa para gestão de acesso/escopo de usuários."""
+    if current_user.type != user_models.UserRole.MASTER and current_user.company_id != company_id:
+        raise HTTPException(status_code=403, detail="Sem permissão para listar filiais desta empresa")
+
+    from app.models.seller_branch import SellerBranch
+    rows = (
+        db.query(SellerBranch)
+        .filter(SellerBranch.company_id == company_id, SellerBranch.active == True)
+        .order_by(SellerBranch.id.asc())
+        .all()
+    )
+    return [
+        {
+            "id": b.id,
+            "nome": b.nome,
+            "cnpj": b.cnpj or "",
+            "cod_empresa": b.cod_empresa,
+            "cod_filial": b.cod_filial,
+            "cod_local": b.cod_local,
+            "cod_local_estoque": b.cod_local_estoque if isinstance(b.cod_local_estoque, list) else [],
+            "active": bool(b.active),
+        }
+        for b in rows
+    ]
+
+
 @router.get("/companies/{company_id}/settings", response_model=settings_schemas.CompanySettings)
 def read_company_settings(
     company_id: int,

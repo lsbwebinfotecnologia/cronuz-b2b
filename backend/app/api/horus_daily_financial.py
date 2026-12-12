@@ -289,13 +289,18 @@ def _load_seller_branches(
     company_id: int,
     settings: CompanySettings,
     is_master: bool = False,
+    current_user: Any = None,
 ) -> List[Dict[str, Any]]:
+    from app.core.user_scope import filter_branches_for_user
     rows = (
         db.query(SellerBranch)
         .filter(SellerBranch.company_id == company_id, SellerBranch.active == True)
         .order_by(SellerBranch.id.asc())
         .all()
     )
+    had_company_rows = len(rows) > 0
+    if current_user is not None:
+        rows = filter_branches_for_user(rows, current_user)
     branches: List[Dict[str, Any]] = []
     for b in rows:
         emp = _parse_int(b.cod_empresa, 1)
@@ -314,7 +319,7 @@ def _load_seller_branches(
             }
         )
 
-    if not branches:
+    if not branches and not had_company_rows:
         emp = 1
         fil = 1
         for cand_e in (settings.horus_sql_cod_empresa, settings.horus_company):
@@ -1364,7 +1369,7 @@ def get_daily_financial_context(
     cid = _resolve_company_id(current_user, company_id)
     settings = _assert_feature_access(db, cid, is_master)
     _assert_permission(profile, "view")
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     sql_configured = bool(
         settings.horus_sql_enabled
         and settings.horus_sql_host
@@ -1414,7 +1419,7 @@ def get_daily_financial_overview(
             detail=f"Intervalo de datas inválido: data final ({d_to}) anterior à data inicial ({d_from}).",
         )
 
-    all_branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    all_branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     target_branches = _select_target_branches(all_branches, branch_ids)
 
     return _execute_daily_queries(
@@ -1466,7 +1471,7 @@ def export_daily_financial_xlsx(
             detail=f"Intervalo de datas inválido: data final ({d_to}) anterior à data inicial ({d_from}).",
         )
 
-    all_branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    all_branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     target_branches = _select_target_branches(all_branches, branch_ids)
 
     data = _execute_daily_queries(

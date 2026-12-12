@@ -15,7 +15,9 @@ import {
   Compass,
   ShieldCheck,
   Lock,
-  Power
+  Power,
+  Building2,
+  BarChart3
 } from 'lucide-react';
 import { getToken } from '@/lib/auth';
 import { toast } from 'sonner';
@@ -32,6 +34,8 @@ interface UserItem {
   active: boolean;
   initial_page?: string;
   allowed_modules?: string[];
+  allowed_branch_ids?: number[] | null;
+  allowed_report_topics?: string[] | null;
 }
 
 export default function CompanyUsersPage() {
@@ -59,6 +63,10 @@ export default function CompanyUsersPage() {
     initialPage: 'DEFAULT',
     grantFullAccess: true,
     allowedModules: [],
+    grantAllBranches: true,
+    allowedBranchIds: [],
+    grantAllReportTopics: true,
+    allowedReportTopics: [],
   });
 
   useEffect(() => {
@@ -99,6 +107,10 @@ export default function CompanyUsersPage() {
       initialPage: 'DEFAULT',
       grantFullAccess: true,
       allowedModules: [],
+      grantAllBranches: true,
+      allowedBranchIds: [],
+      grantAllReportTopics: true,
+      allowedReportTopics: [],
     });
     setModalMode('create');
   };
@@ -106,6 +118,8 @@ export default function CompanyUsersPage() {
   const handleOpenEditModal = (user: UserItem) => {
     const modules = user.allowed_modules;
     const isFull = !modules || !Array.isArray(modules) || modules.length === 0;
+    const hasBranchRestriction = Array.isArray(user.allowed_branch_ids);
+    const hasTopicRestriction = Array.isArray(user.allowed_report_topics);
     setEditingUser(user);
     setFormValues({
       name: user.name || '',
@@ -115,6 +129,10 @@ export default function CompanyUsersPage() {
       initialPage: user.initial_page || 'DEFAULT',
       grantFullAccess: isFull,
       allowedModules: isFull ? [] : modules,
+      grantAllBranches: !hasBranchRestriction,
+      allowedBranchIds: hasBranchRestriction ? user.allowed_branch_ids!.map(Number) : [],
+      grantAllReportTopics: !hasTopicRestriction,
+      allowedReportTopics: hasTopicRestriction ? [...user.allowed_report_topics!] : [],
     });
     setModalMode('edit');
   };
@@ -144,6 +162,8 @@ export default function CompanyUsersPage() {
           company_id: parseInt(companyId, 10),
           initial_page: formValues.initialPage === 'DEFAULT' ? null : formValues.initialPage,
           allowed_modules: formValues.grantFullAccess ? null : formValues.allowedModules,
+          allowed_branch_ids: formValues.grantAllBranches ? null : formValues.allowedBranchIds,
+          allowed_report_topics: formValues.grantAllReportTopics ? null : formValues.allowedReportTopics,
         };
 
         const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/users`, {
@@ -172,6 +192,8 @@ export default function CompanyUsersPage() {
           document: formValues.document.trim() || null,
           initial_page: formValues.initialPage === 'DEFAULT' ? null : formValues.initialPage,
           allowed_modules: formValues.grantFullAccess ? null : formValues.allowedModules,
+          allowed_branch_ids: formValues.grantAllBranches ? null : formValues.allowedBranchIds,
+          allowed_report_topics: formValues.grantAllReportTopics ? null : formValues.allowedReportTopics,
         };
         if (formValues.password.trim()) {
           payload.password = formValues.password.trim();
@@ -425,6 +447,20 @@ export default function CompanyUsersPage() {
                         Acesso Total (Sem restrições)
                       </span>
                     )}
+
+                    {Array.isArray(user.allowed_branch_ids) && (
+                      <span className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-300 dark:border-indigo-500/20">
+                        <Building2 className="w-3.5 h-3.5" />
+                        {user.allowed_branch_ids.length} filial(is)
+                      </span>
+                    )}
+
+                    {Array.isArray(user.allowed_report_topics) && (
+                      <span className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-violet-50 text-violet-800 border border-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:border-violet-500/20">
+                        <BarChart3 className="w-3.5 h-3.5" />
+                        {user.allowed_report_topics.length} assunto(s)
+                      </span>
+                    )}
                   </div>
 
                   {/* Bloco 3: Botões de Ação Bem Distribuídos */}
@@ -520,21 +556,30 @@ export default function CompanyUsersPage() {
                   values={formValues}
                   onChange={setFormValues}
                   company={company}
+                  companyId={companyId}
                 />
               </div>
 
               {/* Rodapé Fixo */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-t border-slate-200 dark:border-slate-800 shrink-0 bg-slate-50/80 dark:bg-slate-800/40">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
                   {formValues.grantFullAccess ? (
                     <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                      ✓ Escopo atual: Acesso Total (todos os módulos contratados pela empresa)
+                      ✓ Módulos: Total
                     </span>
                   ) : (
                     <span className="font-semibold text-teal-700 dark:text-teal-400">
-                      ✓ Escopo atual: {formValues.allowedModules.length} módulo(s) liberado(s) individualmente
+                      ✓ Módulos: {formValues.allowedModules.length}
                     </span>
                   )}
+                  <span className="text-slate-300 dark:text-slate-600">•</span>
+                  <span className={`font-semibold ${formValues.grantAllBranches ? 'text-emerald-700 dark:text-emerald-400' : 'text-indigo-700 dark:text-indigo-400'}`}>
+                    Filiais: {formValues.grantAllBranches ? 'Todas' : `${formValues.allowedBranchIds.length} selecionada(s)`}
+                  </span>
+                  <span className="text-slate-300 dark:text-slate-600">•</span>
+                  <span className={`font-semibold ${formValues.grantAllReportTopics ? 'text-emerald-700 dark:text-emerald-400' : 'text-violet-700 dark:text-violet-400'}`}>
+                    Relatórios: {formValues.grantAllReportTopics ? 'Todos os assuntos' : `${formValues.allowedReportTopics.length} assunto(s)`}
+                  </span>
                 </div>
 
                 <div className="flex items-center justify-end gap-3">

@@ -599,6 +599,7 @@ def list_pos_branches(
 ):
     """Lista as filiais ativas do seller disponíveis para vincular à sessão do PDV."""
     _assert_pos_access(current_user, company_id, db)
+    from app.core.user_scope import filter_branches_for_user
     branches = (
         db.query(SellerBranch)
         .filter(
@@ -608,6 +609,7 @@ def list_pos_branches(
         .order_by(SellerBranch.nome)
         .all()
     )
+    branches = filter_branches_for_user(branches, current_user)
     return [
         {
             "id": b.id,

@@ -69,6 +69,7 @@ export const INITIAL_PAGE_OPTIONS: InitialPageOption[] = [
   { value: '/bookinfo/orders', label: 'Bookinfo — Pedidos de Venda', group: 'Horus, Logística & Estoque' },
   { value: '/bookinfo/purchases', label: 'Bookinfo — Pedidos de Compra', group: 'Horus, Logística & Estoque' },
   { value: '/orders/dropship', label: 'Dropship (Erdos)', group: 'Horus, Logística & Estoque' },
+  { value: '/horus-direct/dashboard-vendas', label: 'Horus Direct — Dashboard de Vendas & Metas', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/pedidos', label: 'Horus Direct — Pedidos (SQL)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/logistica-logs', label: 'Horus Direct — Logs da Logística', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/financeiro-vindi', label: 'Horus Direct — Conciliações (Bancos / Vindi)', group: 'Horus, Logística & Estoque' },
@@ -394,6 +395,14 @@ export const MODULE_PERMISSIONS_LIST: ModulePermissionItem[] = [
     companyCheck: (c) => Boolean(c?.horus_sql_feature_fechamento_eventos || c?.module_horus_sql),
   },
   {
+    id: 'horus_dashboard_vendas',
+    label: 'Horus Direct — Dashboard de Vendas & Metas',
+    description: 'Painel executivo Mobile-First de vendas multi-loja (rankings por local de estoque, editoras e itens, metas mensais, margem e alertas de ruptura)',
+    category: 'horus_logistics',
+    icon: BarChart3,
+    companyCheck: (c) => Boolean(c?.horus_sql_feature_dashboard_vendas || c?.module_horus_sql),
+  },
+  {
     id: 'dbm',
     label: 'DBM (Catálogo & Metadados)',
     description: 'Consulta de catálogo nacional, tiragens, propostas DBM e enriquecimento',
@@ -642,5 +651,72 @@ export const USER_ROLE_PRESETS: RolePreset[] = [
     initialPage: '/event-management/mobile',
     fullAccess: false,
     modules: ['event_management'],
+  },
+];
+
+export interface DynamicReportTopicOption {
+  id: string;
+  label: string;
+  description: string;
+  group: 'operacional' | 'financeiro';
+  icon: any;
+}
+
+export const DYNAMIC_REPORT_TOPICS: DynamicReportTopicOption[] = [
+  {
+    id: 'estoque_produtos',
+    label: 'Estoque / Produtos',
+    description: 'Posição de estoque, custo, preço de capa, consignado, editoras e SKUs por filial/local.',
+    group: 'operacional',
+    icon: Boxes,
+  },
+  {
+    id: 'vendas_faturamento',
+    label: 'Vendas / Faturamento',
+    description: 'Vendas por período, itens vendidos, devoluções, ticket médio e receita líquida por filial.',
+    group: 'operacional',
+    icon: BarChart3,
+  },
+  {
+    id: 'notas_fiscais',
+    label: 'Notas Fiscais (Emitidas & Recebidas)',
+    description: 'Relação de NF-e/NFC-e emitidas e recebidas, CFOPs, clientes, fornecedores e totais.',
+    group: 'operacional',
+    icon: FileText,
+  },
+  {
+    id: 'fornecedores_cadastro',
+    label: 'Fornecedores (Cadastro)',
+    description: 'Base cadastral de fornecedores, CNPJs, contatos e dados comerciais do Horus.',
+    group: 'operacional',
+    icon: Truck,
+  },
+  {
+    id: 'clientes_cnpj',
+    label: 'Clientes / CNPJs',
+    description: 'Base cadastral de clientes, documentos, cidades, UFs e situação comercial no Horus.',
+    group: 'operacional',
+    icon: Users,
+  },
+  {
+    id: 'financeiro_receber',
+    label: 'Financeiro — Contas a Receber',
+    description: 'Títulos a receber, vencimentos, baixas, atrasos e recebimentos por cliente e filial.',
+    group: 'financeiro',
+    icon: Wallet,
+  },
+  {
+    id: 'financeiro_pagar',
+    label: 'Financeiro — Contas a Pagar',
+    description: 'Títulos a pagar, fornecedores, vencimentos, pagamentos efetuados e previsões.',
+    group: 'financeiro',
+    icon: CreditCard,
+  },
+  {
+    id: 'fluxo_caixa',
+    label: 'Fluxo de Caixa',
+    description: 'Entradas × saídas diárias/mensais, saldo previsto, saldo realizado e projeção financeira.',
+    group: 'financeiro',
+    icon: Landmark,
   },
 ];

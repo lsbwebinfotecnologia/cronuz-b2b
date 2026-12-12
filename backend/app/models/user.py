@@ -30,6 +30,8 @@ class User(Base):
     # Custom Redirect & Permission Scope
     initial_page = Column(String(100), nullable=True) # e.g. '/pdv', '/product-search', '/orders'
     allowed_modules = Column(JSON, nullable=True)     # e.g. ['pdv'], ['busca_preco'], None = All modules
+    allowed_branch_ids = Column(JSON, nullable=True)  # e.g. [1, 2] (cmp_seller_branch.id), None = All branches
+    allowed_report_topics = Column(JSON, nullable=True) # e.g. ['estoque_produtos', 'vendas_faturamento'], None = All topics
     sidebar_collapsed = Column(Boolean, default=False, nullable=False)
     
     # Security & 2FA

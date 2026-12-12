@@ -114,6 +114,7 @@ def get_dashboard_metrics(
     horus_sql_feature_consignacao_fornecedores = getattr(settings, "horus_sql_feature_consignacao_fornecedores", False) if settings else False
     horus_sql_feature_financeiro_dia = getattr(settings, "horus_sql_feature_financeiro_dia", False) if settings else False
     horus_sql_feature_fechamento_eventos = getattr(settings, "horus_sql_feature_fechamento_eventos", False) if settings else False
+    horus_sql_feature_dashboard_vendas = getattr(settings, "horus_sql_feature_dashboard_vendas", False) if settings else False
     company_logo = getattr(company, "logo", None) if company else None
 
     reconciliation_profiles_enabled = []
@@ -413,6 +414,8 @@ def get_dashboard_metrics(
         "module_pdv": module_pdv,
         "pdv_horus_sync_enabled": bool(module_pdv and pdv_horus_sync_enabled),
         "user_allowed_modules": getattr(current_user, "allowed_modules", None) if current_user else None,
+        "user_allowed_branch_ids": getattr(current_user, "allowed_branch_ids", None) if current_user else None,
+        "user_allowed_report_topics": getattr(current_user, "allowed_report_topics", None) if current_user else None,
         "user_sidebar_collapsed": bool(getattr(current_user, "sidebar_collapsed", False)) if current_user else False,
         "module_agents": module_agents,
 
@@ -448,6 +451,7 @@ def get_dashboard_metrics(
         "horus_sql_feature_consignacao_fornecedores": horus_sql_feature_consignacao_fornecedores,
         "horus_sql_feature_financeiro_dia": horus_sql_feature_financeiro_dia,
         "horus_sql_feature_fechamento_eventos": horus_sql_feature_fechamento_eventos,
+        "horus_sql_feature_dashboard_vendas": horus_sql_feature_dashboard_vendas,
         "reconciliation_profiles_enabled": reconciliation_profiles_enabled,
         "company_logo": company_logo,
     }

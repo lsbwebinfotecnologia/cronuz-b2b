@@ -50,6 +50,7 @@ from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
 from app.core.horus_sql_crypto import decrypt_sql_credential
+from app.core.user_scope import assert_branch_allowed, get_user_allowed_branch_ids
 from app.core.utils import parse_host_port
 from app.db.session import get_db
 from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
@@ -168,12 +169,17 @@ def _to_upper_horus(val: Optional[str], max_len: Optional[int] = None) -> str:
     return s[:max_len] if max_len else s
 
 
-def _get_branch_or_404(db: Session, seller_id: int, branch_id: int) -> Dict[str, Any]:
-    branches = _load_configured_branches(db, seller_id)
+def _get_branch_or_404(
+    db: Session,
+    seller_id: int,
+    branch_id: int,
+    current_user: Any = None,
+) -> Dict[str, Any]:
+    branches = _load_configured_branches(db, seller_id, current_user=current_user)
     for b in branches:
         if int(b["id"]) == int(branch_id):
             return b
-    raise HTTPException(status_code=404, detail="Filial selecionada não encontrada ou inativa.")
+    raise HTTPException(status_code=404, detail="Filial selecionada não encontrada, inativa ou sem permissão de acesso.")
 
 
 def _open_horus_tx_connection(db: Session, seller_id: int):
@@ -355,7 +361,7 @@ def list_purchase_branches(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    branches = _load_configured_branches(db, seller_id)
+    branches = _load_configured_branches(db, seller_id, current_user=current_user)
 
     configs = (
         db.query(HorusPurchaseBranchConfig)
@@ -432,7 +438,7 @@ def get_branch_purchase_config(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    branch = _get_branch_or_404(db, seller_id, branch_id)
+    branch = _get_branch_or_404(db, seller_id, branch_id, current_user=current_user)
     cfg = (
         db.query(HorusPurchaseBranchConfig)
         .filter(
@@ -494,7 +500,7 @@ def save_branch_purchase_config(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, payload.company_id)
-    branch = _get_branch_or_404(db, seller_id, branch_id)
+    branch = _get_branch_or_404(db, seller_id, branch_id, current_user=current_user)
     uid, _, _ = _user_meta(current_user)
 
     cfg = (
@@ -547,7 +553,7 @@ def search_branch_suppliers(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    branch = _get_branch_or_404(db, seller_id, branch_id)
+    branch = _get_branch_or_404(db, seller_id, branch_id, current_user=current_user)
     emp = int(branch["cod_empresa"])
     fil = int(branch["cod_filial"])
 
@@ -719,7 +725,7 @@ def get_supplier_branch_overview(
       - Consolida NF_ENTRADA em uma única CTE SARGable (agrega itens só nas Top 30 notas)
     """
     seller_id = _resolve_seller_id(current_user, company_id)
-    branch = _get_branch_or_404(db, seller_id, branch_id)
+    branch = _get_branch_or_404(db, seller_id, branch_id, current_user=current_user)
     emp = int(branch["cod_empresa"])
     fil = int(branch["cod_filial"])
 
@@ -1109,7 +1115,7 @@ def upsert_supplier_publisher_discounts(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, payload.company_id)
-    branch = _get_branch_or_404(db, seller_id, payload.branch_id)
+    branch = _get_branch_or_404(db, seller_id, payload.branch_id, current_user=current_user)
     if not payload.entries:
         raise HTTPException(status_code=400, detail="Informe ao menos uma editora/selo e seu percentual de desconto.")
 
@@ -1223,7 +1229,7 @@ def import_supplier_discounts_from_horus(
 ):
     """Importa rapidamente os vínculos já cadastrados em EDITORAS_FORNEC no Horus para a tabela Cronuz."""
     seller_id = _resolve_seller_id(current_user, payload.company_id)
-    branch = _get_branch_or_404(db, seller_id, payload.branch_id)
+    branch = _get_branch_or_404(db, seller_id, payload.branch_id, current_user=current_user)
     emp = int(branch["cod_empresa"])
     fil = int(branch["cod_filial"])
 
@@ -1799,7 +1805,7 @@ def lookup_purchase_items(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, payload.company_id)
-    branch = _get_branch_or_404(db, seller_id, payload.branch_id)
+    branch = _get_branch_or_404(db, seller_id, payload.branch_id, current_user=current_user)
     term = (payload.query or "").strip()
     if not term:
         return {"items": []}
@@ -1864,7 +1870,7 @@ def refresh_purchase_cart_items(
 ):
     """Revalida todos os itens do carrinho (após conciliar editora ou cadastrar novo desconto no fornecedor)."""
     seller_id = _resolve_seller_id(current_user, payload.company_id)
-    branch = _get_branch_or_404(db, seller_id, payload.branch_id)
+    branch = _get_branch_or_404(db, seller_id, payload.branch_id, current_user=current_user)
     sql_client = HorusSQLClient(db, seller_id)
 
     cod_qty: Dict[int, int] = {}
@@ -1905,7 +1911,7 @@ async def import_purchase_sheet_items(
     Aplica trava estrita de 10 MB (Regra Mandatória AGENTS.md Seção 1).
     """
     seller_id = _resolve_seller_id(current_user, company_id)
-    branch = _get_branch_or_404(db, seller_id, branch_id)
+    branch = _get_branch_or_404(db, seller_id, branch_id, current_user=current_user)
 
     parsed_pairs: List[Tuple[str, int]] = []
 
@@ -2084,7 +2090,7 @@ def create_horus_purchase_order(
     com status inicial 'AP' (Aprovado, STA_APROVACAO='S'), espelhando em pur_horus_order no Cronuz B2B.
     """
     seller_id = _resolve_seller_id(current_user, payload.company_id)
-    branch = _get_branch_or_404(db, seller_id, payload.branch_id)
+    branch = _get_branch_or_404(db, seller_id, payload.branch_id, current_user=current_user)
     emp = int(branch["cod_empresa"])
     fil = int(branch["cod_filial"])
     bid = int(branch["id"])
@@ -2860,6 +2866,7 @@ def _sync_and_import_active_horus_orders(
     seller_id: int,
     branch_id: Optional[int] = None,
     max_import_per_branch: int = 120,
+    current_user: Any = None,
 ) -> int:
     """
     Sincroniza em lote e com alta performance (zero N+1):
@@ -2963,7 +2970,7 @@ def _sync_and_import_active_horus_orders(
 
     # Fase 2: Descobre e importa automaticamente pedidos não finalizados (AB, AP, AE) gerados no Horus / Pendências
     try:
-        branches = _load_configured_branches(db, seller_id)
+        branches = _load_configured_branches(db, seller_id, current_user=current_user)
         if branch_id is not None:
             branches = [b for b in branches if int(b["id"]) == int(branch_id)]
 
@@ -3315,6 +3322,9 @@ def list_horus_purchase_orders(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
+    allowed_bids = get_user_allowed_branch_ids(current_user)
+    if branch_id is not None:
+        assert_branch_allowed(branch_id, current_user)
 
     imported_from_horus = 0
     if sync_horus_status:
@@ -3323,9 +3333,14 @@ def list_horus_purchase_orders(
             seller_id=seller_id,
             branch_id=branch_id,
             max_import_per_branch=120,
+            current_user=current_user,
         )
 
     q_db = db.query(HorusPurchaseOrder).filter(HorusPurchaseOrder.company_id == seller_id)
+    if allowed_bids is not None:
+        if not allowed_bids:
+            return {"orders": [], "total": 0, "imported_from_horus": 0}
+        q_db = q_db.filter(HorusPurchaseOrder.branch_id.in_(allowed_bids))
     if branch_id is not None:
         q_db = q_db.filter(HorusPurchaseOrder.branch_id == int(branch_id))
 
@@ -3615,7 +3630,7 @@ def _execute_purchase_order_full_update(
         for it in (order.items or [])
     }
 
-    branch = _get_branch_or_404(db, seller_id, int(order.branch_id))
+    branch = _get_branch_or_404(db, seller_id, int(order.branch_id), current_user=current_user)
     disc_rows = (
         db.query(HorusSupplierPublisherDiscount)
         .filter(

@@ -13,6 +13,8 @@ class UserBase(BaseModel):
     active: bool = True
     initial_page: Optional[str] = None
     allowed_modules: Optional[list] = None
+    allowed_branch_ids: Optional[list] = None
+    allowed_report_topics: Optional[list] = None
     sidebar_collapsed: Optional[bool] = False
 
 class UserCreate(UserBase):
@@ -28,6 +30,8 @@ class UserUpdate(BaseModel):
     active: Optional[bool] = None
     initial_page: Optional[str] = None
     allowed_modules: Optional[list] = None
+    allowed_branch_ids: Optional[list] = None
+    allowed_report_topics: Optional[list] = None
     sidebar_collapsed: Optional[bool] = False
 
 class UserEmailUpdate(BaseModel):

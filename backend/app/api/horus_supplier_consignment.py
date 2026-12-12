@@ -264,13 +264,17 @@ def _extract_branch_locais(branch: SellerBranch) -> List[int]:
     return locais
 
 
-def _load_configured_branches(db: Session, company_id: int) -> List[Dict[str, Any]]:
+def _load_configured_branches(db: Session, company_id: int, current_user: Any = None) -> List[Dict[str, Any]]:
+    from app.core.user_scope import filter_branches_for_user
     rows = (
         db.query(SellerBranch)
         .filter(SellerBranch.company_id == company_id, SellerBranch.active == True)
         .order_by(SellerBranch.id.asc())
         .all()
     )
+    had_company_rows = len(rows) > 0
+    if current_user is not None:
+        rows = filter_branches_for_user(rows, current_user)
     branches: List[Dict[str, Any]] = []
     for b in rows:
         emp = _parse_int(b.cod_empresa, 1)
@@ -285,7 +289,7 @@ def _load_configured_branches(db: Session, company_id: int) -> List[Dict[str, An
             "configured_locais": locais,
         })
 
-    if not branches:
+    if not branches and not had_company_rows:
         settings = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
         emp = 1
         fil = 1
@@ -1239,7 +1243,7 @@ def get_consignment_context(
     cid, is_master = _resolve_company_id(current_user, company_id)
     _assert_feature_access(db, cid, is_master)
 
-    branches = _load_configured_branches(db, cid)
+    branches = _load_configured_branches(db, cid, current_user=current_user)
     pairs = [(b["cod_empresa"], b["cod_filial"]) for b in branches]
 
     horus_locals_map: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
@@ -1688,7 +1692,7 @@ def get_item_spa_xray(
     cid, is_master = _resolve_company_id(current_user, payload.company_id)
     _assert_feature_access(db, cid, is_master)
 
-    configured = _load_configured_branches(db, cid)
+    configured = _load_configured_branches(db, cid, current_user=current_user)
     all_cfg_pairs = sorted({(b["cod_empresa"], b["cod_filial"]) for b in configured} | {(payload.cod_empresa, payload.cod_filial)})
     branch_name_map = {(b["cod_empresa"], b["cod_filial"]): b["nome"] for b in configured}
 

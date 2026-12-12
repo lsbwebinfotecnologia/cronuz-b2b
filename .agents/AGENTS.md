@@ -572,6 +572,30 @@ Quando um Seller seleciona produtos do catálogo/Horus e ativa a integração pa
 3. **Escrita no Horus Somente via API Oficial (`TServerB2B`)**:
    - Qualquer operação legítima de envio de pedidos, clientes ou conferências ao Horus ERP deve ocorrer exclusivamente pelos endpoints homologados da API REST `TServerB2B` (nunca por `INSERT`/`UPDATE` direto no SQL Server).
 
+---
+
+## 📊 17. Regra Mandatória de Precisão e Validação em Tempo Real de Relatórios do Horus Direct
+
+> [!IMPORTANT]
+> **Todo e qualquer relatório ou consulta analítica adicionada ou modificada no Horus Direct — seja de vendas, estoque, fornecedores, compras, consignação, financeiro ou qualquer outro domínio — DEVE ser obrigatoriamente validado contra o Horus ERP para garantir 100% de paridade em tempo real.**
+> O usuário deve poder consultar o relatório no **Cronuz B2B (Horus Direct)**, abrir a mesma consulta/relatório dentro do **Horus ERP** e enxergar **exatamente os mesmos números e informações**, sem divergências.
+
+### Diretrizes Obrigatórias Antes e Durante o Desenvolvimento:
+1. **Solicitar Evidências e Parâmetros do Horus Antes de Assumir Regras**:
+   - **Nunca presuma** filtros, CFOPs, status, datas ou regras de cálculo de cabeça quando o relatório existir no Horus ERP.
+   - Antes de implementar ou finalizar qualquer relatório/análise nova, **peça ao usuário o máximo de informações de referência do Horus**, incluindo:
+     - **Prints / capturas de tela** (ou exportação) de exatamente como o relatório e os filtros aparecem no Horus ERP;
+     - **Período exato** analisado (ex.: data de emissão, data de entrada, data de movimentação ou data de vencimento/baixa);
+     - **Empresa, Filial e Local de Estoque** aplicados no filtro;
+     - **Regras específicas do relatório no Horus** (ex.: se considera ou exclui devoluções, notas canceladas, transferências entre filiais, consignação, ajustes manuais, CFOPs específicos, valor bruto vs. valor líquido, custo médio vs. último custo);
+     - **Totais de conferência** (quantidade de registros, soma de unidades e valor total exibidos no Horus para o mesmo período/filtro).
+2. **Consulta em Tempo Real com Paridade Exata (Bate-Bate com o Horus)**:
+   - Os relatórios do Horus Direct devem refletir a informação **em tempo real** do Horus ERP (respeitando `SELECT` com `WITH (NOLOCK)`), sem caches obsoletos que mascarem movimentações recentes feitas no ERP.
+   - Somente considere um novo relatório ou ajuste como **validado/concluído** após conferir a query SQL diretamente contra o banco do Horus para o mesmo período/filtro do print fornecido e confirmar que os números (totais, quantidades, saldos e valores) **batem exatamente** com o Horus ERP.
+3. **Documentar a Regra Validada**:
+   - Ao validar a regra exata de cada relatório (tabelas, joins, filtros de status/CFOP e critério de data), deixar explícito nos comentários do código SQL/backend qual critério do Horus foi homologado, evitando que ajustes futuros quebrem a paridade com o ERP.
+
+
 
 
 

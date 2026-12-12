@@ -25,6 +25,10 @@ export default function NewSellerPage() {
     initialPage: 'DEFAULT',
     grantFullAccess: true,
     allowedModules: [],
+    grantAllBranches: true,
+    allowedBranchIds: [],
+    grantAllReportTopics: true,
+    allowedReportTopics: [],
   });
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -54,6 +58,8 @@ export default function NewSellerPage() {
           company_id: parseInt(companyId, 10),
           initial_page: formValues.initialPage === 'DEFAULT' ? null : formValues.initialPage,
           allowed_modules: formValues.grantFullAccess ? null : formValues.allowedModules,
+          allowed_branch_ids: formValues.grantAllBranches ? null : formValues.allowedBranchIds,
+          allowed_report_topics: formValues.grantAllReportTopics ? null : formValues.allowedReportTopics,
         }),
       });
 
@@ -100,6 +106,7 @@ export default function NewSellerPage() {
           values={formValues}
           onChange={setFormValues}
           company={company}
+          companyId={companyId}
         />
 
         <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">

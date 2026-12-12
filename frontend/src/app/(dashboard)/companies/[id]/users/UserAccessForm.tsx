@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import {
   User,
   Mail,
@@ -16,15 +16,32 @@ import {
   ChevronDown,
   Check,
   Filter,
-  Layers
+  Layers,
+  Building2,
+  BarChart3,
+  Loader2,
+  AlertTriangle
 } from 'lucide-react';
+import { getToken } from '@/lib/auth';
 import {
   INITIAL_PAGE_OPTIONS,
   MODULE_PERMISSION_CATEGORIES,
   MODULE_PERMISSIONS_LIST,
   USER_ROLE_PRESETS,
+  DYNAMIC_REPORT_TOPICS,
   RolePreset
 } from './userPermissionsConfig';
+
+export interface CompanyBranchOption {
+  id: number;
+  nome: string;
+  cnpj?: string;
+  cod_empresa?: string | number | null;
+  cod_filial?: string | number | null;
+  cod_local?: string | number | null;
+  cod_local_estoque?: (string | number)[];
+  active?: boolean;
+}
 
 export interface UserAccessFormValues {
   name: string;
@@ -34,6 +51,10 @@ export interface UserAccessFormValues {
   initialPage: string;
   grantFullAccess: boolean;
   allowedModules: string[];
+  grantAllBranches: boolean;
+  allowedBranchIds: number[];
+  grantAllReportTopics: boolean;
+  allowedReportTopics: string[];
 }
 
 interface UserAccessFormProps {
@@ -41,13 +62,72 @@ interface UserAccessFormProps {
   values: UserAccessFormValues;
   onChange: (next: UserAccessFormValues) => void;
   company: any;
+  companyId?: string | number;
 }
 
-export function UserAccessForm({ mode, values, onChange, company }: UserAccessFormProps) {
+export function UserAccessForm({ mode, values, onChange, company, companyId }: UserAccessFormProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [moduleSearch, setModuleSearch] = useState('');
   const [onlyCompanyActiveModules, setOnlyCompanyActiveModules] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+  const [branches, setBranches] = useState<CompanyBranchOption[]>([]);
+  const [loadingBranches, setLoadingBranches] = useState(false);
+
+  const effectiveCompanyId = companyId ?? company?.id;
+
+  useEffect(() => {
+    if (!effectiveCompanyId) return;
+    let cancelled = false;
+    const fetchBranches = async () => {
+      setLoadingBranches(true);
+      try {
+        const token = getToken();
+        if (!token) return;
+        const res = await fetch(
+          `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/companies/${effectiveCompanyId}/branches`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          setBranches(Array.isArray(data) ? data : []);
+        }
+      } catch {
+        if (!cancelled) setBranches([]);
+      } finally {
+        if (!cancelled) setLoadingBranches(false);
+      }
+    };
+    fetchBranches();
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCompanyId]);
+
+  const toggleBranch = (branchId: number) => {
+    const exists = values.allowedBranchIds.includes(branchId);
+    const nextIds = exists
+      ? values.allowedBranchIds.filter((id) => id !== branchId)
+      : [...values.allowedBranchIds, branchId];
+    onChange({
+      ...values,
+      grantAllBranches: false,
+      allowedBranchIds: nextIds,
+    });
+  };
+
+  const toggleReportTopic = (topicId: string) => {
+    const exists = values.allowedReportTopics.includes(topicId);
+    const nextTopics = exists
+      ? values.allowedReportTopics.filter((t) => t !== topicId)
+      : [...values.allowedReportTopics, topicId];
+    onChange({
+      ...values,
+      grantAllReportTopics: false,
+      allowedReportTopics: nextTopics,
+    });
+  };
 
   // Agrupar opções de tela inicial por grupo
   const groupedInitialPages = useMemo(() => {
@@ -305,8 +385,9 @@ export function UserAccessForm({ mode, values, onChange, company }: UserAccessFo
         </div>
       </div>
 
-      {/* COLUNA DIREITA (7 cols): DISTRIBUIÇÃO CLASSIFICADA DE MÓDULOS POR CATEGORIA */}
-      <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/50 p-5 space-y-4">
+      {/* COLUNA DIREITA (7 cols): MÓDULOS + FILIAIS LIBERADAS + ASSUNTOS DE RELATÓRIOS */}
+      <div className="lg:col-span-7 space-y-5">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/50 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 pb-3">
           <div>
             <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -591,6 +672,351 @@ export function UserAccessForm({ mode, values, onChange, company }: UserAccessFo
             </div>
           </div>
         )}
+      </div>
+
+      {/* Card 4: Filiais / Lojas Liberadas para este Login */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/50 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 pb-3">
+          <div>
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Building2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              4. Filiais / Lojas Liberadas
+            </h4>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Restrinja quais filiais este usuário pode consultar em relatórios, análise de itens, compras, financeiro e logística.
+            </p>
+          </div>
+
+          <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => onChange({ ...values, grantAllBranches: true, allowedBranchIds: [] })}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                values.grantAllBranches
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Todas as Filiais
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (values.grantAllBranches) {
+                  onChange({
+                    ...values,
+                    grantAllBranches: false,
+                    allowedBranchIds:
+                      values.allowedBranchIds.length > 0
+                        ? values.allowedBranchIds
+                        : branches.map((b) => b.id),
+                  });
+                }
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                !values.grantAllBranches
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Específicas ({values.grantAllBranches ? branches.length || 'Todas' : values.allowedBranchIds.length})
+            </button>
+          </div>
+        </div>
+
+        {loadingBranches ? (
+          <div className="flex items-center gap-2 text-[13px] text-slate-500 py-3">
+            <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+            Carregando filiais configuradas da empresa...
+          </div>
+        ) : values.grantAllBranches ? (
+          <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/50 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <p className="text-[13px] text-emerald-900 dark:text-emerald-200 leading-snug">
+                Acesso liberado para <strong>todas as filiais ativas</strong> da empresa ({branches.length}{' '}
+                {branches.length === 1 ? 'filial cadastrada' : 'filiais cadastradas'}).
+              </p>
+            </div>
+            {branches.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  onChange({
+                    ...values,
+                    grantAllBranches: false,
+                    allowedBranchIds: branches.map((b) => b.id),
+                  })
+                }
+                className="text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-white dark:bg-slate-900 hover:bg-indigo-50 border border-indigo-200 dark:border-indigo-800 px-3 py-1.5 rounded-lg transition-colors shrink-0 cursor-pointer"
+              >
+                Restringir Filiais →
+              </button>
+            )}
+          </div>
+        ) : branches.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/60 p-4 text-[13px] text-slate-600 dark:text-slate-400">
+            Nenhuma filial cadastrada em <strong>Logística → Filiais do Seller</strong> para esta empresa. Cadastre as filiais primeiro para restringir por unidade.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                Selecione exatamente as filiais que este operador poderá visualizar:
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({ ...values, grantAllBranches: false, allowedBranchIds: branches.map((b) => b.id) })
+                  }
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                >
+                  Marcar Todas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange({ ...values, grantAllBranches: false, allowedBranchIds: [] })}
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
+                >
+                  Limpar
+                </button>
+              </div>
+            </div>
+
+            {values.allowedBranchIds.length === 0 && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/20 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-300 font-medium">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                Nenhuma filial marcada: este usuário não verá dados de nenhuma filial até que ao menos uma seja selecionada.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {branches.map((branch) => {
+                const isChecked = values.allowedBranchIds.includes(branch.id);
+                const locaisList =
+                  Array.isArray(branch.cod_local_estoque) && branch.cod_local_estoque.length > 0
+                    ? branch.cod_local_estoque.join(', ')
+                    : branch.cod_local || '';
+                return (
+                  <div
+                    key={branch.id}
+                    onClick={() => toggleBranch(branch.id)}
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border transition-all cursor-pointer select-none ${
+                      isChecked
+                        ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30 text-slate-900 dark:text-white ring-1 ring-indigo-500/20'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900/60 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="mt-0.5 shrink-0">
+                      {isChecked ? (
+                        <CheckSquare className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-300 dark:text-slate-600" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-bold truncate">{branch.nome}</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        {branch.cod_empresa && branch.cod_filial && (
+                          <span className="font-mono">
+                            Emp {branch.cod_empresa} • Fil {branch.cod_filial}
+                            {locaisList ? ` • Local ${locaisList}` : ''}
+                          </span>
+                        )}
+                        {branch.cnpj && <span className="font-mono truncate">{branch.cnpj}</span>}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Card 5: Assuntos Liberados nos Relatórios Dinâmicos (Horus Direct) */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/50 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800 pb-3">
+          <div>
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+              5. Assuntos dos Relatórios Dinâmicos
+            </h4>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Controle quais assuntos (ex: só Estoque/Vendas, sem Financeiro ou Fluxo de Caixa) ficam visíveis para este login.
+            </p>
+          </div>
+
+          <div className="inline-flex rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => onChange({ ...values, grantAllReportTopics: true, allowedReportTopics: [] })}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                values.grantAllReportTopics
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Todos ({DYNAMIC_REPORT_TOPICS.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (values.grantAllReportTopics) {
+                  onChange({
+                    ...values,
+                    grantAllReportTopics: false,
+                    allowedReportTopics:
+                      values.allowedReportTopics.length > 0
+                        ? values.allowedReportTopics
+                        : DYNAMIC_REPORT_TOPICS.filter((t) => t.group === 'operacional').map((t) => t.id),
+                  });
+                }
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                !values.grantAllReportTopics
+                  ? 'bg-violet-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Por Assunto ({values.grantAllReportTopics ? DYNAMIC_REPORT_TOPICS.length : values.allowedReportTopics.length})
+            </button>
+          </div>
+        </div>
+
+        {values.grantAllReportTopics ? (
+          <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/50 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <p className="text-[13px] text-emerald-900 dark:text-emerald-200 leading-snug">
+                Este login tem permissão para consultar <strong>todos os {DYNAMIC_REPORT_TOPICS.length} assuntos</strong> de Relatórios Dinâmicos (Operacional + Financeiro).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...values,
+                  grantAllReportTopics: false,
+                  allowedReportTopics: DYNAMIC_REPORT_TOPICS.filter((t) => t.group === 'operacional').map((t) => t.id),
+                })
+              }
+              className="text-xs font-bold text-violet-700 dark:text-violet-300 bg-white dark:bg-slate-900 hover:bg-violet-50 border border-violet-200 dark:border-violet-800 px-3 py-1.5 rounded-lg transition-colors shrink-0 cursor-pointer"
+            >
+              Restringir Assuntos →
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                Assuntos liberados nos Relatórios Dinâmicos & Copiloto IA:
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...values,
+                      grantAllReportTopics: false,
+                      allowedReportTopics: DYNAMIC_REPORT_TOPICS.filter((t) => t.group === 'operacional').map((t) => t.id),
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                >
+                  Só Operacional
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...values,
+                      grantAllReportTopics: false,
+                      allowedReportTopics: DYNAMIC_REPORT_TOPICS.filter((t) => t.group === 'financeiro').map((t) => t.id),
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                >
+                  Só Financeiro
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...values,
+                      grantAllReportTopics: false,
+                      allowedReportTopics: DYNAMIC_REPORT_TOPICS.map((t) => t.id),
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                >
+                  Marcar Todos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange({ ...values, grantAllReportTopics: false, allowedReportTopics: [] })}
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
+                >
+                  Limpar
+                </button>
+              </div>
+            </div>
+
+            {values.allowedReportTopics.length === 0 && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/20 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-300 font-medium">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                Nenhum assunto marcado: o usuário não poderá executar relatórios dinâmicos até que ao menos um assunto seja liberado.
+              </div>
+            )}
+
+            {(['operacional', 'financeiro'] as const).map((grp) => {
+              const items = DYNAMIC_REPORT_TOPICS.filter((t) => t.group === grp);
+              return (
+                <div key={grp} className="space-y-2">
+                  <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    {grp === 'operacional' ? 'Operacional, Estoque & Comercial' : 'Financeiro & Fluxo de Caixa'}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {items.map((topic) => {
+                      const isChecked = values.allowedReportTopics.includes(topic.id);
+                      const TopicIcon = topic.icon;
+                      return (
+                        <div
+                          key={topic.id}
+                          onClick={() => toggleReportTopic(topic.id)}
+                          className={`flex items-start gap-2.5 p-3 rounded-xl border transition-all cursor-pointer select-none ${
+                            isChecked
+                              ? 'border-violet-500 bg-violet-50/60 dark:bg-violet-950/30 text-slate-900 dark:text-white ring-1 ring-violet-500/20'
+                              : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900/60 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          <div className="mt-0.5 shrink-0">
+                            {isChecked ? (
+                              <CheckSquare className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-300 dark:text-slate-600" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13px] font-bold flex items-center gap-1.5">
+                              <TopicIcon className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                              <span className="truncate">{topic.label}</span>
+                            </div>
+                            <p className="text-xs opacity-80 leading-snug mt-0.5">
+                              {topic.description}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
       </div>
     </div>
   );

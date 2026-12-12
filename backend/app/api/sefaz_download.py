@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.core.dependencies import get_current_user
 from app.core.upload_security import validate_file_size_and_extension, read_file_safely
+from app.core.user_scope import assert_branch_allowed, filter_branches_for_user
 from app.models.user import User
 from app.models.seller_branch import SellerBranch
 from app.schemas.seller_branch import (
@@ -45,12 +46,14 @@ def list_branches(
     current_user: User = Depends(get_current_user),
 ):
     """Lista todas as empresas/filiais SEFAZ configuradas para o seller."""
+    from app.core.user_scope import filter_branches_for_user
     branches = (
         db.query(SellerBranch)
         .filter(SellerBranch.company_id == current_user.company_id)
         .order_by(SellerBranch.nome)
         .all()
     )
+    branches = filter_branches_for_user(branches, current_user)
     # Mapeia has_sefaz_cert sem expor o conteúdo
     result = []
     for b in branches:
@@ -94,7 +97,7 @@ def get_branch(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
     r = SellerBranchResponse.model_validate(branch)
     r.has_sefaz_cert = bool(branch.sefaz_cert_content)
     return r
@@ -107,7 +110,7 @@ def update_branch(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
     update_data = payload.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(branch, key, value)
@@ -125,7 +128,7 @@ def delete_branch(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
     db.delete(branch)
     db.commit()
 
@@ -147,7 +150,7 @@ async def upload_cert(
     O conteúdo é convertido para base64 e armazenado no banco de dados.
     Nenhum arquivo físico é persistido.
     """
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
 
     validate_file_size_and_extension(file, category="cert")
 
@@ -180,7 +183,7 @@ def remove_cert(
     current_user: User = Depends(get_current_user),
 ):
     """Remove o certificado digital da filial."""
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
     branch.sefaz_cert_content = None
     branch.sefaz_cert_password = None
     db.commit()
@@ -209,7 +212,7 @@ def reset_nsu(
     um volume muito grande de documentos e está sujeita ao bloqueio cStat=656
     se feita repetidamente em menos de 1 hora.
     """
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
     branch.sefaz_ultimo_nsu = "0"
     db.commit()
     db.refresh(branch)
@@ -259,7 +262,7 @@ def download_xml(
         if m not in modelos_validos:
             raise HTTPException(status_code=400, detail=f"Modelo inválido: {m}. Use '55' (NF-e) ou '65' (NFC-e).")
 
-    branch = _get_branch_or_404(db, branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, branch_id, current_user.company_id, current_user=current_user)
 
     if not branch.sefaz_cert_content:
         raise HTTPException(
@@ -333,7 +336,12 @@ def download_xml(
 # Helper
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _get_branch_or_404(db: Session, branch_id: int, company_id: int) -> SellerBranch:
+def _get_branch_or_404(
+    db: Session,
+    branch_id: int,
+    company_id: int,
+    current_user: Optional[User] = None,
+) -> SellerBranch:
     branch = (
         db.query(SellerBranch)
         .filter(SellerBranch.id == branch_id, SellerBranch.company_id == company_id)
@@ -341,6 +349,8 @@ def _get_branch_or_404(db: Session, branch_id: int, company_id: int) -> SellerBr
     )
     if not branch:
         raise HTTPException(status_code=404, detail="Filial não encontrada.")
+    if current_user is not None:
+        assert_branch_allowed(branch.id, current_user)
     return branch
 
 
@@ -377,7 +387,7 @@ def consulta_por_chave(
     if len(body.chaves) > 50:
         raise HTTPException(status_code=400, detail="Máximo de 50 chaves por consulta.")
 
-    branch = _get_branch_or_404(db, body.branch_id, current_user.company_id)
+    branch = _get_branch_or_404(db, body.branch_id, current_user.company_id, current_user=current_user)
 
     if not branch.sefaz_cert_content:
         raise HTTPException(

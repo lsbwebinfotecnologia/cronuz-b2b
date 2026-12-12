@@ -40,6 +40,12 @@ from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from app.core.dependencies import get_current_user
+from app.core.user_scope import (
+    assert_report_topic_allowed,
+    filter_branches_for_user,
+    get_user_allowed_report_topics,
+    resolve_target_branches_for_user,
+)
 from app.core.horus_report_compilers import (
     MAX_EXPORT_XLSX_ROWS,
     _sql_identificador_entrada_expr,
@@ -158,6 +164,7 @@ def _load_seller_branches(
     company_id: int,
     settings: CompanySettings,
     is_master: bool = False,
+    current_user: Any = None,
 ) -> List[Dict[str, Any]]:
     rows = (
         db.query(SellerBranch)
@@ -165,6 +172,9 @@ def _load_seller_branches(
         .order_by(SellerBranch.id.asc())
         .all()
     )
+    had_company_rows = len(rows) > 0
+    if current_user is not None:
+        rows = filter_branches_for_user(rows, current_user)
     branches: List[Dict[str, Any]] = []
     for b in rows:
         emp = _parse_int(b.cod_empresa, 1)
@@ -187,7 +197,7 @@ def _load_seller_branches(
             }
         )
 
-    if not branches:
+    if not branches and not had_company_rows:
         emp = 1
         fil = 1
         locais: List[int] = []
@@ -322,7 +332,8 @@ def get_reports_bootstrap(
     cid = _resolve_company_id(current_user, company_id)
     settings = _assert_feature_access(db, cid, is_master)
 
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
+    allowed_topics = get_user_allowed_report_topics(current_user)
     quota_status = get_ai_quota_status(db, cid)
 
     saved_rows = (
@@ -331,6 +342,9 @@ def get_reports_bootstrap(
         .order_by(HorusReportTemplate.updated_at.desc(), HorusReportTemplate.id.desc())
         .all()
     )
+    if allowed_topics is not None:
+        saved_rows = [t for t in saved_rows if t.dataset_id in allowed_topics]
+
     templates = [
         {
             "id": t.id,
@@ -345,8 +359,27 @@ def get_reports_bootstrap(
         for t in saved_rows
     ]
 
+    full_dataset_order = [
+        "estoque_produtos",
+        "vendas_faturamento",
+        "notas_fiscais",
+        "fornecedores_cadastro",
+        "clientes_cnpj",
+        "financeiro_receber",
+        "financeiro_pagar",
+        "fluxo_caixa",
+    ]
+    effective_dataset_order = (
+        [d for d in full_dataset_order if d in allowed_topics]
+        if allowed_topics is not None
+        else full_dataset_order
+    )
+
     datasets_payload: Dict[str, Any] = {}
-    for ds_id, ds in DATASETS.items():
+    for ds_id in effective_dataset_order:
+        ds = DATASETS.get(ds_id)
+        if not ds:
+            continue
         datasets_payload[ds_id] = {
             "id": ds["id"],
             "label": ds["label"],
@@ -363,6 +396,13 @@ def get_reports_bootstrap(
             "group_modes": ds["group_modes"],
             "default_columns_by_group": ds["default_columns_by_group"],
         }
+
+    all_presets = get_system_presets()
+    filtered_presets = (
+        [p for p in all_presets if p.get("dataset_id") in allowed_topics]
+        if allowed_topics is not None
+        else all_presets
+    )
 
     return {
         "company_id": cid,
@@ -381,18 +421,9 @@ def get_reports_bootstrap(
         ],
         "catalog": {
             "datasets": datasets_payload,
-            "dataset_order": [
-                "estoque_produtos",
-                "vendas_faturamento",
-                "notas_fiscais",
-                "fornecedores_cadastro",
-                "clientes_cnpj",
-                "financeiro_receber",
-                "financeiro_pagar",
-                "fluxo_caixa",
-            ],
+            "dataset_order": effective_dataset_order,
             "operators": FILTER_OPERATORS,
-            "system_presets": get_system_presets(),
+            "system_presets": filtered_presets,
         },
         "templates": templates,
         "quota": _sanitize_quota_for_role(quota_status, is_master),
@@ -409,9 +440,13 @@ async def assistant_plan_report(
     user_id, is_master, _ = _extract_user_info(current_user)
     cid = _resolve_company_id(current_user, payload.company_id)
     settings = _assert_feature_access(db, cid, is_master)
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
+    allowed_topics = get_user_allowed_report_topics(current_user)
+    default_ds = (allowed_topics[0] if allowed_topics and allowed_topics[0] in DATASETS else "estoque_produtos")
 
-    base_spec = (payload.current_spec or make_default_spec_for_dataset("estoque_produtos")).sanitize()
+    base_spec = (payload.current_spec or make_default_spec_for_dataset(default_ds)).sanitize()
+    if allowed_topics is not None and base_spec.dataset_id not in allowed_topics:
+        base_spec = make_default_spec_for_dataset(default_ds).sanitize()
     answered_steps = list(payload.answered_steps or [])
 
     # 1. Clique em opção guiada (0 chamadas na IA!)
@@ -422,6 +457,9 @@ async def assistant_plan_report(
             payload.quick_answer.step,
             payload.quick_answer.value,
         )
+        assert_report_topic_allowed(new_spec.dataset_id, current_user)
+        valid_b_ids = {int(b["id"]) for b in branches}
+        new_spec.branch_ids = [bid for bid in new_spec.branch_ids if int(bid) in valid_b_ids]
         next_q, ready = build_next_guided_question(new_spec, branches, new_steps, is_master=is_master)
         if ready:
             ack = f"{ack} Tudo pronto! Clique em Executar (F2) para gerar a planilha."
@@ -572,6 +610,17 @@ async def assistant_plan_report(
         )
         db.commit()
 
+    if allowed_topics is not None and new_spec.dataset_id not in allowed_topics:
+        allowed_labels = ", ".join(DATASETS[t]["short_label"] for t in allowed_topics if t in DATASETS)
+        new_spec = base_spec
+        new_steps = list(answered_steps)
+        reply_text = (
+            f"Seu login não possui permissão para consultar esse assunto. "
+            f"Assuntos liberados para o seu perfil: {allowed_labels or 'nenhum'}."
+        )
+    valid_b_ids = {int(b["id"]) for b in branches}
+    new_spec.branch_ids = [bid for bid in new_spec.branch_ids if int(bid) in valid_b_ids]
+
     next_q, ready = build_next_guided_question(new_spec, branches, new_steps, is_master=is_master)
     if ready and "Executar" not in reply_text:
         reply_text = f"{reply_text} Tudo pronto — clique em Executar (F2) para gerar a planilha."
@@ -604,11 +653,12 @@ def execute_dynamic_report(
             detail="Conexão Horus SQL Direct não está ativa para esta empresa.",
         )
 
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     spec = payload.spec.sanitize()
-    target_branches = [b for b in branches if int(b["id"]) in spec.branch_ids] if spec.branch_ids else branches
+    assert_report_topic_allowed(spec.dataset_id, current_user)
+    target_branches = resolve_target_branches_for_user(branches, spec.branch_ids, current_user)
     if not target_branches:
-        raise HTTPException(status_code=400, detail="Nenhuma das filiais selecionadas foi encontrada.")
+        raise HTTPException(status_code=400, detail="Nenhuma das filiais selecionadas foi encontrada ou está liberada para este usuário.")
 
     compiled = compile_report_sql(
         spec=spec,
@@ -708,9 +758,10 @@ def export_dynamic_report_xlsx(
     if not settings.horus_sql_enabled:
         raise HTTPException(status_code=400, detail="Horus SQL Direct não está habilitado para esta empresa.")
 
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     spec = payload.spec.sanitize()
-    target_branches = [b for b in branches if int(b["id"]) in spec.branch_ids] if spec.branch_ids else branches
+    assert_report_topic_allowed(spec.dataset_id, current_user)
+    target_branches = resolve_target_branches_for_user(branches, spec.branch_ids, current_user)
     if not target_branches:
         raise HTTPException(status_code=400, detail="Nenhuma filial válida selecionada para exportação.")
 
@@ -826,9 +877,10 @@ def export_dynamic_report_csv(
     if not settings.horus_sql_enabled:
         raise HTTPException(status_code=400, detail="Horus SQL Direct não está habilitado para esta empresa.")
 
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     spec = payload.spec.sanitize()
-    target_branches = [b for b in branches if int(b["id"]) in spec.branch_ids] if spec.branch_ids else branches
+    assert_report_topic_allowed(spec.dataset_id, current_user)
+    target_branches = resolve_target_branches_for_user(branches, spec.branch_ids, current_user)
     if not target_branches:
         raise HTTPException(status_code=400, detail="Nenhuma filial válida selecionada para exportação.")
 
@@ -963,13 +1015,17 @@ def get_horus_invoice_details(
     if not settings.horus_sql_enabled:
         raise HTTPException(status_code=400, detail="Horus SQL Direct não está habilitado para esta empresa.")
 
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    allowed_topics = get_user_allowed_report_topics(current_user)
+    if allowed_topics is not None and not ({"notas_fiscais", "vendas_faturamento"} & set(allowed_topics)):
+        raise HTTPException(status_code=403, detail="Seu usuário não possui permissão para visualizar detalhes de notas fiscais.")
+
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     branch_match = next(
         (b for b in branches if int(b["cod_empresa"]) == int(cod_empresa) and int(b["cod_filial"]) == int(cod_filial)),
         None,
     )
     if not branch_match:
-        raise HTTPException(status_code=403, detail="Filial informada não está vinculada a esta empresa.")
+        raise HTTPException(status_code=403, detail="Filial informada não está liberada para este usuário.")
 
     filial_nome = branch_match["nome"]
     sql_client = HorusSQLClient(db, cid, pool_slot="dynamic_reports")
@@ -1311,7 +1367,7 @@ def search_horus_stock_locations(
     if not settings.horus_sql_enabled:
         return {"locations": []}
 
-    branches = _load_seller_branches(db, cid, settings, is_master=is_master)
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
     if not branches:
         return {"locations": []}
 
@@ -1423,6 +1479,9 @@ def list_report_templates(
         .order_by(HorusReportTemplate.updated_at.desc(), HorusReportTemplate.id.desc())
         .all()
     )
+    allowed_topics = get_user_allowed_report_topics(current_user)
+    if allowed_topics is not None:
+        rows = [t for t in rows if t.dataset_id in allowed_topics]
     return {
         "templates": [
             {
@@ -1451,6 +1510,7 @@ def create_report_template(
     _assert_feature_access(db, cid, is_master)
 
     clean_spec = payload.spec.sanitize()
+    assert_report_topic_allowed(clean_spec.dataset_id, current_user)
     tpl = HorusReportTemplate(
         company_id=cid,
         created_by_user_id=user_id,
@@ -1498,6 +1558,7 @@ def update_report_template(
     )
     if not tpl:
         raise HTTPException(status_code=404, detail="Modelo de relatório não encontrado.")
+    assert_report_topic_allowed(tpl.dataset_id, current_user)
 
     if payload.name is not None:
         tpl.name = payload.name.strip()
@@ -1505,6 +1566,7 @@ def update_report_template(
         tpl.description = payload.description.strip() or None
     if payload.spec is not None:
         clean_spec = payload.spec.sanitize()
+        assert_report_topic_allowed(clean_spec.dataset_id, current_user)
         tpl.dataset_id = clean_spec.dataset_id
         tpl.spec_json = clean_spec.model_dump()
     if payload.is_shared is not None:
@@ -1544,6 +1606,7 @@ def delete_report_template(
     )
     if not tpl:
         raise HTTPException(status_code=404, detail="Modelo de relatório não encontrado.")
+    assert_report_topic_allowed(tpl.dataset_id, current_user)
 
     db.delete(tpl)
     db.commit()

@@ -189,13 +189,17 @@ def _extract_branch_locais(branch: SellerBranch) -> List[int]:
     return locais
 
 
-def _load_configured_branches(db: Session, seller_id: int) -> List[Dict[str, Any]]:
+def _load_configured_branches(db: Session, seller_id: int, current_user: Any = None) -> List[Dict[str, Any]]:
+    from app.core.user_scope import filter_branches_for_user
     rows = (
         db.query(SellerBranch)
         .filter(SellerBranch.company_id == seller_id, SellerBranch.active == True)
         .order_by(SellerBranch.id.asc())
         .all()
     )
+    had_company_rows = len(rows) > 0
+    if current_user is not None:
+        rows = filter_branches_for_user(rows, current_user)
     branches: List[Dict[str, Any]] = []
     for b in rows:
         emp = _parse_int(b.cod_empresa, 1)
@@ -213,7 +217,7 @@ def _load_configured_branches(db: Session, seller_id: int) -> List[Dict[str, Any
             "label": f"{(b.nome or f'Filial {fil}').strip()} (Emp {emp} • Fil {fil}{loc_label})",
         })
 
-    if not branches:
+    if not branches and not had_company_rows:
         settings = db.query(CompanySettings).filter(CompanySettings.company_id == seller_id).first()
         emp = 1
         fil = 1
@@ -714,7 +718,7 @@ def get_analise_itens_branches(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    branches = _load_configured_branches(db, seller_id)
+    branches = _load_configured_branches(db, seller_id, current_user=current_user)
     return {
         "company_id": seller_id,
         "branches": branches,
@@ -1033,7 +1037,7 @@ def list_analise_itens_products(
     - Estoque Mínimo por Produto e por Filial Configurada (min_stock e min_stock_by_branch)
     """
     seller_id = _resolve_seller_id(current_user, company_id)
-    all_branches = _load_configured_branches(db, seller_id)
+    all_branches = _load_configured_branches(db, seller_id, current_user=current_user)
 
     selected_pubs: List[str] = []
     if publishers and publishers.strip():
@@ -1482,7 +1486,7 @@ async def import_branch_min_stock_file(
     Aceita arquivo Excel (.xlsx) ou CSV (.csv) de até 10 MB ou colagem rápida de linhas (ISBN ; QTD).
     """
     seller_id = _resolve_seller_id(current_user, company_id)
-    branches = _load_configured_branches(db, seller_id)
+    branches = _load_configured_branches(db, seller_id, current_user=current_user)
     target_branch = next((b for b in branches if int(b["id"]) == int(branch_id)), None)
     if not target_branch:
         raise HTTPException(
@@ -2099,7 +2103,7 @@ def enrich_analise_itens_page(
     if not payload.product_ids:
         return {"metrics": {}, "branches": []}
 
-    all_branches = _load_configured_branches(db, seller_id)
+    all_branches = _load_configured_branches(db, seller_id, current_user=current_user)
     selected_bids = _parse_selected_branch_ids(payload.branch_id, payload.branch_ids, all_branches)
     selected_branches = [b for b in all_branches if int(b["id"]) in selected_bids] or all_branches
     branches_to_query = (
@@ -2281,7 +2285,7 @@ def export_analise_itens_excel(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    all_branches = _load_configured_branches(db, seller_id)
+    all_branches = _load_configured_branches(db, seller_id, current_user=current_user)
     selected_bids = _parse_selected_branch_ids(branch_id, None, all_branches)
     target_branches = [b for b in all_branches if int(b["id"]) in selected_bids] or all_branches
 
