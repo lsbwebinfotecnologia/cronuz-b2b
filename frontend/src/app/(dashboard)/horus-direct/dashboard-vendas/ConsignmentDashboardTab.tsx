@@ -37,7 +37,7 @@ import {
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
 type ConsigSubTab = 'partners' | 'recent' | 'items';
-type PartnerSortKey = 'value_desc' | 'count_desc' | 'open_desc' | 'turnover_desc' | 'idle_desc';
+type PartnerSortKey = 'value_desc' | 'qty_desc' | 'count_desc' | 'open_desc' | 'turnover_desc' | 'idle_desc';
 type ConsigRangePreset = 'dash_period' | '90d' | '180d' | '365d';
 
 interface ConsignmentDashboardTabProps {
@@ -48,6 +48,7 @@ interface ConsignmentDashboardTabProps {
   dashDateTo: string;
   branchIds: number[];
   editoraFilter: string;
+  generoFilter?: string;
   itemQuery: string;
 }
 
@@ -97,6 +98,7 @@ export function ConsignmentDashboardTab({
   dashDateTo,
   branchIds,
   editoraFilter,
+  generoFilter = '',
   itemQuery,
 }: ConsignmentDashboardTabProps) {
   const availableTypes = useMemo(() => {
@@ -117,6 +119,7 @@ export function ConsignmentDashboardTab({
     permissions.default_contract_type || 'C'
   );
   const [rangePreset, setRangePreset] = useState<ConsigRangePreset>('90d');
+  const [sortBy, setSortBy] = useState<'value' | 'quantity'>('value');
   const [subTab, setSubTab] = useState<ConsigSubTab>('partners');
   const [partnerSort, setPartnerSort] = useState<PartnerSortKey>('value_desc');
   const [selectedPartner, setSelectedPartner] = useState<{ cod: number; nome: string } | null>(null);
@@ -160,12 +163,14 @@ export function ConsignmentDashboardTab({
           contract_type: contractType,
           date_from: effectiveRange.from,
           date_to: effectiveRange.to,
+          sort_by: sortBy,
           top_limit: '60',
         });
         if (companyId) qs.set('company_id', String(companyId));
         if (branchIds.length > 0) qs.set('branch_ids', branchIds.join(','));
         if (selectedPartner) qs.set('partner_cod', String(selectedPartner.cod));
         if (editoraFilter.trim()) qs.set('editora', editoraFilter.trim());
+        if (generoFilter.trim()) qs.set('genero', generoFilter.trim());
         if (itemQuery.trim()) qs.set('item_query', itemQuery.trim());
         if (forceRefresh) qs.set('force_refresh', 'true');
 
@@ -196,7 +201,9 @@ export function ConsignmentDashboardTab({
       branchIds,
       selectedPartner,
       editoraFilter,
+      generoFilter,
       itemQuery,
+      sortBy,
     ]
   );
 
@@ -214,6 +221,8 @@ export function ConsignmentDashboardTab({
     }
     list.sort((a, b) => {
       switch (partnerSort) {
+        case 'qty_desc':
+          return b.qtd_exemplares - a.qtd_exemplares || b.valor_acertado - a.valor_acertado;
         case 'count_desc':
           return b.qtd_acertos - a.qtd_acertos || b.valor_acertado - a.valor_acertado;
         case 'open_desc':
@@ -369,8 +378,39 @@ export function ConsignmentDashboardTab({
             })}
           </div>
 
-          {/* Janela de tempo + ações */}
+          {/* Janela de tempo + ordenação Valor/Qtd + ações */}
           <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 border border-slate-200 dark:border-slate-700">
+              <button
+                type="button"
+                onClick={() => {
+                  setSortBy('value');
+                  setPartnerSort('value_desc');
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  sortBy === 'value'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                R$ Valor
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSortBy('quantity');
+                  setPartnerSort('qty_desc');
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  sortBy === 'quantity'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Qtd Ex.
+              </button>
+            </div>
+
             {(
               [
                 { id: 'dash_period', label: 'Período da Dash' },
@@ -689,7 +729,8 @@ export function ConsignmentDashboardTab({
                     onChange={(e) => setPartnerSort(e.target.value as PartnerSortKey)}
                     className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-semibold text-slate-800 dark:text-slate-100"
                   >
-                    <option value="value_desc">Maior Valor Acertado</option>
+                    <option value="value_desc">Maior Valor Acertado (R$)</option>
+                    <option value="qty_desc">Maior Quantidade (Exemplares)</option>
                     <option value="count_desc">Quem Acerta Mais (Qtd NFs)</option>
                     <option value="open_desc">Maior Saldo Consignado Aberto</option>
                     <option value="turnover_desc">Melhor Taxa de Giro (%)</option>

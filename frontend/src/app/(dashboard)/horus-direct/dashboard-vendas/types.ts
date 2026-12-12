@@ -29,6 +29,7 @@ export interface FiltersMetaResponse {
   branches: BranchMeta[];
   locais: LocalMeta[];
   editoras: string[];
+  generos: string[];
   today: string;
   current_year_month: string;
   permissions: {
@@ -88,6 +89,7 @@ export interface ConsignmentItemRow {
   isbn: string;
   titulo: string;
   editora: string;
+  genero?: string;
   parceiro_principal: string;
   qtd_acertos: number;
   qtd_parceiros: number;
@@ -198,9 +200,11 @@ export interface LocalRankingRow {
   devolucao_pct: number;
   venda_liquida_real: number;
   share_pct: number;
+  share_qtd_pct?: number;
   qtd_cupons: number;
   qtd_vendida: number;
   qtd_devolvida: number;
+  qtd_liquida?: number;
   ticket_medio: number;
   pa: number;
   desconto_pct: number;
@@ -231,6 +235,27 @@ export interface PublisherRankingRow {
   valor_devolvido: number;
   venda_liquida_real: number;
   share_pct: number;
+  share_qtd_pct?: number;
+  preco_medio: number;
+  desconto_pct: number;
+  custo_total: number;
+  margem_estimada_valor: number;
+  margem_estimada_pct: number | null;
+}
+
+export interface GenreRankingRow {
+  genero: string;
+  qtd_cupons: number;
+  qtd_skus: number;
+  qtd_vendida: number;
+  qtd_devolvida: number;
+  qtd_liquida: number;
+  valor_bruto: number;
+  valor_liquido: number;
+  valor_devolvido: number;
+  venda_liquida_real: number;
+  share_pct: number;
+  share_qtd_pct?: number;
   preco_medio: number;
   desconto_pct: number;
   custo_total: number;
@@ -243,6 +268,7 @@ export interface ItemRankingRow {
   isbn: string;
   titulo: string;
   editora: string;
+  genero?: string;
   qtd_cupons: number;
   qtd_locais: number;
   qtd_vendida: number;
@@ -253,6 +279,7 @@ export interface ItemRankingRow {
   valor_devolvido: number;
   venda_liquida_real: number;
   share_pct: number;
+  share_qtd_pct?: number;
   preco_medio: number;
   desconto_pct: number;
   custo_unitario: number;
@@ -348,9 +375,11 @@ export interface SalesDashboardOverview {
   alerts: DashboardAlert[];
   daily_series: DailySeriesPoint[];
   by_local: LocalRankingRow[];
+  by_genre: GenreRankingRow[];
   by_publisher: PublisherRankingRow[];
   by_item: ItemRankingRow[];
   meta: {
+    sort_by?: 'value' | 'quantity';
     elapsed_ms: number;
     from_cache: boolean;
     cache_age_seconds: number;

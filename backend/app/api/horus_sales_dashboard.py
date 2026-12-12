@@ -459,6 +459,7 @@ def _build_sales_base_cte(
     editora_filter: Optional[str],
     item_query: Optional[str],
     include_cost: bool = True,
+    genero_filter: Optional[str] = None,
 ) -> Tuple[str, List[Any]]:
     """
     Constrói CTE READ-ONLY (WITH (NOLOCK)) unificando Vendas (`NF_MESTRE` + `NF_ITENS`)
@@ -535,6 +536,7 @@ def _build_sales_base_cte(
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(320)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(NULLIF(ED.NOM_EDITORA, ''), N'(SEM EDITORA)')))) AS NVARCHAR(200)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(GN.NOM_GENERO, ''), N'(SEM ASSUNTO)'))) AS NVARCHAR(180)) AS genero,
             CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_vendida,
             CAST(0.0 AS FLOAT) AS qtd_devolvida,
             CAST(ISNULL(NFI.VLR_BRUTO_ITEM, ISNULL(NFI.VLR_LIQUIDO_ITEM, 0)) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS valor_bruto,
@@ -556,6 +558,7 @@ def _build_sales_base_cte(
             ON LE.COD_EMPRESA = NF.COD_EMPRESA AND LE.COD_FILIAL = NF.COD_FILIAL AND LE.COD_LOCAL = COALESCE(PV.COD_LOCAL, PF.COD_LOCAL)
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO GN WITH (NOLOCK) ON GN.COD_GENERO = I.COD_GENERO
         {cost_apply_nf}
         WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
           AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
@@ -584,6 +587,7 @@ def _build_sales_base_cte(
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(320)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(NULLIF(ED.NOM_EDITORA, ''), N'(SEM EDITORA)')))) AS NVARCHAR(200)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(GN.NOM_GENERO, ''), N'(SEM ASSUNTO)'))) AS NVARCHAR(180)) AS genero,
             CAST(0.0 AS FLOAT) AS qtd_vendida,
             CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT) AS qtd_devolvida,
             CAST(0.0 AS FLOAT) AS valor_bruto,
@@ -605,6 +609,7 @@ def _build_sales_base_cte(
             ON LE.COD_EMPRESA = NF.COD_EMPRESA AND LE.COD_FILIAL = NF.COD_FILIAL AND LE.COD_LOCAL = COALESCE(PV.COD_LOCAL, PF.COD_LOCAL)
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO GN WITH (NOLOCK) ON GN.COD_GENERO = I.COD_GENERO
         {cost_apply_nf}
         WHERE NF.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
           AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
@@ -629,6 +634,7 @@ def _build_sales_base_cte(
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100)) AS isbn,
             CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(320)) AS titulo,
             CAST(RTRIM(LTRIM(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(NULLIF(ED.NOM_EDITORA, ''), N'(SEM EDITORA)')))) AS NVARCHAR(200)) AS editora,
+            CAST(RTRIM(LTRIM(ISNULL(NULLIF(GN.NOM_GENERO, ''), N'(SEM ASSUNTO)'))) AS NVARCHAR(180)) AS genero,
             CAST(0.0 AS FLOAT) AS qtd_vendida,
             CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT) AS qtd_devolvida,
             CAST(0.0 AS FLOAT) AS valor_bruto,
@@ -648,6 +654,7 @@ def _build_sales_base_cte(
             ON LE.COD_EMPRESA = NE.COD_EMPRESA AND LE.COD_FILIAL = NE.COD_FILIAL AND LE.COD_LOCAL = COALESCE(NE.COD_LOCAL, PF.COD_LOCAL)
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = INF.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO GN WITH (NOLOCK) ON GN.COD_GENERO = I.COD_GENERO
         {cost_apply_ne}
         WHERE NE.DAT_EMISSAO_NF >= CONVERT(DATETIME, %s, 120)
           AND NE.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
@@ -672,6 +679,10 @@ def _build_sales_base_cte(
     if editora_filter and editora_filter.strip():
         filter_parts.append("UPPER(U.editora) LIKE UPPER(%s)")
         params.append(f"%{editora_filter.strip()}%")
+
+    if genero_filter and genero_filter.strip():
+        filter_parts.append("UPPER(U.genero) LIKE UPPER(%s)")
+        params.append(f"%{genero_filter.strip()}%")
 
     if item_query and item_query.strip():
         iq = item_query.strip()
@@ -761,6 +772,22 @@ def _fetch_horus_editoras(sql_client: HorusSQLClient) -> List[str]:
         return [str(r.get("editora") or "").strip() for r in (rows or []) if str(r.get("editora") or "").strip()]
     except Exception as exc:
         logger.warning("[HorusSalesDashboard] Aviso ao listar editoras: %s", exc)
+        return []
+
+
+def _fetch_horus_generos(sql_client: HorusSQLClient) -> List[str]:
+    sql = """
+        SELECT DISTINCT TOP (400)
+            CAST(RTRIM(LTRIM(GN.NOM_GENERO)) AS NVARCHAR(180)) AS genero
+        FROM TABELA_GENERO GN WITH (NOLOCK)
+        WHERE RTRIM(LTRIM(ISNULL(GN.NOM_GENERO, ''))) <> ''
+        ORDER BY 1 ASC
+    """
+    try:
+        rows = sql_client.query(sql, max_rows=400)
+        return [str(r.get("genero") or "").strip() for r in (rows or []) if str(r.get("genero") or "").strip()]
+    except Exception as exc:
+        logger.warning("[HorusSalesDashboard] Aviso ao listar gêneros/assuntos: %s", exc)
         return []
 
 
@@ -1043,6 +1070,7 @@ def get_sales_dashboard_filters_meta(
             "branches": [],
             "locais": [],
             "editoras": [],
+            "generos": [],
             "today": _today_brt().isoformat(),
             "current_year_month": _today_brt().strftime("%Y-%m"),
             "permissions": {
@@ -1058,6 +1086,7 @@ def get_sales_dashboard_filters_meta(
         sql_client = HorusSQLClient(db, cid)
         locais = _fetch_horus_locais(sql_client, branches)
         editoras = _fetch_horus_editoras(sql_client)
+        generos = _fetch_horus_generos(sql_client)
     except HorusSQLConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -1071,6 +1100,7 @@ def get_sales_dashboard_filters_meta(
         "branches": branches,
         "locais": locais,
         "editoras": editoras,
+        "generos": generos,
     }
     _META_CACHE[cache_key] = (now, payload)
     _prune_cache(_META_CACHE, _META_TTL_SECONDS)
@@ -1098,10 +1128,13 @@ def get_sales_dashboard_overview(
     branch_ids: Optional[str] = Query(None),
     local_keys: Optional[str] = Query(None),
     editora: Optional[str] = Query(None),
+    genero: Optional[str] = Query(None),
     item_query: Optional[str] = Query(None),
     include_returns: bool = Query(True),
+    sort_by: Literal["value", "quantity"] = Query("value"),
     top_items_limit: int = Query(50, ge=10, le=200),
     top_publishers_limit: int = Query(50, ge=10, le=200),
+    top_genres_limit: int = Query(50, ge=10, le=200),
     force_refresh: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: Any = Depends(get_current_user),
@@ -1145,6 +1178,7 @@ def get_sales_dashboard_overview(
     # Se alguma filial em SellerBranch restringe cod_local e usuário não passou local_keys explícito,
     # mantemos todas as notas da filial ou aplicamos restrição se todas definirem locais
     ed_clean = (editora or "").strip() or None
+    gen_clean = (genero or "").strip() or None
     iq_clean = (item_query or "").strip() or None
     ym_ref = d_to.strftime("%Y-%m")
 
@@ -1169,10 +1203,13 @@ def get_sales_dashboard_overview(
             "b": [b["id"] for b in target_branches],
             "l": parsed_locals,
             "ed": ed_clean,
+            "gen": gen_clean,
             "iq": iq_clean,
             "ret": include_returns,
+            "sb": sort_by,
             "ti": top_items_limit,
             "tp": top_publishers_limit,
+            "tg": top_genres_limit,
             "g": goals_sig,
         },
         sort_keys=True,
@@ -1207,6 +1244,12 @@ def get_sales_dashboard_overview(
         editora_filter=ed_clean,
         item_query=iq_clean,
         include_cost=True,
+        genero_filter=gen_clean,
+    )
+    rank_order_sql = (
+        "SUM(qtd_vendida - qtd_devolvida) DESC, SUM(valor_liquido - valor_devolvido) DESC"
+        if sort_by == "quantity"
+        else "SUM(valor_liquido - valor_devolvido) DESC, SUM(qtd_vendida - qtd_devolvida) DESC"
     )
 
     try:
@@ -1255,9 +1298,30 @@ def get_sales_dashboard_overview(
                 SUM(valor_com_custo) AS valor_com_custo
             FROM BaseRows
             GROUP BY editora
-            ORDER BY SUM(valor_liquido - valor_devolvido) DESC
+            ORDER BY {rank_order_sql}
         """
         pub_rows = sql_client.query(sql_publishers, params=tuple(base_params), max_rows=top_publishers_limit) or []
+
+        # 2B. Ranking por Assunto / Gênero (TABELA_GENERO — TOP N)
+        sql_genres = f"""
+            {base_cte}
+            SELECT TOP ({int(top_genres_limit)})
+                genero,
+                COUNT(DISTINCT cod_nf_venda) AS qtd_cupons,
+                COUNT(DISTINCT cod_item) AS qtd_skus,
+                SUM(qtd_vendida) AS qtd_vendida,
+                SUM(qtd_devolvida) AS qtd_devolvida,
+                SUM(valor_bruto) AS valor_bruto,
+                SUM(valor_liquido) AS valor_liquido,
+                SUM(valor_devolvido) AS valor_devolvido,
+                SUM(valor_liquido - valor_devolvido) AS venda_liquida_real,
+                SUM(custo_vendido - custo_devolvido) AS custo_liquido,
+                SUM(valor_com_custo) AS valor_com_custo
+            FROM BaseRows
+            GROUP BY genero
+            ORDER BY {rank_order_sql}
+        """
+        genre_rows = sql_client.query(sql_genres, params=tuple(base_params), max_rows=top_genres_limit) or []
 
         # 3. Ranking por Itens / ISBN (TOP N)
         sql_items = f"""
@@ -1267,6 +1331,7 @@ def get_sales_dashboard_overview(
                 MAX(isbn) AS isbn,
                 MAX(titulo) AS titulo,
                 MAX(editora) AS editora,
+                MAX(genero) AS genero,
                 COUNT(DISTINCT cod_nf_venda) AS qtd_cupons,
                 COUNT(DISTINCT CAST(cod_empresa AS VARCHAR(10)) + ':' + CAST(cod_filial AS VARCHAR(10)) + ':' + CAST(cod_local AS VARCHAR(10))) AS qtd_locais,
                 SUM(qtd_vendida) AS qtd_vendida,
@@ -1279,7 +1344,7 @@ def get_sales_dashboard_overview(
                 SUM(valor_com_custo) AS valor_com_custo
             FROM BaseRows
             GROUP BY cod_item
-            ORDER BY SUM(valor_liquido - valor_devolvido) DESC
+            ORDER BY {rank_order_sql}
         """
         item_rows = sql_client.query(sql_items, params=tuple(base_params), max_rows=top_items_limit) or []
 
@@ -1309,6 +1374,7 @@ def get_sales_dashboard_overview(
                 editora_filter=ed_clean,
                 item_query=iq_clean,
                 include_cost=False,
+                genero_filter=gen_clean,
             )
             sql_today = f"""
                 {today_cte}
@@ -1361,6 +1427,7 @@ def get_sales_dashboard_overview(
                 editora_filter=ed_clean,
                 item_query=iq_clean,
                 include_cost=True,
+                genero_filter=gen_clean,
             )
             sql_prev = f"""
                 {prev_cte}
@@ -1713,9 +1780,11 @@ def get_sales_dashboard_overview(
             "devolucao_pct": dev_pct,
             "venda_liquida_real": v_real,
             "share_pct": share_pct,
+            "share_qtd_pct": round(((q_v - q_d) / max(1.0, tot_qtd - tot_qtd_dev)) * 100.0, 2) if (tot_qtd - tot_qtd_dev) > 0 else 0.0,
             "qtd_cupons": q_cup,
             "qtd_vendida": q_v,
             "qtd_devolvida": q_d,
+            "qtd_liquida": max(0, q_v - q_d),
             "ticket_medio": round(v_real / q_cup, 2) if q_cup > 0 else 0.0,
             "pa": round(q_v / q_cup, 2) if q_cup > 0 else 0.0,
             "desconto_pct": desc_pct,
@@ -1734,7 +1803,10 @@ def get_sales_dashboard_overview(
             "goal": g_metrics,
         })
 
-    by_local.sort(key=lambda x: (-x["venda_liquida_real"], x["local_estoque"]))
+    if sort_by == "quantity":
+        by_local.sort(key=lambda x: (-x["qtd_liquida"], -x["venda_liquida_real"], x["local_estoque"]))
+    else:
+        by_local.sort(key=lambda x: (-x["venda_liquida_real"], -x["qtd_liquida"], x["local_estoque"]))
 
     # ── Montagem da Série Diária (preenchendo dias sem movimento no intervalo) ─
     daily_series: List[Dict[str, Any]] = []
@@ -1791,6 +1863,7 @@ def get_sales_dashboard_overview(
             })
 
     # ── Montagem do Ranking por Editoras ────────────────────────────────────
+    tot_qtd_liq_all = max(0.0, tot_qtd - tot_qtd_dev)
     by_publisher: List[Dict[str, Any]] = []
     for r in pub_rows:
         v_bruto = round(_safe_float(r.get("valor_bruto")), 2)
@@ -1814,6 +1887,39 @@ def get_sales_dashboard_overview(
             "valor_devolvido": v_dev,
             "venda_liquida_real": v_real,
             "share_pct": round((v_real / tot_real) * 100.0, 2) if tot_real > 0 else 0.0,
+            "share_qtd_pct": round((q_liq / tot_qtd_liq_all) * 100.0, 2) if tot_qtd_liq_all > 0 else 0.0,
+            "preco_medio": round(v_liq / q_v, 2) if q_v > 0 else 0.0,
+            "desconto_pct": round(((v_bruto - v_liq) / v_bruto) * 100.0, 2) if v_bruto > 0 else 0.0,
+            "custo_total": c_liq,
+            "margem_estimada_valor": m_val,
+            "margem_estimada_pct": m_pct,
+        })
+
+    # ── Montagem do Ranking por Assunto / Gênero (TABELA_GENERO) ───────────
+    by_genre: List[Dict[str, Any]] = []
+    for r in genre_rows:
+        v_bruto = round(_safe_float(r.get("valor_bruto")), 2)
+        v_liq = round(_safe_float(r.get("valor_liquido")), 2)
+        v_dev = round(_safe_float(r.get("valor_devolvido")), 2)
+        v_real = round(_safe_float(r.get("venda_liquida_real")), 2)
+        q_v = _safe_int(r.get("qtd_vendida"))
+        q_d = _safe_int(r.get("qtd_devolvida"))
+        q_liq = q_v - q_d
+        c_liq = round(_safe_float(r.get("custo_liquido")), 2)
+        m_val, m_pct = _compute_margin_metrics(_safe_float(r.get("valor_com_custo")), c_liq)
+        by_genre.append({
+            "genero": str(r.get("genero") or "(SEM ASSUNTO)").strip(),
+            "qtd_cupons": _safe_int(r.get("qtd_cupons")),
+            "qtd_skus": _safe_int(r.get("qtd_skus")),
+            "qtd_vendida": q_v,
+            "qtd_devolvida": q_d,
+            "qtd_liquida": q_liq,
+            "valor_bruto": v_bruto,
+            "valor_liquido": v_liq,
+            "valor_devolvido": v_dev,
+            "venda_liquida_real": v_real,
+            "share_pct": round((v_real / tot_real) * 100.0, 2) if tot_real > 0 else 0.0,
+            "share_qtd_pct": round((q_liq / tot_qtd_liq_all) * 100.0, 2) if tot_qtd_liq_all > 0 else 0.0,
             "preco_medio": round(v_liq / q_v, 2) if q_v > 0 else 0.0,
             "desconto_pct": round(((v_bruto - v_liq) / v_bruto) * 100.0, 2) if v_bruto > 0 else 0.0,
             "custo_total": c_liq,
@@ -1857,6 +1963,7 @@ def get_sales_dashboard_overview(
             "isbn": str(r.get("isbn") or "").strip(),
             "titulo": str(r.get("titulo") or f"Item #{ci}").strip(),
             "editora": str(r.get("editora") or "(SEM EDITORA)").strip(),
+            "genero": str(r.get("genero") or "(SEM ASSUNTO)").strip(),
             "qtd_cupons": _safe_int(r.get("qtd_cupons")),
             "qtd_locais": _safe_int(r.get("qtd_locais")),
             "qtd_vendida": q_v,
@@ -1867,6 +1974,7 @@ def get_sales_dashboard_overview(
             "valor_devolvido": v_dev,
             "venda_liquida_real": v_real,
             "share_pct": round((v_real / tot_real) * 100.0, 2) if tot_real > 0 else 0.0,
+            "share_qtd_pct": round((q_liq / tot_qtd_liq_all) * 100.0, 2) if tot_qtd_liq_all > 0 else 0.0,
             "preco_medio": round(v_liq / q_v, 2) if q_v > 0 else 0.0,
             "desconto_pct": round(((v_bruto - v_liq) / v_bruto) * 100.0, 2) if v_bruto > 0 else 0.0,
             "custo_unitario": custo_unit,
@@ -1960,9 +2068,11 @@ def get_sales_dashboard_overview(
         "alerts": alerts,
         "daily_series": daily_series,
         "by_local": by_local,
+        "by_genre": by_genre,
         "by_publisher": by_publisher,
         "by_item": by_item,
         "meta": {
+            "sort_by": sort_by,
             "elapsed_ms": elapsed_ms,
             "from_cache": False,
             "cache_age_seconds": 0,
@@ -2404,6 +2514,8 @@ def _build_consignment_sql_pack(
     editora_filter: Optional[str],
     item_query: Optional[str],
     top_limit: int,
+    sort_by: str = "value",
+    genero_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Monta o pacote de queries READ-ONLY (WITH (NOLOCK)) para Acertos de Consignação:
@@ -2415,7 +2527,18 @@ def _build_consignment_sql_pack(
     dt_to = f"{dt_to_iso} 23:59:59"
     p_clean = (partner_query or "").strip()
     ed_clean = (editora_filter or "").strip()
+    gen_clean = (genero_filter or "").strip()
     iq_clean = (item_query or "").strip()
+    c_item_order_sql = (
+        "SUM(CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT)) DESC, SUM(CAST(ISNULL(INF.VLR_LIQUIDO_ITEM, 0) * ISNULL(INF.QTD_ITENS, 0) AS FLOAT)) DESC"
+        if sort_by == "quantity"
+        else "SUM(CAST(ISNULL(INF.VLR_LIQUIDO_ITEM, 0) * ISNULL(INF.QTD_ITENS, 0) AS FLOAT)) DESC, SUM(CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT)) DESC"
+    )
+    v_item_order_sql = (
+        "SUM(CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT)) DESC, SUM(CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT)) DESC"
+        if sort_by == "quantity"
+        else "SUM(CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT)) DESC, SUM(CAST(ISNULL(NFI.QTD_ITENS, 0) AS FLOAT)) DESC"
+    )
 
     if contract_type == "C":
         where_pairs_ne = _format_branch_pairs_where(target_branches, "NE")
@@ -2429,11 +2552,14 @@ def _build_consignment_sql_pack(
         if p_clean:
             nf_extra.append("UPPER(ISNULL(F.NOM_PARCEIRO, '')) LIKE UPPER(%s)")
             nf_params.append(f"%{p_clean}%")
-        if ed_clean or iq_clean:
+        if ed_clean or gen_clean or iq_clean:
             sub_parts: List[str] = []
             if ed_clean:
                 sub_parts.append("UPPER(ISNULL(NULLIF(EDX.NOM_FANTASIA, ''), ISNULL(EDX.NOM_EDITORA, ''))) LIKE UPPER(%s)")
                 nf_params.append(f"%{ed_clean}%")
+            if gen_clean:
+                sub_parts.append("UPPER(ISNULL(GNX.NOM_GENERO, '')) LIKE UPPER(%s)")
+                nf_params.append(f"%{gen_clean}%")
             if iq_clean:
                 like_iq = f"%{iq_clean}%"
                 if iq_clean.isdigit():
@@ -2446,6 +2572,7 @@ def _build_consignment_sql_pack(
                 "EXISTS (SELECT 1 FROM ITENS_NOTAS_FISCAIS INFX WITH (NOLOCK) "
                 "LEFT JOIN ITENS_ESTOQUE_GERAL IX WITH (NOLOCK) ON IX.COD_ITEM = INFX.COD_ITEM "
                 "LEFT JOIN EDITORA EDX WITH (NOLOCK) ON EDX.COD_EDITORA = IX.COD_EDITORA "
+                "LEFT JOIN TABELA_GENERO GNX WITH (NOLOCK) ON GNX.COD_GENERO = IX.COD_GENERO "
                 "WHERE INFX.COD_EMPRESA = NE.COD_EMPRESA AND INFX.COD_FILIAL = NE.COD_FILIAL "
                 f"AND INFX.COD_NF_ENTRADA = NE.COD_NF_ENTRADA AND {' AND '.join(sub_parts)})"
             )
@@ -2547,6 +2674,9 @@ def _build_consignment_sql_pack(
         if ed_clean:
             it_extra.append("UPPER(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(ED.NOM_EDITORA, ''))) LIKE UPPER(%s)")
             it_params.append(f"%{ed_clean}%")
+        if gen_clean:
+            it_extra.append("UPPER(ISNULL(GN.NOM_GENERO, '')) LIKE UPPER(%s)")
+            it_params.append(f"%{gen_clean}%")
         if iq_clean:
             like_iq = f"%{iq_clean}%"
             if iq_clean.isdigit():
@@ -2563,6 +2693,7 @@ def _build_consignment_sql_pack(
                 MAX(CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100))) AS isbn,
                 MAX(CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(320))) AS titulo,
                 MAX(CAST(RTRIM(LTRIM(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(NULLIF(ED.NOM_EDITORA, ''), N'(SEM EDITORA)')))) AS NVARCHAR(200))) AS editora,
+                MAX(CAST(RTRIM(LTRIM(ISNULL(NULLIF(GN.NOM_GENERO, ''), N'(SEM ASSUNTO)'))) AS NVARCHAR(180))) AS genero,
                 MAX(CAST(RTRIM(LTRIM(ISNULL(F.NOM_PARCEIRO, ''))) AS NVARCHAR(250))) AS parceiro_principal,
                 COUNT(DISTINCT NE.COD_NF_ENTRADA) AS qtd_acertos,
                 COUNT(DISTINCT NE.COD_FORNECEDOR) AS qtd_parceiros,
@@ -2579,6 +2710,7 @@ def _build_consignment_sql_pack(
                 ON C.COD_EMPRESA = NE.COD_EMPRESA AND C.COD_FILIAL = NE.COD_FILIAL AND C.COD_CTR = NE.COD_CTR
             LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = INF.COD_ITEM
             LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+            LEFT JOIN TABELA_GENERO GN WITH (NOLOCK) ON GN.COD_GENERO = I.COD_GENERO
             OUTER APPLY (
                 SELECT TOP 1 CAST(RTRIM(LTRIM(ISNULL(FG.NOM_FORNECEDOR, FG.NOM_FANTASIA))) AS NVARCHAR(250)) AS NOM_PARCEIRO
                 FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
@@ -2594,7 +2726,7 @@ def _build_consignment_sql_pack(
               AND COALESCE(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) <= CONVERT(DATETIME, %s, 120)
               {it_extra_sql}
             GROUP BY INF.COD_ITEM
-            ORDER BY SUM(CAST(ISNULL(INF.VLR_LIQUIDO_ITEM, 0) * ISNULL(INF.QTD_ITENS, 0) AS FLOAT)) DESC
+            ORDER BY {c_item_order_sql}
         """
 
         # Contratos ativos de compra ('C') por Fornecedor (Saldo Consignado em Aberto + Taxa de Giro)
@@ -2680,11 +2812,14 @@ def _build_consignment_sql_pack(
     if p_clean:
         nf_extra.append("(UPPER(ISNULL(CLI.NOM_CLI, '')) LIKE UPPER(%s) OR UPPER(ISNULL(C.DESC_COD_CTR, '')) LIKE UPPER(%s))")
         nf_params.extend([f"%{p_clean}%", f"%{p_clean}%"])
-    if ed_clean or iq_clean:
+    if ed_clean or gen_clean or iq_clean:
         sub_parts = []
         if ed_clean:
             sub_parts.append("UPPER(ISNULL(NULLIF(EDX.NOM_FANTASIA, ''), ISNULL(EDX.NOM_EDITORA, ''))) LIKE UPPER(%s)")
             nf_params.append(f"%{ed_clean}%")
+        if gen_clean:
+            sub_parts.append("UPPER(ISNULL(GNX.NOM_GENERO, '')) LIKE UPPER(%s)")
+            nf_params.append(f"%{gen_clean}%")
         if iq_clean:
             like_iq = f"%{iq_clean}%"
             if iq_clean.isdigit():
@@ -2697,6 +2832,7 @@ def _build_consignment_sql_pack(
             "EXISTS (SELECT 1 FROM NF_ITENS NFIX WITH (NOLOCK) "
             "LEFT JOIN ITENS_ESTOQUE_GERAL IX WITH (NOLOCK) ON IX.COD_ITEM = NFIX.COD_ITEM "
             "LEFT JOIN EDITORA EDX WITH (NOLOCK) ON EDX.COD_EDITORA = IX.COD_EDITORA "
+            "LEFT JOIN TABELA_GENERO GNX WITH (NOLOCK) ON GNX.COD_GENERO = IX.COD_GENERO "
             "WHERE NFIX.COD_EMPRESA = NF.COD_EMPRESA AND NFIX.COD_FILIAL = NF.COD_FILIAL "
             f"AND NFIX.COD_NF = NF.COD_NF AND {' AND '.join(sub_parts)})"
         )
@@ -2789,6 +2925,9 @@ def _build_consignment_sql_pack(
     if ed_clean:
         it_extra.append("UPPER(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(ED.NOM_EDITORA, ''))) LIKE UPPER(%s)")
         it_params.append(f"%{ed_clean}%")
+    if gen_clean:
+        it_extra.append("UPPER(ISNULL(GN.NOM_GENERO, '')) LIKE UPPER(%s)")
+        it_params.append(f"%{gen_clean}%")
     if iq_clean:
         like_iq = f"%{iq_clean}%"
         if iq_clean.isdigit():
@@ -2805,6 +2944,7 @@ def _build_consignment_sql_pack(
             MAX(CAST(RTRIM(LTRIM(ISNULL(NULLIF(I.COD_BARRA_ITEM, ''), ISNULL(I.COD_ISBN_ITEM, '')))) AS NVARCHAR(100))) AS isbn,
             MAX(CAST(RTRIM(LTRIM(ISNULL(I.NOM_ITEM, ''))) AS NVARCHAR(320))) AS titulo,
             MAX(CAST(RTRIM(LTRIM(ISNULL(NULLIF(ED.NOM_FANTASIA, ''), ISNULL(NULLIF(ED.NOM_EDITORA, ''), N'(SEM EDITORA)')))) AS NVARCHAR(200))) AS editora,
+            MAX(CAST(RTRIM(LTRIM(ISNULL(NULLIF(GN.NOM_GENERO, ''), N'(SEM ASSUNTO)'))) AS NVARCHAR(180))) AS genero,
             MAX(CAST(RTRIM(LTRIM(ISNULL(CLI.NOM_CLI, ''))) AS NVARCHAR(250))) AS parceiro_principal,
             COUNT(DISTINCT NF.COD_NF) AS qtd_acertos,
             COUNT(DISTINCT NF.COD_CLI) AS qtd_parceiros,
@@ -2824,6 +2964,7 @@ def _build_consignment_sql_pack(
         LEFT JOIN CLIENTES CLI WITH (NOLOCK) ON CLI.COD_CLI = NF.COD_CLI
         LEFT JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK) ON I.COD_ITEM = NFI.COD_ITEM
         LEFT JOIN EDITORA ED WITH (NOLOCK) ON ED.COD_EDITORA = I.COD_EDITORA
+        LEFT JOIN TABELA_GENERO GN WITH (NOLOCK) ON GN.COD_GENERO = I.COD_GENERO
         WHERE {where_pairs_nf}
           AND ISNULL(NF.SIT_NF, '') NOT IN ('C', 'CAN')
           AND RTRIM(LTRIM(ISNULL(PF.IDENTIFICADOR, ''))) = 'SVENDA'
@@ -2833,7 +2974,7 @@ def _build_consignment_sql_pack(
           AND NF.DAT_EMISSAO_NF <= CONVERT(DATETIME, %s, 120)
           {it_extra_sql}
         GROUP BY NFI.COD_ITEM
-        ORDER BY SUM(CAST(ISNULL(NFI.VLR_LIQUIDO_ITEM, 0) * ISNULL(NFI.QTD_ITENS, 0) AS FLOAT)) DESC
+        ORDER BY {v_item_order_sql}
     """
 
     ctr_extra = ""
@@ -2910,7 +3051,9 @@ def get_consignment_dashboard_overview(
     partner_cod: Optional[int] = Query(None),
     partner_query: Optional[str] = Query(None),
     editora: Optional[str] = Query(None),
+    genero: Optional[str] = Query(None),
     item_query: Optional[str] = Query(None),
+    sort_by: Literal["value", "quantity"] = Query("value"),
     top_limit: int = Query(60, ge=10, le=200),
     force_refresh: bool = Query(False),
     db: Session = Depends(get_db),
@@ -2970,7 +3113,9 @@ def get_consignment_dashboard_overview(
             "pc": partner_cod,
             "pq": (partner_query or "").strip(),
             "ed": (editora or "").strip(),
+            "gen": (genero or "").strip(),
             "iq": (item_query or "").strip(),
+            "sb": sort_by,
             "tl": top_limit,
         },
         sort_keys=True,
@@ -3004,6 +3149,8 @@ def get_consignment_dashboard_overview(
         editora_filter=editora,
         item_query=item_query,
         top_limit=top_limit,
+        sort_by=sort_by,
+        genero_filter=genero,
     )
 
     branch_name_by_pair = {
@@ -3262,7 +3409,10 @@ def get_consignment_dashboard_overview(
             "valor_vencido": round(p_ent["valor_vencido"], 2),
         })
 
-    by_partner.sort(key=lambda x: (-x["valor_acertado"], -x["saldo_consignado_aberto_valor"], x["nome"]))
+    if sort_by == "quantity":
+        by_partner.sort(key=lambda x: (-x["qtd_exemplares"], -x["valor_acertado"], x["nome"]))
+    else:
+        by_partner.sort(key=lambda x: (-x["valor_acertado"], -x["saldo_consignado_aberto_valor"], x["nome"]))
 
     by_item: List[Dict[str, Any]] = []
     for ir in item_rows:
@@ -3275,6 +3425,7 @@ def get_consignment_dashboard_overview(
             "isbn": str(ir.get("isbn") or "").strip(),
             "titulo": str(ir.get("titulo") or f"Item #{ci}").strip(),
             "editora": str(ir.get("editora") or "(SEM EDITORA)").strip(),
+            "genero": str(ir.get("genero") or "(SEM ASSUNTO)").strip(),
             "parceiro_principal": str(ir.get("parceiro_principal") or "").strip(),
             "qtd_acertos": _safe_int(ir.get("qtd_acertos")),
             "qtd_parceiros": _safe_int(ir.get("qtd_parceiros")),

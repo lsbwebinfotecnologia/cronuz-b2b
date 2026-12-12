@@ -26,6 +26,7 @@ import {
   ShoppingBag,
   SlidersHorizontal,
   Store,
+  Tag,
   Target,
   TrendingUp,
   X,
@@ -56,8 +57,8 @@ import {
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
 type PeriodPreset = 'today' | 'yesterday' | '7d' | 'mtd' | 'prev_month' | 'custom';
-type ActiveTab = 'overview' | 'locals' | 'publishers' | 'items' | 'consignment';
-type LocalSortKey = 'sales_desc' | 'goal_asc' | 'goal_desc' | 'discount_desc' | 'margin_desc' | 'today_desc';
+type ActiveTab = 'overview' | 'locals' | 'genres' | 'publishers' | 'items' | 'consignment';
+type LocalSortKey = 'sales_desc' | 'qty_desc' | 'goal_asc' | 'goal_desc' | 'discount_desc' | 'margin_desc' | 'today_desc';
 
 function toIsoDate(d: Date): string {
   const y = d.getFullYear();
@@ -196,6 +197,8 @@ export default function HorusSalesDashboardPage() {
   const [selectedBranchIds, setSelectedBranchIds] = useState<number[]>([]);
   const [selectedLocalKeys, setSelectedLocalKeys] = useState<string[]>([]);
   const [selectedEditora, setSelectedEditora] = useState<string>('');
+  const [selectedGenero, setSelectedGenero] = useState<string>('');
+  const [sortBy, setSortBy] = useState<'value' | 'quantity'>('value');
   const [itemQuery, setItemQuery] = useState<string>('');
   const [itemQueryDraft, setItemQueryDraft] = useState<string>('');
   const [includeReturns, setIncludeReturns] = useState<boolean>(true);
@@ -209,6 +212,7 @@ export default function HorusSalesDashboardPage() {
   // Navegação & controles de UI
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [localSort, setLocalSort] = useState<LocalSortKey>('sales_desc');
+  const [genreSearch, setGenreSearch] = useState<string>('');
   const [pubSearch, setPubSearch] = useState<string>('');
   const [itemSearchLocal, setItemSearchLocal] = useState<string>('');
   const [onlyRuptureItems, setOnlyRuptureItems] = useState<boolean>(false);
@@ -292,13 +296,16 @@ export default function HorusSalesDashboardPage() {
           date_to: dateTo,
           compare_mode: compareMode,
           include_returns: String(includeReturns),
+          sort_by: sortBy,
           top_items_limit: '60',
           top_publishers_limit: '60',
+          top_genres_limit: '60',
         });
         if (isMaster && selectedCompanyId) qs.set('company_id', String(selectedCompanyId));
         if (selectedBranchIds.length > 0) qs.set('branch_ids', selectedBranchIds.join(','));
         if (selectedLocalKeys.length > 0) qs.set('local_keys', selectedLocalKeys.join(','));
         if (selectedEditora.trim()) qs.set('editora', selectedEditora.trim());
+        if (selectedGenero.trim()) qs.set('genero', selectedGenero.trim());
         if (itemQuery.trim()) qs.set('item_query', itemQuery.trim());
         if (forceRefresh) qs.set('force_refresh', 'true');
 
@@ -328,6 +335,8 @@ export default function HorusSalesDashboardPage() {
       selectedBranchIds,
       selectedLocalKeys,
       selectedEditora,
+      selectedGenero,
+      sortBy,
       itemQuery,
     ]
   );
@@ -364,6 +373,7 @@ export default function HorusSalesDashboardPage() {
     setSelectedBranchIds([]);
     setSelectedLocalKeys([]);
     setSelectedEditora('');
+    setSelectedGenero('');
     setItemQuery('');
     setItemQueryDraft('');
     setIncludeReturns(true);
@@ -373,14 +383,22 @@ export default function HorusSalesDashboardPage() {
     selectedBranchIds.length +
     selectedLocalKeys.length +
     (selectedEditora ? 1 : 0) +
+    (selectedGenero ? 1 : 0) +
     (itemQuery ? 1 : 0) +
     (!includeReturns ? 1 : 0);
+
+  const handleGlobalSortChange = (next: 'value' | 'quantity') => {
+    setSortBy(next);
+    setLocalSort(next === 'quantity' ? 'qty_desc' : 'sales_desc');
+  };
 
   // Ordenação do ranking de locais
   const sortedLocals = useMemo(() => {
     const list = [...(data?.by_local || [])];
     list.sort((a, b) => {
       switch (localSort) {
+        case 'qty_desc':
+          return (b.qtd_liquida ?? b.qtd_vendida) - (a.qtd_liquida ?? a.qtd_vendida) || b.venda_liquida_real - a.venda_liquida_real;
         case 'goal_asc': {
           const av = a.goal.attainment_pct ?? 9999;
           const bv = b.goal.attainment_pct ?? 9999;
@@ -404,6 +422,13 @@ export default function HorusSalesDashboardPage() {
     return list;
   }, [data?.by_local, localSort]);
 
+  const filteredGenres = useMemo(() => {
+    const q = genreSearch.trim().toLowerCase();
+    const list = data?.by_genre || [];
+    if (!q) return list;
+    return list.filter((g) => g.genero.toLowerCase().includes(q));
+  }, [data?.by_genre, genreSearch]);
+
   const filteredPublishers = useMemo(() => {
     const q = pubSearch.trim().toLowerCase();
     const list = data?.by_publisher || [];
@@ -422,7 +447,8 @@ export default function HorusSalesDashboardPage() {
         (i) =>
           i.titulo.toLowerCase().includes(q) ||
           i.isbn.toLowerCase().includes(q) ||
-          i.editora.toLowerCase().includes(q)
+          i.editora.toLowerCase().includes(q) ||
+          (i.genero || '').toLowerCase().includes(q)
       );
     }
     return list;
@@ -465,6 +491,22 @@ export default function HorusSalesDashboardPage() {
     );
     XLSX.utils.book_append_sheet(wb, lojasSheet, 'Lojas');
 
+    const assuntosSheet = XLSX.utils.json_to_sheet(
+      (data.by_genre || []).map((g, idx) => ({
+        '#': idx + 1,
+        'Assunto / Gênero': g.genero,
+        'Venda Líquida Real (R$)': g.venda_liquida_real,
+        'Share Valor (%)': g.share_pct,
+        'Exemplares Líquidos': g.qtd_liquida,
+        'Share Qtd (%)': g.share_qtd_pct ?? '',
+        SKUs: g.qtd_skus,
+        'Preço Médio (R$)': g.preco_medio,
+        'Desconto Médio (%)': g.desconto_pct,
+        'Margem Estimada (%)': g.margem_estimada_pct ?? '',
+      }))
+    );
+    XLSX.utils.book_append_sheet(wb, assuntosSheet, 'Assuntos');
+
     const editorasSheet = XLSX.utils.json_to_sheet(
       data.by_publisher.map((p, idx) => ({
         '#': idx + 1,
@@ -487,6 +529,7 @@ export default function HorusSalesDashboardPage() {
         ISBN: i.isbn,
         Título: i.titulo,
         Editora: i.editora,
+        'Assunto / Gênero': i.genero || '',
         'Qtd Líquida': i.qtd_liquida,
         'Venda Líquida Real (R$)': i.venda_liquida_real,
         'Preço Médio (R$)': i.preco_medio,
@@ -580,7 +623,7 @@ export default function HorusSalesDashboardPage() {
             )}
           </div>
           <p className="text-xs md:text-[13px] text-slate-500 dark:text-slate-400">
-            Visão consolidada multi-loja em tempo real · Ranking por Local de Estoque, Editoras, Itens e Metas.
+            Visão consolidada multi-loja em tempo real · Ranking por Local de Estoque, Assuntos (Gênero), Editoras, Itens e Metas.
             {data?.meta && (
               <span className="ml-2 text-slate-400 dark:text-slate-500">
                 ({data.meta.from_cache ? `cache ${data.meta.cache_age_seconds}s` : `${data.meta.elapsed_ms}ms`})
@@ -669,6 +712,36 @@ export default function HorusSalesDashboardPage() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* Alternador Global de Ordenação: Valor (R$) vs Quantidade (Ex.) */}
+            <div
+              className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 border border-slate-200 dark:border-slate-700"
+              role="group"
+              aria-label="Ordenar rankings por"
+            >
+              <button
+                type="button"
+                onClick={() => handleGlobalSortChange('value')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  sortBy === 'value'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                R$ Valor
+              </button>
+              <button
+                type="button"
+                onClick={() => handleGlobalSortChange('quantity')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  sortBy === 'quantity'
+                    ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Qtd Unidades
+              </button>
+            </div>
+
             {/* Comparativo */}
             <select
               value={compareMode}
@@ -728,7 +801,26 @@ export default function HorusSalesDashboardPage() {
         {/* Gaveta Expansível de Filtros */}
         {filtersOpen && (
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {/* Filtro de Assunto / Gênero */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Assunto / Gênero
+                </label>
+                <select
+                  value={selectedGenero}
+                  onChange={(e) => setSelectedGenero(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] text-slate-900 dark:text-white"
+                >
+                  <option value="">Todos os Assuntos</option>
+                  {(meta?.generos || []).map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {/* Filtro de Editora */}
               <div>
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -893,6 +985,16 @@ export default function HorusSalesDashboardPage() {
                 <X className="w-3.5 h-3.5" />
               </button>
             ))}
+            {selectedGenero && (
+              <button
+                type="button"
+                onClick={() => setSelectedGenero('')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-100 dark:bg-teal-500/20 text-teal-800 dark:text-teal-200 text-xs font-semibold cursor-pointer"
+              >
+                Assunto: {selectedGenero}
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
             {selectedEditora && (
               <button
                 type="button"
@@ -1245,6 +1347,7 @@ export default function HorusSalesDashboardPage() {
               [
                 { id: 'overview', label: 'Visão Geral', icon: BarChart3 },
                 { id: 'locals', label: `Lojas (${data.by_local.length})`, icon: Store },
+                { id: 'genres', label: `Assuntos (${(data.by_genre || []).length})`, icon: Tag },
                 { id: 'publishers', label: `Editoras (${data.by_publisher.length})`, icon: BookOpen },
                 { id: 'items', label: `Top Itens (${data.by_item.length})`, icon: Package, badge: ruptureCount },
                 ...(meta?.consignment_permissions?.any_enabled
@@ -1284,7 +1387,7 @@ export default function HorusSalesDashboardPage() {
             <div className="space-y-4 md:space-y-5">
               <DailySalesChart series={data.daily_series} todayIso={data.today_pulse.date} />
 
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {/* Top Lojas (Resumo rápido com WhatsApp) */}
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm flex flex-col">
                   <div className="flex items-center justify-between gap-2 mb-3">
@@ -1321,11 +1424,14 @@ export default function HorusSalesDashboardPage() {
                               {idx + 1}. {loc.local_estoque}
                             </button>
                             <span className="text-[13px] font-bold text-slate-900 dark:text-white shrink-0">
-                              {fmtCompactBRL(loc.venda_liquida_real)}
+                              {sortBy === 'quantity'
+                                ? `${fmtInt(loc.qtd_liquida ?? loc.qtd_vendida)} ex.`
+                                : fmtCompactBRL(loc.venda_liquida_real)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                             <span>
+                              {sortBy === 'quantity' ? `${fmtCompactBRL(loc.venda_liquida_real)} · ` : ''}
                               Hoje: <strong className={loc.no_sales_today ? 'text-rose-600' : 'text-emerald-600'}>{fmtCompactBRL(loc.today_venda_liquida_real)}</strong> · PA {fmtDec(loc.pa, 1)}
                             </span>
                             <div className="flex items-center gap-1.5">
@@ -1348,6 +1454,68 @@ export default function HorusSalesDashboardPage() {
                       );
                     })}
                     {data.by_local.length === 0 && (
+                      <p className="text-sm text-slate-500 text-center py-6">Sem vendas no período.</p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Top Assuntos / Gêneros (TABELA_GENERO) */}
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm flex flex-col">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <Tag className="w-4 h-4 text-teal-600" />
+                      Top Assuntos (Gênero)
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('genres')}
+                      className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Ver todos ({(data.by_genre || []).length})
+                    </button>
+                  </div>
+                  <div className="space-y-2.5 flex-1">
+                    {(data.by_genre || []).slice(0, 6).map((gen, idx) => {
+                      const barPct = sortBy === 'quantity' ? (gen.share_qtd_pct ?? gen.share_pct) : gen.share_pct;
+                      return (
+                        <button
+                          key={gen.genero}
+                          type="button"
+                          onClick={() =>
+                            setSelectedGenero((cur) => (cur === gen.genero ? '' : gen.genero))
+                          }
+                          className="w-full text-left rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-teal-300 p-2.5 space-y-1.5 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13px] font-bold text-slate-900 dark:text-white truncate">
+                              {idx + 1}. {gen.genero}
+                            </span>
+                            <span className="text-[13px] font-bold text-slate-900 dark:text-white shrink-0">
+                              {sortBy === 'quantity'
+                                ? `${fmtInt(gen.qtd_liquida)} ex.`
+                                : fmtCompactBRL(gen.venda_liquida_real)}
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-teal-500"
+                              style={{ width: `${Math.min(100, Math.max(2, barPct))}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                            <span>
+                              {sortBy === 'quantity'
+                                ? `${fmtCompactBRL(gen.venda_liquida_real)} · Share Qtd ${fmtPct(barPct, 1)}`
+                                : `${fmtInt(gen.qtd_liquida)} ex. · Share ${fmtPct(gen.share_pct, 1)}`}
+                            </span>
+                            <span>
+                              Margem {fmtPct(gen.margem_estimada_pct, 1)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {(data.by_genre || []).length === 0 && (
                       <p className="text-sm text-slate-500 text-center py-6">Sem vendas no período.</p>
                     )}
                   </div>
@@ -1383,18 +1551,24 @@ export default function HorusSalesDashboardPage() {
                             {idx + 1}. {pub.editora}
                           </span>
                           <span className="text-[13px] font-bold text-slate-900 dark:text-white shrink-0">
-                            {fmtCompactBRL(pub.venda_liquida_real)}
+                            {sortBy === 'quantity'
+                              ? `${fmtInt(pub.qtd_liquida)} ex.`
+                              : fmtCompactBRL(pub.venda_liquida_real)}
                           </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
                           <div
                             className="h-full rounded-full bg-violet-500"
-                            style={{ width: `${Math.min(100, Math.max(2, pub.share_pct))}%` }}
+                            style={{
+                              width: `${Math.min(100, Math.max(2, sortBy === 'quantity' ? (pub.share_qtd_pct ?? pub.share_pct) : pub.share_pct))}%`,
+                            }}
                           />
                         </div>
                         <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                           <span>
-                            {fmtInt(pub.qtd_liquida)} ex. · Share {fmtPct(pub.share_pct, 1)}
+                            {sortBy === 'quantity'
+                              ? `${fmtCompactBRL(pub.venda_liquida_real)} · Share Qtd ${fmtPct(pub.share_qtd_pct ?? pub.share_pct, 1)}`
+                              : `${fmtInt(pub.qtd_liquida)} ex. · Share ${fmtPct(pub.share_pct, 1)}`}
                           </span>
                           <span>
                             Margem {fmtPct(pub.margem_estimada_pct, 1)}
@@ -1442,12 +1616,14 @@ export default function HorusSalesDashboardPage() {
                               {idx + 1}. {it.titulo}
                             </span>
                             <span className="text-[13px] font-bold text-slate-900 dark:text-white shrink-0">
-                              {fmtCompactBRL(it.venda_liquida_real)}
+                              {sortBy === 'quantity'
+                                ? `${fmtInt(it.qtd_liquida)} ex.`
+                                : fmtCompactBRL(it.venda_liquida_real)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                             <span className="truncate">
-                              {it.editora} · <strong>{fmtInt(it.qtd_liquida)} ex.</strong>
+                              {it.editora} · <strong>{sortBy === 'quantity' ? fmtCompactBRL(it.venda_liquida_real) : `${fmtInt(it.qtd_liquida)} ex.`}</strong>
                             </span>
                             <span className={`px-1.5 py-0.5 rounded border text-xs font-bold shrink-0 ${rup.cls}`}>
                               Est: {fmtInt(it.estoque_atual)}
@@ -1483,7 +1659,8 @@ export default function HorusSalesDashboardPage() {
                     onChange={(e) => setLocalSort(e.target.value as LocalSortKey)}
                     className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-semibold text-slate-800 dark:text-slate-100"
                   >
-                    <option value="sales_desc">Maior Faturamento</option>
+                    <option value="sales_desc">Maior Faturamento (R$)</option>
+                    <option value="qty_desc">Maior Quantidade (Exemplares)</option>
                     <option value="goal_asc">% Meta (Mais atrasadas primeiro)</option>
                     <option value="goal_desc">% Meta (Líderes primeiro)</option>
                     <option value="today_desc">Maior Venda Hoje</option>
@@ -1842,6 +2019,125 @@ export default function HorusSalesDashboardPage() {
           )}
 
           {/* ════════════════════════════════════════════════════════════════
+              ABA 2B: RANKING POR ASSUNTO / GÊNERO (TABELA_GENERO)
+          ════════════════════════════════════════════════════════════════ */}
+          {activeTab === 'genres' && (
+            <div className="space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <p className="text-[13px] text-slate-600 dark:text-slate-300">
+                  Toque em qualquer assunto/gênero para filtrar toda a dashboard e ver o desempenho dele por loja, editora e título.
+                </p>
+                <div className="relative w-full sm:w-72">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={genreSearch}
+                    onChange={(e) => setGenreSearch(e.target.value)}
+                    placeholder="Filtrar assunto / gênero..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">
+                      <th className="py-3 px-3.5">Assunto / Gênero</th>
+                      <th className="py-3 px-3 text-right">
+                        {sortBy === 'quantity' ? 'Exemplares ★' : 'Exemplares'}
+                      </th>
+                      <th className="py-3 px-3 text-right">
+                        {sortBy === 'value' ? 'Venda Líquida ★' : 'Venda Líquida'}
+                      </th>
+                      <th className="py-3 px-3 min-w-[140px]">
+                        Participação ({sortBy === 'quantity' ? 'Qtd' : 'R$'})
+                      </th>
+                      <th className="py-3 px-3 text-right">SKUs</th>
+                      <th className="py-3 px-3 text-right">Preço Médio</th>
+                      <th className="py-3 px-3 text-right">Desc. %</th>
+                      <th className="py-3 px-3.5 text-right">Margem Est.</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
+                    {filteredGenres.map((gen, idx) => {
+                      const isSelected = selectedGenero === gen.genero;
+                      const shareActive =
+                        sortBy === 'quantity' ? (gen.share_qtd_pct ?? gen.share_pct) : gen.share_pct;
+                      return (
+                        <tr
+                          key={gen.genero}
+                          onClick={() =>
+                            setSelectedGenero((cur) => (cur === gen.genero ? '' : gen.genero))
+                          }
+                          className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors cursor-pointer ${
+                            isSelected ? 'bg-teal-50/70 dark:bg-teal-500/15' : ''
+                          }`}
+                        >
+                          <td className="py-3 px-3.5 font-bold text-slate-900 dark:text-white">
+                            <span className="text-xs text-slate-400 font-mono mr-2">#{idx + 1}</span>
+                            {gen.genero}
+                          </td>
+                          <td
+                            className={`py-3 px-3 text-right font-mono ${
+                              sortBy === 'quantity'
+                                ? 'font-bold text-indigo-700 dark:text-indigo-300'
+                                : 'font-semibold text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            {fmtInt(gen.qtd_liquida)}
+                          </td>
+                          <td
+                            className={`py-3 px-3 text-right font-mono ${
+                              sortBy === 'value'
+                                ? 'font-bold text-indigo-700 dark:text-indigo-300'
+                                : 'font-bold text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {fmtBRL(gen.venda_liquida_real)}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-2">
+                              <div className="flex-1 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-teal-500"
+                                  style={{ width: `${Math.min(100, Math.max(2, shareActive))}%` }}
+                                />
+                              </div>
+                              <span className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-300 w-11 text-right">
+                                {fmtPct(shareActive, 1)}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-600 dark:text-slate-400">
+                            {fmtInt(gen.qtd_skus)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-700 dark:text-slate-200">
+                            {fmtBRL(gen.preco_medio)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono text-slate-700 dark:text-slate-200">
+                            {fmtPct(gen.desconto_pct, 1)}
+                          </td>
+                          <td className="py-3 px-3.5 text-right font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                            {fmtPct(gen.margem_estimada_pct, 1)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {filteredGenres.length === 0 && (
+                      <tr>
+                        <td colSpan={8} className="py-10 text-center text-sm text-slate-500">
+                          Nenhum assunto/gênero encontrado.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ════════════════════════════════════════════════════════════════
               ABA 3: RANKING POR EDITORAS
           ════════════════════════════════════════════════════════════════ */}
           {activeTab === 'publishers' && (
@@ -1867,9 +2163,15 @@ export default function HorusSalesDashboardPage() {
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">
                       <th className="py-3 px-3.5">Editora</th>
-                      <th className="py-3 px-3 text-right">Venda Líquida</th>
-                      <th className="py-3 px-3 min-w-[130px]">Participação</th>
-                      <th className="py-3 px-3 text-right">Exemplares</th>
+                      <th className="py-3 px-3 text-right">
+                        {sortBy === 'value' ? 'Venda Líquida ★' : 'Venda Líquida'}
+                      </th>
+                      <th className="py-3 px-3 min-w-[130px]">
+                        Participação ({sortBy === 'quantity' ? 'Qtd' : 'R$'})
+                      </th>
+                      <th className="py-3 px-3 text-right">
+                        {sortBy === 'quantity' ? 'Exemplares ★' : 'Exemplares'}
+                      </th>
                       <th className="py-3 px-3 text-right">SKUs</th>
                       <th className="py-3 px-3 text-right">Preço Médio</th>
                       <th className="py-3 px-3 text-right">Desc. %</th>
@@ -1901,11 +2203,13 @@ export default function HorusSalesDashboardPage() {
                               <div className="flex-1 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                                 <div
                                   className="h-full rounded-full bg-violet-500"
-                                  style={{ width: `${Math.min(100, Math.max(2, pub.share_pct))}%` }}
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, sortBy === 'quantity' ? (pub.share_qtd_pct ?? pub.share_pct) : pub.share_pct))}%`,
+                                  }}
                                 />
                               </div>
                               <span className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-300 w-11 text-right">
-                                {fmtPct(pub.share_pct, 1)}
+                                {fmtPct(sortBy === 'quantity' ? (pub.share_qtd_pct ?? pub.share_pct) : pub.share_pct, 1)}
                               </span>
                             </div>
                           </td>
@@ -1981,9 +2285,13 @@ export default function HorusSalesDashboardPage() {
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">
                       <th className="py-3 px-3.5">Título / ISBN</th>
-                      <th className="py-3 px-3">Editora</th>
-                      <th className="py-3 px-3 text-right">Qtd</th>
-                      <th className="py-3 px-3 text-right">Venda Líquida</th>
+                      <th className="py-3 px-3">Editora / Assunto</th>
+                      <th className="py-3 px-3 text-right">
+                        {sortBy === 'quantity' ? 'Qtd ★' : 'Qtd'}
+                      </th>
+                      <th className="py-3 px-3 text-right">
+                        {sortBy === 'value' ? 'Venda Líquida ★' : 'Venda Líquida'}
+                      </th>
                       <th className="py-3 px-3 text-right">Preço Méd.</th>
                       <th className="py-3 px-3 text-right">Desc. %</th>
                       <th className="py-3 px-3 text-right">Margem</th>
@@ -2017,13 +2325,30 @@ export default function HorusSalesDashboardPage() {
                               {it.qtd_locais === 1 ? 'loja' : 'lojas'}
                             </p>
                           </td>
-                          <td className="py-3 px-3 text-slate-700 dark:text-slate-300 max-w-[160px] truncate">
-                            {it.editora}
+                          <td className="py-3 px-3 max-w-[180px]">
+                            <p className="text-slate-800 dark:text-slate-200 truncate">{it.editora}</p>
+                            {it.genero && (
+                              <p className="text-xs text-teal-700 dark:text-teal-400 truncate">
+                                {it.genero}
+                              </p>
+                            )}
                           </td>
-                          <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white">
+                          <td
+                            className={`py-3 px-3 text-right font-mono font-bold ${
+                              sortBy === 'quantity'
+                                ? 'text-indigo-700 dark:text-indigo-300'
+                                : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
                             {fmtInt(it.qtd_liquida)}
                           </td>
-                          <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white">
+                          <td
+                            className={`py-3 px-3 text-right font-mono font-bold ${
+                              sortBy === 'value'
+                                ? 'text-indigo-700 dark:text-indigo-300'
+                                : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
                             {fmtBRL(it.venda_liquida_real)}
                           </td>
                           <td className="py-3 px-3 text-right font-mono text-slate-700 dark:text-slate-200">
@@ -2075,6 +2400,7 @@ export default function HorusSalesDashboardPage() {
               dashDateTo={dateTo}
               branchIds={selectedBranchIds}
               editoraFilter={selectedEditora}
+              generoFilter={selectedGenero}
               itemQuery={itemQuery}
             />
           )}

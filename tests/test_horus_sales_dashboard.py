@@ -103,19 +103,22 @@ def test_sales_cte_read_only_and_filters():
         editora_filter="COMPANHIA",
         item_query="9788535909555",
         include_cost=True,
+        genero_filter="INFANTIL",
     )
     assert "WITH (NOLOCK)" in cte
     assert "TABELA_SALDO_ITENS_GERAL" in cte
+    assert "TABELA_GENERO GN WITH (NOLOCK)" in cte
+    assert "UPPER(U.genero) LIKE UPPER(%s)" in cte
     assert "EDEVSIM" in cte
     assert "U.cod_local = 2" in cte
     assert "OFFSET" not in cte.upper()
-    assert len(params) == 6 + 4  # 3 pares de datas (6) + editora (1) + item_query numérico (3)
+    assert len(params) == 6 + 5  # 3 pares de datas (6) + editora (1) + genero (1) + item_query numérico (3)
 
 
 def test_consignment_sql_packs_and_finance_status():
     branches = [{"id": 1, "nome": "Loja 1", "cod_empresa": 1, "cod_filial": 1, "locais": [1]}]
 
-    # Fornecedores (Compra 'C')
+    # Fornecedores (Compra 'C') ordenado por quantidade + filtro gênero
     pack_c = _build_consignment_sql_pack(
         contract_type="C",
         target_branches=branches,
@@ -126,10 +129,14 @@ def test_consignment_sql_packs_and_finance_status():
         editora_filter="COMPANHIA",
         item_query=None,
         top_limit=50,
+        sort_by="quantity",
+        genero_filter="FICCAO",
     )
     assert "NF_ENTRADA NE WITH (NOLOCK)" in pack_c["sql_settlements"]
     assert "STA_TIPO_CONTRATO)) = 'C'" in pack_c["sql_settlements"]
     assert "LANCTOS_CPAGAR_GERAL" in pack_c["sql_settlements"]
+    assert "TABELA_GENERO" in pack_c["sql_items"]
+    assert "ORDER BY SUM(CAST(ISNULL(INF.QTD_ITENS, 0) AS FLOAT)) DESC" in pack_c["sql_items"]
     assert pack_c["is_receivable"] is False
     assert "OFFSET" not in pack_c["sql_items"].upper()
 
