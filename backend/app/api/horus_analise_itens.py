@@ -189,7 +189,169 @@ def _extract_branch_locais(branch: SellerBranch) -> List[int]:
     return locais
 
 
-def _load_configured_branches(db: Session, seller_id: int, current_user: Any = None) -> List[Dict[str, Any]]:
+_HORUS_VENDA_LOCALS_CACHE: Dict[int, Dict[str, Any]] = {}
+
+
+def _fetch_venda_disponivel_locals_for_seller(
+    db: Session,
+    seller_id: int,
+    pairs: List[Tuple[int, int]],
+    force: bool = False,
+) -> Dict[Tuple[int, int], List[Dict[str, Any]]]:
+    """
+    Lista todos os locais de estoque ativos do tipo Venda Disponível (STA_ARMAZENAGEM = 'V' e STA_ATIVO = 'S')
+    em LOCAL_ESTOQUE_GERAL (com fallback para LOCAL_ESTOQUE) no Horus SQL Server, com cache curto (60s) em memória.
+    """
+    clean_pairs = sorted({(int(e), int(f)) for e, f in pairs if e is not None and f is not None})
+    if not clean_pairs:
+        return {}
+
+    now = _time.time()
+    cached = _HORUS_VENDA_LOCALS_CACHE.get(seller_id)
+    if not force and cached and (now - float(cached.get("ts") or 0) < 60):
+        cached_map: Dict[Tuple[int, int], List[Dict[str, Any]]] = cached.get("data") or {}
+        if all(p in cached_map for p in clean_pairs):
+            return {p: list(cached_map.get(p) or []) for p in clean_pairs}
+
+    try:
+        sql_client = HorusSQLClient(db, seller_id, pool_slot="venda_locals")
+    except Exception:
+        return {}
+
+    pair_conds = " OR ".join(f"(COD_EMPRESA = {e} AND COD_FILIAL = {f})" for e, f in clean_pairs)
+    rows = None
+    for tbl_name in ("LOCAL_ESTOQUE_GERAL", "LOCAL_ESTOQUE"):
+        try:
+            rows = sql_client.query(
+                f"""
+                SELECT
+                    COD_EMPRESA AS cod_empresa,
+                    COD_FILIAL AS cod_filial,
+                    COD_LOCAL AS cod_local,
+                    CAST(RTRIM(LTRIM(ISNULL(NOM_LOCAL, ''))) AS NVARCHAR(120)) AS nom_local,
+                    RTRIM(LTRIM(UPPER(ISNULL(STA_ARMAZENAGEM, 'V')))) AS sta_armazenagem,
+                    RTRIM(LTRIM(UPPER(ISNULL(TIP_LOCAL, '')))) AS tip_local
+                FROM {tbl_name} WITH (NOLOCK)
+                WHERE ({pair_conds})
+                  AND ISNULL(STA_ATIVO, 'S') = 'S'
+                  AND RTRIM(LTRIM(UPPER(ISNULL(STA_ARMAZENAGEM, 'V')))) = 'V'
+                ORDER BY COD_EMPRESA ASC, COD_FILIAL ASC, COD_LOCAL ASC
+                """,
+                max_rows=1000,
+            )
+            break
+        except Exception as exc:
+            log.debug(f"[HorusAnaliseItens] Aviso ao ler {tbl_name} (company={seller_id}): {exc}")
+            rows = None
+
+    out: Dict[Tuple[int, int], List[Dict[str, Any]]] = {p: [] for p in clean_pairs}
+    for r in (rows or []):
+        emp_i = _parse_int(r.get("cod_empresa"))
+        fil_i = _parse_int(r.get("cod_filial"))
+        loc_i = _parse_int(r.get("cod_local"))
+        if loc_i <= 0:
+            continue
+        nom_s = str(r.get("nom_local") or "").strip() or f"Local {loc_i}"
+        tip_s = str(r.get("tip_local") or "").strip().upper()
+        out.setdefault((emp_i, fil_i), []).append({
+            "cod_local": loc_i,
+            "nom_local": nom_s,
+            "sta_armazenagem": "V",
+            "tip_local": tip_s,
+            "tipo_label": "Venda Disponível",
+        })
+
+    merged_cache = dict((cached or {}).get("data") or {})
+    merged_cache.update(out)
+    _HORUS_VENDA_LOCALS_CACHE[seller_id] = {"ts": now, "data": merged_cache}
+    return out
+
+
+def _parse_locais_map_json(raw_json: Optional[str]) -> Optional[Dict[str, List[int]]]:
+    if not raw_json or not str(raw_json).strip():
+        return None
+    try:
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, dict):
+            return None
+        out: Dict[str, List[int]] = {}
+        for k, vals in parsed.items():
+            ks = str(k).strip()
+            if not ks.lstrip("-").isdigit():
+                continue
+            if isinstance(vals, list):
+                clean_v: List[int] = []
+                for x in vals:
+                    xi = _parse_int(x)
+                    if xi > 0 and xi not in clean_v:
+                        clean_v.append(xi)
+                out[str(int(ks))] = clean_v
+        return out
+    except Exception:
+        return None
+
+
+def _save_seller_venda_locals_preconfig(
+    db: Session,
+    seller_id: int,
+    locais_by_branch: Dict[str, List[int]],
+) -> Dict[str, List[int]]:
+    """
+    Salva em cmp_settings.horus_analise_locais_config os locais do tipo Venda Disponível
+    pré-configurados por filial (compartilhado entre Análise de Itens e Pedidos de Compra).
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == seller_id).first()
+    if not settings:
+        settings = CompanySettings(company_id=seller_id)
+        db.add(settings)
+        db.flush()
+
+    current_map: Dict[str, List[int]] = {}
+    if isinstance(settings.horus_analise_locais_config, dict):
+        for k, vals in settings.horus_analise_locais_config.items():
+            ks = str(k).strip()
+            if ks.lstrip("-").isdigit() and isinstance(vals, list):
+                current_map[str(int(ks))] = sorted({_parse_int(v) for v in vals if _parse_int(v) > 0})
+
+    for k, vals in (locais_by_branch or {}).items():
+        ks = str(k).strip()
+        if not ks.lstrip("-").isdigit():
+            continue
+        clean_list: List[int] = []
+        for v in (vals or []):
+            vi = _parse_int(v)
+            if vi > 0 and vi not in clean_list:
+                clean_list.append(vi)
+        b_id_int = int(ks)
+        current_map[str(b_id_int)] = clean_list
+        if b_id_int > 0:
+            sb = (
+                db.query(SellerBranch)
+                .filter(SellerBranch.id == b_id_int, SellerBranch.company_id == seller_id)
+                .first()
+            )
+            if sb:
+                str_locs = [str(x) for x in clean_list]
+                sb.cod_local_estoque = str_locs
+                sb.cod_local = str_locs[0] if str_locs else None
+                flag_modified(sb, "cod_local_estoque")
+
+    settings.horus_analise_locais_config = current_map
+    flag_modified(settings, "horus_analise_locais_config")
+    db.commit()
+    return current_map
+
+
+def _load_configured_branches(
+    db: Session,
+    seller_id: int,
+    current_user: Any = None,
+    include_venda_locals: bool = True,
+    custom_locais_by_branch: Optional[Dict[str, List[int]]] = None,
+    force_locals: bool = False,
+) -> List[Dict[str, Any]]:
     from app.core.user_scope import filter_branches_for_user
     rows = (
         db.query(SellerBranch)
@@ -213,7 +375,8 @@ def _load_configured_branches(db: Session, seller_id: int, current_user: Any = N
             "cod_empresa": emp,
             "cod_filial": fil,
             "cod_local": locais[0] if locais else None,
-            "locais": locais,
+            "logistics_locais": list(locais),
+            "locais": list(locais),
             "label": f"{(b.nome or f'Filial {fil}').strip()} (Emp {emp} • Fil {fil}{loc_label})",
         })
 
@@ -241,9 +404,78 @@ def _load_configured_branches(db: Session, seller_id: int, current_user: Any = N
             "cod_empresa": emp,
             "cod_filial": fil,
             "cod_local": locais[0] if locais else None,
-            "locais": locais,
+            "logistics_locais": list(locais),
+            "locais": list(locais),
             "label": f"Filial Principal (Emp {emp} • Fil {fil}{loc_label})",
         })
+
+    settings_cfg = db.query(CompanySettings).filter(CompanySettings.company_id == seller_id).first()
+    saved_map: Dict[str, List[int]] = (
+        settings_cfg.horus_analise_locais_config
+        if (settings_cfg and isinstance(getattr(settings_cfg, "horus_analise_locais_config", None), dict))
+        else {}
+    )
+
+    venda_by_pair: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+    if include_venda_locals and branches:
+        pairs = [(int(b["cod_empresa"]), int(b["cod_filial"])) for b in branches]
+        venda_by_pair = _fetch_venda_disponivel_locals_for_seller(
+            db=db,
+            seller_id=seller_id,
+            pairs=pairs,
+            force=force_locals,
+        )
+
+    for b in branches:
+        bid_key = str(int(b["id"]))
+        pair = (int(b["cod_empresa"]), int(b["cod_filial"]))
+        avail_list = list(venda_by_pair.get(pair) or [])
+        avail_codes = [int(x["cod_local"]) for x in avail_list]
+        log_locs = [int(x) for x in (b.get("logistics_locais") or []) if int(x) > 0]
+
+        # Prioridade 1: Locais ativos configurados diretamente na Filial (/logistics/branches -> cod_local_estoque / cod_local)
+        # Prioridade 2: Pré-configuração salva em cmp_settings.horus_analise_locais_config
+        # Prioridade 3: Todos os locais Venda Disponível ('V') da filial no Horus
+        if log_locs:
+            preconf = list(log_locs)
+            # Garante que locais explicitamente ativados na filial também constem na lista disponível para visualização
+            existing_avail_set = set(avail_codes)
+            for c in log_locs:
+                if c not in existing_avail_set:
+                    avail_list.append({
+                        "cod_local": c,
+                        "nom_local": f"Local {c} (Ativo na Filial)",
+                        "sta_armazenagem": "V",
+                        "tip_local": "",
+                        "tipo_label": "Ativo na Filial",
+                    })
+                    avail_codes.append(c)
+                    existing_avail_set.add(c)
+        elif bid_key in saved_map and isinstance(saved_map[bid_key], list):
+            raw_saved = [_parse_int(x) for x in saved_map[bid_key] if _parse_int(x) > 0]
+            preconf = [c for c in raw_saved if (not avail_codes or c in avail_codes)]
+        else:
+            preconf = list(avail_codes)
+
+        if custom_locais_by_branch is not None and bid_key in custom_locais_by_branch:
+            eff_locais = [
+                _parse_int(x)
+                for x in (custom_locais_by_branch.get(bid_key) or [])
+                if _parse_int(x) > 0
+            ]
+            explicit_filter = True
+        else:
+            eff_locais = list(preconf)
+            explicit_filter = bool(avail_codes or (bid_key in saved_map) or log_locs)
+
+        b["available_venda_locals"] = avail_list
+        b["preconfigured_locais"] = preconf
+        b["has_custom_preconfig"] = bid_key in saved_map
+        b["locais"] = eff_locais
+        b["cod_local"] = eff_locais[0] if eff_locais else (log_locs[0] if log_locs else None)
+        b["explicit_locais_filter"] = explicit_filter
+        eff_label = f" • Local {', '.join(str(x) for x in eff_locais)}" if eff_locais else ""
+        b["label"] = f"{b['nome']} (Emp {b['cod_empresa']} • Fil {b['cod_filial']}{eff_label})"
 
     return branches
 
@@ -711,17 +943,56 @@ def _run_background_sync_worker(seller_id: int, only_with_stock: bool = False) -
 
 # ── Endpoints de Filiais, Editoras do Horus e Status de Sincronização ─────────
 
+class SaveStockLocalsConfigPayload(BaseModel):
+    company_id: Optional[int] = None
+    locais_by_branch: Dict[str, List[int]] = {}
+
+
 @router.get("/branches")
 def get_analise_itens_branches(
     company_id: Optional[int] = Query(None),
+    force_locals: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    branches = _load_configured_branches(db, seller_id, current_user=current_user)
+    branches = _load_configured_branches(
+        db,
+        seller_id,
+        current_user=current_user,
+        include_venda_locals=True,
+        force_locals=force_locals,
+    )
     return {
         "company_id": seller_id,
         "branches": branches,
+    }
+
+
+@router.put("/stock-locals-config")
+def save_analise_itens_stock_locals_config(
+    payload: SaveStockLocalsConfigPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    seller_id = _resolve_seller_id(current_user, payload.company_id)
+    saved_map = _save_seller_venda_locals_preconfig(
+        db=db,
+        seller_id=seller_id,
+        locais_by_branch=payload.locais_by_branch or {},
+    )
+    branches = _load_configured_branches(
+        db,
+        seller_id,
+        current_user=current_user,
+        include_venda_locals=True,
+    )
+    return {
+        "success": True,
+        "company_id": seller_id,
+        "locais_by_branch": saved_map,
+        "branches": branches,
+        "message": "Pré-configuração de locais de estoque (Venda Disponível) salva com sucesso!",
     }
 
 
@@ -1024,6 +1295,7 @@ def _parse_selected_branch_ids(
 def list_analise_itens_products(
     company_id: Optional[int] = Query(None),
     branch_id: str = Query("ALL", description="'ALL' ou IDs de filiais separados por vírgula (ex: '3,5')"),
+    locais_map: Optional[str] = Query(None, description="JSON opcional {'<branch_id>': [cod_local, ...]} dos locais Venda Disponível marcados"),
     search: Optional[str] = Query(None),
     publishers: Optional[str] = Query(None, description="Lista de editoras separadas por '||' ou vírgula"),
     limit: int = Query(5000, ge=1, le=10000),
@@ -1033,11 +1305,18 @@ def list_analise_itens_products(
     """
     Lista os produtos para a tela Horus Direct -> Análise de Itens com:
     - Suporte a filtro multi-seleção de Filiais (Todas ou apenas algumas selecionadas)
+    - Suporte a filtro multi-seleção de Locais de Estoque do tipo Venda Disponível
     - Suporte a filtro multi-seleção de Editoras do Horus
     - Estoque Mínimo por Produto e por Filial Configurada (min_stock e min_stock_by_branch)
     """
     seller_id = _resolve_seller_id(current_user, company_id)
-    all_branches = _load_configured_branches(db, seller_id, current_user=current_user)
+    custom_locais = _parse_locais_map_json(locais_map)
+    all_branches = _load_configured_branches(
+        db,
+        seller_id,
+        current_user=current_user,
+        custom_locais_by_branch=custom_locais,
+    )
 
     selected_pubs: List[str] = []
     if publishers and publishers.strip():
@@ -1147,8 +1426,9 @@ def list_analise_itens_products(
                     c_map = per_cod_branch.setdefault(ci, {})
                     for b in b_by_pair[pr]:
                         bid_i = int(b["id"])
+                        use_local_filter = bool(b.get("locais") or b.get("explicit_locais_filter"))
                         c_map[bid_i] = {
-                            "stock": 0 if b.get("locais") else int(float(gr.get("saldo_disp") or 0)),
+                            "stock": 0 if use_local_filter else int(float(gr.get("saldo_disp") or 0)),
                             "consig_env": int(float(gr.get("consig_enviado") or 0)),
                             "consig_rec": int(float(gr.get("consig_recebido") or 0)),
                             "cost": round(float(gr.get("custo_medio") or 0.0), 2),
@@ -1775,9 +2055,9 @@ def _enrich_cod_items_multibranch(
                 if c_int in result and pair in branch_by_pair:
                     for b in branch_by_pair[pair]:
                         b_entry = result[c_int]["by_branch"][int(b["id"])]
-                        # Se a filial possui COD_LOCAL configurado, o saldo do local virá da TABELA_SALDO_ITENS abaixo;
-                        # caso não possua local específico configurado, usa o saldo_disp geral da filial.
-                        if not b.get("locais"):
+                        # Se a filial possui locais Venda Disponível filtrados/pré-configurados, o saldo virá de TABELA_SALDO_ITENS abaixo;
+                        # caso não possua locais na tabela LOCAL_ESTOQUE_GERAL, usa o saldo_disp geral da filial.
+                        if not b.get("locais") and not b.get("explicit_locais_filter"):
                             b_entry["stock_available"] = int(float(gr.get("saldo_disp") or 0))
                         b_entry["stock_physical"] = int(float(gr.get("saldo_fisico") or 0))
                         b_entry["consigned_sent"] = int(float(gr.get("consig_enviado") or 0))
@@ -2080,6 +2360,7 @@ class EnrichPagePayload(BaseModel):
     company_id: Optional[int] = None
     branch_id: Optional[str] = "ALL"
     branch_ids: Optional[List[int]] = None
+    locais_by_branch: Optional[Dict[str, List[int]]] = None
     product_ids: List[int] = []
     sales_days: int = 90
     sales_start_date: Optional[str] = None
@@ -2103,7 +2384,12 @@ def enrich_analise_itens_page(
     if not payload.product_ids:
         return {"metrics": {}, "branches": []}
 
-    all_branches = _load_configured_branches(db, seller_id, current_user=current_user)
+    all_branches = _load_configured_branches(
+        db,
+        seller_id,
+        current_user=current_user,
+        custom_locais_by_branch=payload.locais_by_branch,
+    )
     selected_bids = _parse_selected_branch_ids(payload.branch_id, payload.branch_ids, all_branches)
     selected_branches = [b for b in all_branches if int(b["id"]) in selected_bids] or all_branches
     branches_to_query = (
@@ -2270,12 +2556,13 @@ def enrich_analise_itens_page(
 def export_analise_itens_excel(
     company_id: Optional[int] = Query(None),
     branch_id: str = Query("ALL", description="ALL para todas as filiais configuradas ou IDs separados por vírgula"),
+    locais_map: Optional[str] = Query(None, description="JSON opcional {'<branch_id>': [cod_local, ...]} dos locais Venda Disponível marcados"),
     model: str = Query("MULTIBRANCH_REPLENISHMENT", description="MULTIBRANCH_REPLENISHMENT (1 linha por item/filial) ou CONSOLIDATED"),
     search: Optional[str] = Query(None),
     publisher: Optional[str] = Query(None),
     publishers: Optional[str] = Query(None, description="Lista de editoras selecionadas separadas por '||'"),
     situation: Optional[str] = Query("ALL"),
-    hide_ebooks: bool = Query(True),
+    hide_ebooks: bool = Query(False),
     hide_out_of_stock: bool = Query(False),
     sales_days: int = Query(90, ge=1, le=730),
     sales_start_date: Optional[str] = Query(None),
@@ -2285,7 +2572,13 @@ def export_analise_itens_excel(
     current_user: User = Depends(get_current_user),
 ):
     seller_id = _resolve_seller_id(current_user, company_id)
-    all_branches = _load_configured_branches(db, seller_id, current_user=current_user)
+    custom_locais = _parse_locais_map_json(locais_map)
+    all_branches = _load_configured_branches(
+        db,
+        seller_id,
+        current_user=current_user,
+        custom_locais_by_branch=custom_locais,
+    )
     selected_bids = _parse_selected_branch_ids(branch_id, None, all_branches)
     target_branches = [b for b in all_branches if int(b["id"]) in selected_bids] or all_branches
 

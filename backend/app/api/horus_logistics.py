@@ -35,9 +35,99 @@ def _norm_horus_code(val: Optional[str]) -> str:
 
 def _format_cnpj_br(raw: Optional[str]) -> str:
     digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if 0 < len(digits) < 14:
+        from app.schemas.seller_branch import _validar_cnpj
+        try:
+            return _validar_cnpj(digits.zfill(14))
+        except ValueError:
+            pass
     if len(digits) == 14:
         return f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
     return str(raw or "").strip()
+
+
+def _normalize_cnpj_digits(raw: Optional[str]) -> str:
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if 0 < len(digits) < 14:
+        from app.schemas.seller_branch import _validar_cnpj
+        try:
+            _validar_cnpj(digits.zfill(14))
+            return digits.zfill(14)
+        except ValueError:
+            pass
+    return digits
+
+
+def _normalize_branch_locais(
+    cod_local: Optional[str],
+    cod_local_estoque: Optional[List[str]],
+    has_explicit_list: bool = False,
+) -> tuple[Optional[str], List[str]]:
+    """
+    Normaliza os locais de estoque ativos da filial:
+    - cod_local_estoque (JSONB list): lista ordenada/sem duplicatas dos códigos ativos (ex: ["162", "180"])
+    - cod_local (String): código principal (primeiro da lista) para retrocompatibilidade, ou None quando todos.
+    """
+    clean_list: List[str] = []
+    if has_explicit_list and cod_local_estoque is not None:
+        for item in cod_local_estoque:
+            for part in str(item or "").replace(";", ",").split(","):
+                norm = _norm_horus_code(part)
+                if norm and norm not in clean_list:
+                    clean_list.append(norm)
+        # Se cod_local_estoque veio vazio mas cod_local veio preenchido manualmente, aproveita cod_local
+        if not clean_list and cod_local:
+            for part in str(cod_local).replace(";", ",").split(","):
+                norm = _norm_horus_code(part)
+                if norm and norm not in clean_list:
+                    clean_list.append(norm)
+    elif cod_local:
+        for part in str(cod_local).replace(";", ",").split(","):
+            norm = _norm_horus_code(part)
+            if norm and norm not in clean_list:
+                clean_list.append(norm)
+    elif cod_local_estoque:
+        for item in cod_local_estoque:
+            for part in str(item or "").replace(";", ",").split(","):
+                norm = _norm_horus_code(part)
+                if norm and norm not in clean_list:
+                    clean_list.append(norm)
+
+    primary = clean_list[0] if clean_list else None
+    return primary, clean_list
+
+
+def _sync_branch_locais_to_analise_settings(
+    db: Session,
+    company_id: int,
+    branch_id: int,
+    locais_list: List[str],
+) -> None:
+    """
+    Mantém cmp_settings.horus_analise_locais_config sincronizado com os locais ativos
+    salvos na filial em /logistics/branches, garantindo fonte única da verdade em
+    Análise de Itens, Pedidos de Compra e Relatórios.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
+    if not settings:
+        return
+    cfg = getattr(settings, "horus_analise_locais_config", None)
+    if not isinstance(cfg, dict):
+        cfg = {}
+    else:
+        cfg = dict(cfg)
+
+    bkey = str(int(branch_id))
+    int_locs = [int(x) for x in locais_list if str(x).isdigit() and int(x) > 0]
+    if int_locs:
+        cfg[bkey] = int_locs
+    else:
+        cfg.pop(bkey, None)
+
+    settings.horus_analise_locais_config = cfg
+    flag_modified(settings, "horus_analise_locais_config")
 
 
 def _assert_unique_active_branch(
@@ -112,18 +202,45 @@ def get_horus_branches_catalog(
             """,
             max_rows=500,
         )
-        local_rows = sql_client.query(
-            """
-            SELECT
-                L.COD_EMPRESA AS cod_empresa,
-                L.COD_FILIAL AS cod_filial,
-                L.COD_LOCAL AS cod_local,
-                RTRIM(LTRIM(ISNULL(L.NOM_LOCAL, ''))) AS nom_local
-            FROM LOCAL_ESTOQUE L WITH (NOLOCK)
-            ORDER BY L.COD_EMPRESA ASC, L.COD_FILIAL ASC, L.COD_LOCAL ASC
-            """,
-            max_rows=2000,
-        )
+        local_rows = None
+        for local_tbl in ("LOCAL_ESTOQUE_GERAL", "LOCAL_ESTOQUE"):
+            try:
+                local_rows = sql_client.query(
+                    f"""
+                    SELECT
+                        L.COD_EMPRESA AS cod_empresa,
+                        L.COD_FILIAL AS cod_filial,
+                        L.COD_LOCAL AS cod_local,
+                        RTRIM(LTRIM(ISNULL(L.NOM_LOCAL, ''))) AS nom_local,
+                        RTRIM(LTRIM(UPPER(ISNULL(L.STA_ARMAZENAGEM, 'V')))) AS sta_armazenagem,
+                        RTRIM(LTRIM(UPPER(ISNULL(L.TIP_LOCAL, '')))) AS tip_local,
+                        RTRIM(LTRIM(UPPER(ISNULL(L.STA_ATIVO, 'S')))) AS sta_ativo
+                    FROM {local_tbl} L WITH (NOLOCK)
+                    WHERE ISNULL(L.STA_ATIVO, 'S') = 'S'
+                    ORDER BY
+                        L.COD_EMPRESA ASC,
+                        L.COD_FILIAL ASC,
+                        CASE WHEN RTRIM(LTRIM(UPPER(ISNULL(L.STA_ARMAZENAGEM, 'V')))) = 'V' THEN 0 ELSE 1 END ASC,
+                        L.COD_LOCAL ASC
+                    """,
+                    max_rows=3000,
+                )
+                break
+            except Exception:
+                local_rows = None
+        if local_rows is None:
+            local_rows = sql_client.query(
+                """
+                SELECT
+                    L.COD_EMPRESA AS cod_empresa,
+                    L.COD_FILIAL AS cod_filial,
+                    L.COD_LOCAL AS cod_local,
+                    RTRIM(LTRIM(ISNULL(L.NOM_LOCAL, ''))) AS nom_local
+                FROM LOCAL_ESTOQUE L WITH (NOLOCK)
+                ORDER BY L.COD_EMPRESA ASC, L.COD_FILIAL ASC, L.COD_LOCAL ASC
+                """,
+                max_rows=2000,
+            )
     except HorusSQLConfigError as cfg_err:
         return {
             "horus_sql_enabled": True,
@@ -144,10 +261,17 @@ def get_horus_branches_catalog(
         loc_s = _norm_horus_code(lrow.get("cod_local"))
         if not emp_s or not fil_s or not loc_s:
             continue
+        sta_arm = str(lrow.get("sta_armazenagem") or "V").strip().upper() or "V"
+        tip_loc = str(lrow.get("tip_local") or "").strip().upper()
+        is_venda = sta_arm == "V"
         locals_by_key.setdefault((emp_s, fil_s), []).append(
             {
                 "cod_local": loc_s,
                 "nom_local": str(lrow.get("nom_local") or f"Local {loc_s}").strip(),
+                "sta_armazenagem": sta_arm,
+                "is_venda_disponivel": is_venda,
+                "tipo_label": "Venda Disponível" if is_venda else "Armazenagem / Avaria",
+                "tip_local": tip_loc,
             }
         )
 
@@ -158,7 +282,7 @@ def get_horus_branches_catalog(
         if not emp_s or not fil_s:
             continue
         raw_cnpj = str(frow.get("cnpj") or "").strip()
-        cnpj_digits = "".join(ch for ch in raw_cnpj if ch.isdigit())
+        cnpj_digits = _normalize_cnpj_digits(raw_cnpj)
         branches_out.append(
             {
                 "cod_empresa": emp_s,
@@ -202,9 +326,14 @@ def create_branch(
     """
     Create a new seller branch.
     """
-    cod_emp = str(branch_in.cod_empresa or "").strip()
-    cod_fil = str(branch_in.cod_filial or "").strip()
-    cod_loc = str(branch_in.cod_local).strip() if branch_in.cod_local is not None and str(branch_in.cod_local).strip() else None
+    cod_emp = _norm_horus_code(branch_in.cod_empresa)
+    cod_fil = _norm_horus_code(branch_in.cod_filial)
+    fields_set = getattr(branch_in, "model_fields_set", set())
+    primary_loc, loc_list = _normalize_branch_locais(
+        branch_in.cod_local,
+        branch_in.cod_local_estoque,
+        has_explicit_list=("cod_local_estoque" in fields_set),
+    )
 
     if branch_in.active:
         _assert_unique_active_branch(db, current_user.company_id, cod_emp, cod_fil)
@@ -215,10 +344,13 @@ def create_branch(
         cnpj=branch_in.cnpj.strip() if branch_in.cnpj else None,
         cod_empresa=cod_emp,
         cod_filial=cod_fil,
-        cod_local=cod_loc,
+        cod_local=primary_loc,
+        cod_local_estoque=loc_list,
         active=branch_in.active
     )
     db.add(new_branch)
+    db.flush()
+    _sync_branch_locais_to_analise_settings(db, current_user.company_id, new_branch.id, loc_list)
     db.commit()
     db.refresh(new_branch)
     return new_branch
@@ -247,6 +379,27 @@ def update_branch(
             val = update_data[k].strip()
             update_data[k] = val if (val or k not in ("cnpj", "cod_local")) else None
 
+    if "cod_empresa" in update_data and update_data["cod_empresa"]:
+        update_data["cod_empresa"] = _norm_horus_code(update_data["cod_empresa"])
+    if "cod_filial" in update_data and update_data["cod_filial"]:
+        update_data["cod_filial"] = _norm_horus_code(update_data["cod_filial"])
+
+    locais_touched = ("cod_local" in update_data) or ("cod_local_estoque" in update_data)
+    if locais_touched:
+        has_exp_list = "cod_local_estoque" in update_data
+        raw_single = update_data.get("cod_local") if "cod_local" in update_data else None
+        raw_list = update_data.get("cod_local_estoque") if has_exp_list else None
+        if has_exp_list and raw_list is not None and len(raw_list) == 0 and raw_single is None:
+            primary_loc, loc_list = None, []
+        else:
+            primary_loc, loc_list = _normalize_branch_locais(
+                raw_single,
+                raw_list,
+                has_explicit_list=has_exp_list,
+            )
+        update_data["cod_local"] = primary_loc
+        update_data["cod_local_estoque"] = loc_list
+
     next_emp = update_data.get("cod_empresa", branch.cod_empresa)
     next_fil = update_data.get("cod_filial", branch.cod_filial)
     next_active = update_data.get("active", branch.active)
@@ -261,7 +414,17 @@ def update_branch(
 
     for field, value in update_data.items():
         setattr(branch, field, value)
-        
+
+    if locais_touched:
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(branch, "cod_local_estoque")
+        _sync_branch_locais_to_analise_settings(
+            db,
+            current_user.company_id,
+            branch.id,
+            branch.cod_local_estoque or [],
+        )
+
     db.commit()
     db.refresh(branch)
     return branch

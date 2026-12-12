@@ -19,6 +19,7 @@ import {
   FileSpreadsheet,
   History,
   Mail,
+  MapPin,
   Plus,
   RefreshCw,
   Save,
@@ -56,6 +57,14 @@ interface BranchConfigData {
   email_body_template: string;
 }
 
+interface HorusVendaLocalOption {
+  cod_local: number;
+  nom_local: string;
+  sta_armazenagem?: string;
+  tip_local?: string;
+  tipo_label?: string;
+}
+
 interface PurchaseBranch {
   id: number;
   nome: string;
@@ -64,6 +73,9 @@ interface PurchaseBranch {
   cod_filial: number;
   cod_local: number | null;
   locais: number[];
+  available_venda_locals?: HorusVendaLocalOption[];
+  preconfigured_locais?: number[];
+  has_custom_preconfig?: boolean;
   label: string;
   configured_suppliers_count: number;
   configured_publishers_count: number;
@@ -625,6 +637,10 @@ export default function HorusDirectComprasPage() {
   } | null>(null);
   const [savingReconcile, setSavingReconcile] = useState<boolean>(false);
   const [onlyDirectConsigActive, setOnlyDirectConsigActive] = useState<boolean>(false);
+  const [selectedStockLocaisByBranch, setSelectedStockLocaisByBranch] = useState<Record<string, number[]>>({});
+  const [isStockLocalsPickerOpen, setIsStockLocalsPickerOpen] = useState<boolean>(false);
+  const [savingStockLocalsPreconfig, setSavingStockLocalsPreconfig] = useState<boolean>(false);
+  const stockLocalsDropdownRef = useRef<HTMLDivElement>(null);
 
   // ── ABA 3: CONFERÊNCIA XML (LISTA + WORKSPACE INLINE) ──────────────────────
   const [xmlAuditsList, setXmlAuditsList] = useState<XmlAuditSummary[]>([]);
@@ -674,6 +690,9 @@ export default function HorusDirectComprasPage() {
       if (supplierDropdownRef.current && !supplierDropdownRef.current.contains(ev.target as Node)) {
         setIsSupplierPickerOpen(false);
       }
+      if (stockLocalsDropdownRef.current && !stockLocalsDropdownRef.current.contains(ev.target as Node)) {
+        setIsStockLocalsPickerOpen(false);
+      }
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
@@ -709,6 +728,21 @@ export default function HorusDirectComprasPage() {
         const data = await res.json();
         const list: PurchaseBranch[] = data.branches || [];
         setBranches(list);
+        setSelectedStockLocaisByBranch((prev) => {
+          const nextMap: Record<string, number[]> = { ...prev };
+          list.forEach((b) => {
+            const k = String(b.id);
+            const pre = Array.isArray(b.preconfigured_locais)
+              ? b.preconfigured_locais
+              : Array.isArray(b.locais)
+                ? b.locais
+                : [];
+            if (!(k in nextMap)) {
+              nextMap[k] = [...pre];
+            }
+          });
+          return nextMap;
+        });
         if (list.length > 0) {
           const nextId =
             keepBranchId && list.some((b) => b.id === keepBranchId) ? keepBranchId : list[0].id;
@@ -1533,15 +1567,42 @@ export default function HorusDirectComprasPage() {
     }
   };
 
+  const activePurchaseBranch = useMemo(
+    () => branches.find((b) => b.id === selectedBranchId) || null,
+    [branches, selectedBranchId]
+  );
+
+  const activeBranchAvailableVendaLocals = useMemo(
+    () => activePurchaseBranch?.available_venda_locals || [],
+    [activePurchaseBranch]
+  );
+
+  const activeBranchSelectedLocais = useMemo(() => {
+    if (!activePurchaseBranch) return [];
+    const k = String(activePurchaseBranch.id);
+    if (k in selectedStockLocaisByBranch) {
+      return selectedStockLocaisByBranch[k];
+    }
+    return activePurchaseBranch.preconfigured_locais || activePurchaseBranch.locais || [];
+  }, [activePurchaseBranch, selectedStockLocaisByBranch]);
+
   const refreshCurrentCart = async (
     bid: number,
     codGrp: number,
     codForn: number,
-    itemsToRefresh: CartPurchaseItem[]
+    itemsToRefresh: CartPurchaseItem[],
+    overrideLocais?: number[]
   ) => {
     if (!itemsToRefresh.length) return;
     try {
       const token = getToken();
+      const locsToSend =
+        overrideLocais !== undefined
+          ? overrideLocais
+          : selectedStockLocaisByBranch[String(bid)] ??
+            branches.find((b) => b.id === bid)?.preconfigured_locais ??
+            branches.find((b) => b.id === bid)?.locais ??
+            [];
       const res = await fetch(`${apiUrl}/horus-purchases/items/refresh-cart`, {
         method: 'POST',
         headers: {
@@ -1554,6 +1615,7 @@ export default function HorusDirectComprasPage() {
           cod_grp_fornecedor: codGrp,
           cod_fornecedor: codForn,
           items: itemsToRefresh.map((x) => ({ cod_item: x.cod_item, quantity: x.quantity })),
+          selected_locais: locsToSend,
         }),
       });
       if (res.ok) {
@@ -1782,6 +1844,7 @@ export default function HorusDirectComprasPage() {
           query: itemSearchTerm.trim(),
           default_qty: Math.max(1, itemSearchDefaultQty),
           limit: 25,
+          selected_locais: activeBranchSelectedLocais,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1928,6 +1991,7 @@ export default function HorusDirectComprasPage() {
       fd.append('cod_grp_fornecedor', String(sup.cod_grp_fornecedor));
       fd.append('cod_fornecedor', String(sup.cod_fornecedor));
       fd.append('company_id', String(companyId));
+      fd.append('selected_locais_csv', activeBranchSelectedLocais.join(','));
       if (intakeMode === 'EXCEL' && sheetFile) fd.append('file', sheetFile);
       if (intakeMode === 'TEXT' && sheetPastedText.trim()) fd.append('pasted_text', sheetPastedText.trim());
 
@@ -2318,6 +2382,67 @@ export default function HorusDirectComprasPage() {
     }
   };
 
+  const handleTogglePurchaseBranchVendaLocal = (codLocal: number) => {
+    if (selectedBranchId === null) return;
+    const k = String(selectedBranchId);
+    const cur = activeBranchSelectedLocais;
+    const next = cur.includes(codLocal) ? cur.filter((x) => x !== codLocal) : [...cur, codLocal];
+    setSelectedStockLocaisByBranch((prev) => ({ ...prev, [k]: next }));
+    if (supplierOverview && cartItems.length > 0) {
+      refreshCurrentCart(
+        selectedBranchId,
+        supplierOverview.supplier.cod_grp_fornecedor,
+        supplierOverview.supplier.cod_fornecedor,
+        cartItems,
+        next
+      );
+    }
+  };
+
+  const handleSetAllPurchaseBranchVendaLocals = (nextLocs: number[]) => {
+    if (selectedBranchId === null) return;
+    const k = String(selectedBranchId);
+    setSelectedStockLocaisByBranch((prev) => ({ ...prev, [k]: nextLocs }));
+    if (supplierOverview && cartItems.length > 0) {
+      refreshCurrentCart(
+        selectedBranchId,
+        supplierOverview.supplier.cod_grp_fornecedor,
+        supplierOverview.supplier.cod_fornecedor,
+        cartItems,
+        nextLocs
+      );
+    }
+  };
+
+  const handleSavePurchaseStockLocalsPreconfig = async () => {
+    if (selectedBranchId === null) return;
+    setSavingStockLocalsPreconfig(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${apiUrl}/horus-purchases/branches/${selectedBranchId}/stock-locals`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          company_id: companyId,
+          cod_locais: activeBranchSelectedLocais,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Erro ao salvar pré-configuração de locais.');
+      if (data.branch) {
+        setBranches((prev) => prev.map((b) => (b.id === selectedBranchId ? { ...b, ...data.branch } : b)));
+      }
+      toast.success(data.message || 'Locais pré-configurados salvos com sucesso!');
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro ao salvar pré-configuração de locais.');
+    } finally {
+      setSavingStockLocalsPreconfig(false);
+    }
+  };
+
   const handleSaveBranchSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (selectedBranchId === null) return;
@@ -2333,6 +2458,7 @@ export default function HorusDirectComprasPage() {
         body: JSON.stringify({
           company_id: companyId,
           ...branchConfigForm,
+          preconfigured_locais: activeBranchSelectedLocais,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -3876,6 +4002,113 @@ export default function HorusDirectComprasPage() {
                 </select>
               </div>
 
+              {/* 1B. Locais de Estoque do Tipo Venda Disponível (Flegáveis + Pré-Configuráveis) */}
+              <div className="relative shrink-0" ref={stockLocalsDropdownRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsStockLocalsPickerOpen((o) => !o)}
+                  className="inline-flex items-center gap-1.5 bg-teal-50/80 dark:bg-teal-950/30 border border-teal-300 dark:border-teal-800 rounded-lg px-2.5 py-1.5 text-xs font-bold text-teal-900 dark:text-teal-200 hover:bg-teal-100/70 transition cursor-pointer"
+                  title="Flegar quais locais de estoque do tipo Venda Disponível no Horus compõem o Saldo Disponível exibido na compra"
+                >
+                  <MapPin className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                  <span>
+                    {activeBranchAvailableVendaLocals.length > 0
+                      ? activeBranchSelectedLocais.length === activeBranchAvailableVendaLocals.length
+                        ? `Estoque: Todos Venda Disp. (${activeBranchAvailableVendaLocals.length})`
+                        : `Estoque: ${activeBranchSelectedLocais.length}/${activeBranchAvailableVendaLocals.length} locais`
+                      : 'Locais Venda Disp.'}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-teal-600 opacity-70" />
+                </button>
+
+                {isStockLocalsPickerOpen && (
+                  <div className="absolute left-0 sm:w-96 mt-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl shadow-2xl z-50 overflow-hidden text-xs">
+                    <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-800 dark:text-slate-200">
+                        Locais Venda Disponível — {activePurchaseBranch?.nome}
+                      </span>
+                      <div className="flex items-center gap-2 font-bold">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSetAllPurchaseBranchVendaLocals(
+                              activeBranchAvailableVendaLocals.map((l) => l.cod_local)
+                            )
+                          }
+                          className="text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          Todos
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSetAllPurchaseBranchVendaLocals([])}
+                          className="text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Limpar
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto p-2.5 space-y-1.5">
+                      {activeBranchAvailableVendaLocals.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-2 text-center">
+                          Nenhum local ativo do tipo Venda Disponível retornado pelo Horus nesta filial.
+                        </p>
+                      ) : (
+                        activeBranchAvailableVendaLocals.map((loc) => {
+                          const isChecked = activeBranchSelectedLocais.includes(loc.cod_local);
+                          return (
+                            <label
+                              key={loc.cod_local}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition ${
+                                isChecked
+                                  ? 'border-teal-400 bg-teal-50/70 dark:bg-teal-950/35 font-bold text-slate-900 dark:text-white'
+                                  : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => handleTogglePurchaseBranchVendaLocal(loc.cod_local)}
+                                  className="w-3.5 h-3.5 rounded text-teal-600"
+                                />
+                                <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 shrink-0">
+                                  #{loc.cod_local}
+                                </span>
+                                <span className="truncate text-[13px]">{loc.nom_local}</span>
+                              </div>
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 text-[11px] font-bold shrink-0">
+                                Venda Disp.
+                              </span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={savingStockLocalsPreconfig}
+                        onClick={handleSavePurchaseStockLocalsPreconfig}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        {savingStockLocalsPreconfig ? 'Salvando...' : 'Salvar Pré-Configuração'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsStockLocalsPickerOpen(false)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 text-white font-bold text-xs cursor-pointer"
+                      >
+                        Concluir
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* 2. Seletor Rápido de Fornecedor (Salvos Local ~2ms vs Pesquisa Horus SQL) */}
               <div className="relative flex-1 min-w-[260px] max-w-xl" ref={supplierDropdownRef}>
                 <button
@@ -5358,20 +5591,40 @@ export default function HorusDirectComprasPage() {
 
           <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
             <div>
-              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-                Cód. Local Padrão
+              <label className="block text-xs font-bold uppercase text-slate-500 mb-1">
+                Local Padrão (Pedido)
               </label>
-              <input
-                type="number"
-                value={branchConfigForm.cod_local_default ?? ''}
-                onChange={(e) =>
-                  setBranchConfigForm((p) => ({
-                    ...p,
-                    cod_local_default: e.target.value ? Number(e.target.value) : null,
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-mono"
-              />
+              {activeBranchAvailableVendaLocals.length > 0 ? (
+                <select
+                  value={branchConfigForm.cod_local_default ?? ''}
+                  onChange={(e) =>
+                    setBranchConfigForm((p) => ({
+                      ...p,
+                      cod_local_default: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold"
+                >
+                  <option value="">Automático (Filial)</option>
+                  {activeBranchAvailableVendaLocals.map((loc) => (
+                    <option key={loc.cod_local} value={loc.cod_local}>
+                      #{loc.cod_local} — {loc.nom_local}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="number"
+                  value={branchConfigForm.cod_local_default ?? ''}
+                  onChange={(e) =>
+                    setBranchConfigForm((p) => ({
+                      ...p,
+                      cod_local_default: e.target.value ? Number(e.target.value) : null,
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
+                />
+              )}
             </div>
 
             <div>
@@ -5448,6 +5701,73 @@ export default function HorusDirectComprasPage() {
                 <option value="N">NÃO (N)</option>
               </select>
             </div>
+          </div>
+
+          <div className="p-3 rounded-xl border border-teal-200 dark:border-teal-800/60 bg-teal-50/40 dark:bg-teal-950/20 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-extrabold uppercase text-teal-800 dark:text-teal-300 flex items-center gap-1.5">
+                  <MapPin className="w-3.5 h-3.5" />
+                  Locais Pré-Configurados para Visualização de Estoque (Venda Disponível)
+                </span>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  Marque os locais do tipo <strong>Venda Disponível</strong> desta filial cujo saldo deve aparecer por padrão em Pedidos de Compra e Análise de Itens:
+                </p>
+              </div>
+              {activeBranchAvailableVendaLocals.length > 0 && (
+                <div className="flex items-center gap-2 text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSetAllPurchaseBranchVendaLocals(
+                        activeBranchAvailableVendaLocals.map((l) => l.cod_local)
+                      )
+                    }
+                    className="text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                  >
+                    Marcar Todos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetAllPurchaseBranchVendaLocals([])}
+                    className="text-rose-600 hover:underline cursor-pointer"
+                  >
+                    Limpar
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {activeBranchAvailableVendaLocals.length === 0 ? (
+              <p className="text-xs text-slate-400 italic">
+                Nenhum local ativo do tipo Venda Disponível encontrado no Horus para esta filial.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {activeBranchAvailableVendaLocals.map((loc) => {
+                  const isChecked = activeBranchSelectedLocais.includes(loc.cod_local);
+                  return (
+                    <label
+                      key={`bcfg-${loc.cod_local}`}
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs cursor-pointer transition ${
+                        isChecked
+                          ? 'border-teal-500 bg-white dark:bg-slate-900 text-teal-900 dark:text-teal-200 font-bold shadow-2xs'
+                          : 'border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/40 text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => handleTogglePurchaseBranchVendaLocal(loc.cod_local)}
+                        className="w-3.5 h-3.5 rounded text-teal-600"
+                      />
+                      <span className="font-mono">#{loc.cod_local}</span>
+                      <span>{loc.nom_local}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3">

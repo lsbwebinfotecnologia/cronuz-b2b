@@ -19,10 +19,12 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  MapPin,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Settings2,
   TrendingUp,
@@ -35,6 +37,14 @@ import { toast } from 'sonner';
 
 const MAX_SHEET_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 
+interface HorusVendaLocalOption {
+  cod_local: number;
+  nom_local: string;
+  sta_armazenagem?: string;
+  tip_local?: string;
+  tipo_label?: string;
+}
+
 interface ConfiguredBranch {
   id: number;
   nome: string;
@@ -43,6 +53,9 @@ interface ConfiguredBranch {
   cod_filial: number;
   cod_local: number | null;
   locais: number[];
+  available_venda_locals?: HorusVendaLocalOption[];
+  preconfigured_locais?: number[];
+  has_custom_preconfig?: boolean;
   label: string;
 }
 
@@ -287,6 +300,12 @@ export default function HorusAnaliseItensPage() {
   const [branchDropdownOpen, setBranchDropdownOpen] = useState<boolean>(false);
   const branchDropdownRef = useRef<HTMLDivElement>(null);
 
+  // Locais de Estoque do tipo Venda Disponível (STA_ARMAZENAGEM = 'V') marcados/pré-configurados por Filial
+  const [selectedLocaisByBranch, setSelectedLocaisByBranch] = useState<Record<string, number[]>>({});
+  const [localsDropdownOpen, setLocalsDropdownOpen] = useState<boolean>(false);
+  const [savingLocalsPreconfig, setSavingLocalsPreconfig] = useState<boolean>(false);
+  const localsDropdownRef = useRef<HTMLDivElement>(null);
+
   // Chave derivada ('ALL' quando todas/nenhuma filtrada, ou '3' / '3,5' quando algumas selecionadas)
   const selectedBranchId = useMemo(() => {
     if (
@@ -362,7 +381,8 @@ export default function HorusAnaliseItensPage() {
   const [filterIsbn, setFilterIsbn] = useState('');
   const [filterSituation, setFilterSituation] = useState<'ALL' | 'EM_DISTRIBUICAO' | 'LANCAMENTO' | 'ESGOTADO' | 'FORA_DE_CATALOGO'>('ALL');
   const [minStockAlertFilter, setMinStockAlertFilter] = useState<'ALL' | 'BELOW_MIN' | 'NEAR_MIN' | 'ANY_ALERT'>('ALL');
-  const [hideEbooks, setHideEbooks] = useState<boolean>(true);
+  // Por padrão exibe todos os itens (desmarcado o filtro de ocultar e-books)
+  const [hideEbooks, setHideEbooks] = useState<boolean>(false);
   const [hideOutOfStock, setHideOutOfStock] = useState<boolean>(false);
 
   // Filtro de Período de Vendas (Dias ou Intervalo de Datas)
@@ -495,6 +515,9 @@ export default function HorusAnaliseItensPage() {
       if (branchDropdownRef.current && !branchDropdownRef.current.contains(ev.target as Node)) {
         setBranchDropdownOpen(false);
       }
+      if (localsDropdownRef.current && !localsDropdownRef.current.contains(ev.target as Node)) {
+        setLocalsDropdownOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
@@ -521,12 +544,22 @@ export default function HorusAnaliseItensPage() {
       })
       .catch(() => {});
 
-    // 2. Filiais do Seller (/logistics/branches)
+    // 2. Filiais do Seller (/logistics/branches) + Locais Venda Disponível pré-configurados
     fetch(`${apiUrl}/horus-analise-itens/branches?company_id=${cid}`, { headers })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && Array.isArray(d.branches)) {
           setBranches(d.branches);
+          const initLocMap: Record<string, number[]> = {};
+          d.branches.forEach((b: ConfiguredBranch) => {
+            const defLocs = Array.isArray(b.preconfigured_locais)
+              ? b.preconfigured_locais
+              : Array.isArray(b.locais)
+                ? b.locais
+                : [];
+            initLocMap[String(b.id)] = [...defLocs];
+          });
+          setSelectedLocaisByBranch(initLocMap);
           if (d.branches.length > 0) {
             setMinStockImportBranchId(String(d.branches[0].id));
           }
@@ -635,21 +668,99 @@ export default function HorusAnaliseItensPage() {
     } catch {}
   };
 
+  const activeBranchesForLocals = useMemo(() => {
+    if (
+      selectedBranchIds.length === 0 ||
+      (branches.length > 0 && selectedBranchIds.length === branches.length)
+    ) {
+      return branches;
+    }
+    return branches.filter((b) => selectedBranchIds.includes(b.id));
+  }, [branches, selectedBranchIds]);
+
+  const vendaLocalsStats = useMemo(() => {
+    let totalAvail = 0;
+    let totalChecked = 0;
+    let anyPreconfigured = false;
+    activeBranchesForLocals.forEach((b) => {
+      const avail = b.available_venda_locals || [];
+      totalAvail += avail.length;
+      const sel = selectedLocaisByBranch[String(b.id)] ?? b.preconfigured_locais ?? b.locais ?? [];
+      const availSet = new Set(avail.map((a) => a.cod_local));
+      totalChecked += avail.length > 0 ? sel.filter((c) => availSet.has(c)).length : sel.length;
+      if (b.has_custom_preconfig) anyPreconfigured = true;
+    });
+    return { totalAvail, totalChecked, anyPreconfigured };
+  }, [activeBranchesForLocals, selectedLocaisByBranch]);
+
+  const serializedLocaisKey = useMemo(() => {
+    const keys = Object.keys(selectedLocaisByBranch).sort();
+    return keys
+      .map((k) => `${k}:${(selectedLocaisByBranch[k] || []).slice().sort((a, b) => a - b).join(',')}`)
+      .join(';');
+  }, [selectedLocaisByBranch]);
+
+  const toggleBranchVendaLocal = (branchId: number, codLocal: number) => {
+    const k = String(branchId);
+    setSelectedLocaisByBranch((prev) => {
+      const cur = prev[k] || [];
+      const next = cur.includes(codLocal) ? cur.filter((x) => x !== codLocal) : [...cur, codLocal];
+      return { ...prev, [k]: next };
+    });
+  };
+
+  const handleSaveVendaLocalsPreconfig = async (overrideMap?: Record<string, number[]>) => {
+    const mapToSave = overrideMap || selectedLocaisByBranch;
+    setSavingLocalsPreconfig(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${apiUrl}/horus-analise-itens/stock-locals-config`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          company_id: companyId,
+          locais_by_branch: mapToSave,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.detail || 'Erro ao salvar pré-configuração de locais.');
+        return;
+      }
+      if (Array.isArray(data.branches)) {
+        setBranches(data.branches);
+      }
+      toast.success(data.message || 'Locais de estoque pré-configurados com sucesso!');
+    } catch {
+      toast.error('Erro de conexão ao salvar locais pré-configurados.');
+    } finally {
+      setSavingLocalsPreconfig(false);
+    }
+  };
+
   const fetchProducts = async (
     overrideCid?: number,
     overridePublishers?: string[],
-    overrideBranchId?: string
+    overrideBranchId?: string,
+    overrideLocaisMap?: Record<string, number[]>
   ) => {
     setLoading(true);
     const cid = overrideCid || companyId;
     const pubsToUse = overridePublishers !== undefined ? overridePublishers : selectedPublishers;
     const branchToUse = overrideBranchId !== undefined ? overrideBranchId : selectedBranchId;
+    const locaisToUse = overrideLocaisMap !== undefined ? overrideLocaisMap : selectedLocaisByBranch;
     try {
       const token = getToken();
       const params = new URLSearchParams();
       params.append('limit', '5000');
       params.append('company_id', String(cid));
       params.append('branch_id', branchToUse);
+      if (Object.keys(locaisToUse).length > 0) {
+        params.append('locais_map', JSON.stringify(locaisToUse));
+      }
 
       const combined = [filterTitle, filterIsbn].filter(Boolean).join(' ').trim();
       if (combined) params.append('search', combined);
@@ -828,8 +939,8 @@ export default function HorusAnaliseItensPage() {
 
   const currentEnrichKey = useMemo(
     () =>
-      `${analysisSeq}|${selectedBranchId}|${salesFilterMode}|${salesDays}|${salesStartDate}|${salesEndDate}`,
-    [analysisSeq, selectedBranchId, salesFilterMode, salesDays, salesStartDate, salesEndDate]
+      `${analysisSeq}|${selectedBranchId}|${serializedLocaisKey}|${salesFilterMode}|${salesDays}|${salesStartDate}|${salesEndDate}`,
+    [analysisSeq, selectedBranchId, serializedLocaisKey, salesFilterMode, salesDays, salesStartDate, salesEndDate]
   );
 
   // Enriquecimento em tempo real dos itens visíveis na página atual (Saldos reais por Filial, Custo, Consig Env/Rec, Estoque Mínimo, Vendas & Última Entrada)
@@ -857,6 +968,7 @@ export default function HorusAnaliseItensPage() {
         body: JSON.stringify({
           company_id: companyId,
           branch_id: branchToSend,
+          locais_by_branch: Object.keys(selectedLocaisByBranch).length > 0 ? selectedLocaisByBranch : null,
           product_ids: pIds,
           sales_days: salesDays,
           sales_start_date: salesFilterMode === 'DATES' && salesStartDate ? salesStartDate : null,
@@ -1354,6 +1466,9 @@ export default function HorusAnaliseItensPage() {
         hide_out_of_stock: String(hideOutOfStock),
         sales_days: String(salesDays),
       });
+      if (Object.keys(selectedLocaisByBranch).length > 0) {
+        params.append('locais_map', JSON.stringify(selectedLocaisByBranch));
+      }
       const combinedSearch = [filterTitle, filterIsbn].filter(Boolean).join(' ').trim();
       if (combinedSearch) params.append('search', combinedSearch);
       if (selectedPublishers.length > 0) {
@@ -1677,17 +1792,17 @@ export default function HorusAnaliseItensPage() {
           className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end"
         >
           {/* Seletor Multi-Seleção de Filiais Configuradas (/logistics/branches) — Todas ou Algumas */}
-          <div className="md:col-span-3 relative" ref={branchDropdownRef}>
+          <div className="md:col-span-2 relative" ref={branchDropdownRef}>
             <div className="flex items-center justify-between mb-1">
-              <label className="block text-[10px] font-extrabold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider">
-                Empresa / Filial / Local (Logística)
+              <label className="block text-xs font-extrabold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider">
+                Empresa / Filial
               </label>
               <Link
                 href="/logistics/branches"
-                className="text-[10px] font-bold text-indigo-600 hover:underline"
+                className="text-xs font-bold text-indigo-600 hover:underline"
                 title="Gerenciar filiais e locais de estoque configurados"
               >
-                Configurar Filiais →
+                Filiais →
               </Link>
             </div>
 
@@ -1828,8 +1943,159 @@ export default function HorusAnaliseItensPage() {
             )}
           </div>
 
-          <div className="md:col-span-3">
-            <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+          {/* Seletor & Pré-Configuração de Locais de Estoque do Tipo Venda Disponível (STA_ARMAZENAGEM = 'V') */}
+          <div className="md:col-span-2 relative" ref={localsDropdownRef}>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-extrabold text-teal-700 dark:text-teal-400 uppercase tracking-wider">
+                Locais (Venda Disp.)
+              </label>
+              {vendaLocalsStats.anyPreconfigured && (
+                <span
+                  className="text-[11px] font-bold text-teal-700 dark:text-teal-300"
+                  title="Locais pré-configurados salvos para análise"
+                >
+                  Padrão ✓
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setLocalsDropdownOpen((o) => !o)}
+              className="w-full px-2.5 py-1.5 text-xs font-bold bg-teal-50/60 dark:bg-teal-950/25 border border-teal-300 dark:border-teal-800 rounded-lg text-slate-900 dark:text-white flex items-center justify-between gap-1.5 cursor-pointer hover:bg-teal-50 transition"
+              title="Selecione quais locais de estoque do tipo Venda Disponível no Horus compõem o Saldo Disponível e salve a pré-configuração"
+            >
+              <span className="truncate flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                {vendaLocalsStats.totalAvail > 0
+                  ? vendaLocalsStats.totalChecked === vendaLocalsStats.totalAvail
+                    ? `Todos Venda Disp. (${vendaLocalsStats.totalAvail})`
+                    : `${vendaLocalsStats.totalChecked} de ${vendaLocalsStats.totalAvail} local(is)`
+                  : 'Locais Venda Disp.'}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-60" />
+            </button>
+
+            {localsDropdownOpen && (
+              <div className="absolute left-0 right-0 md:w-[420px] mt-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl z-40 overflow-hidden text-xs">
+                <div className="p-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    Locais Horus — Venda Disponível (&apos;V&apos;)
+                  </span>
+                  <div className="flex items-center gap-2 font-bold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...selectedLocaisByBranch };
+                        activeBranchesForLocals.forEach((b) => {
+                          next[String(b.id)] = (b.available_venda_locals || []).map((l) => l.cod_local);
+                        });
+                        setSelectedLocaisByBranch(next);
+                      }}
+                      className="text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                    >
+                      Marcar Todos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...selectedLocaisByBranch };
+                        activeBranchesForLocals.forEach((b) => {
+                          next[String(b.id)] = [];
+                        });
+                        setSelectedLocaisByBranch(next);
+                      }}
+                      className="text-rose-600 hover:underline cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {activeBranchesForLocals.map((b) => {
+                    const avail = b.available_venda_locals || [];
+                    const checkedList = selectedLocaisByBranch[String(b.id)] || [];
+                    return (
+                      <div key={b.id} className="p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-extrabold text-slate-800 dark:text-slate-100">
+                          <span className="truncate">
+                            {b.nome} <span className="font-mono font-normal text-slate-500">(Emp {b.cod_empresa} • Fil {b.cod_filial})</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-teal-700 dark:text-teal-400 shrink-0">
+                            {checkedList.length}/{avail.length}
+                          </span>
+                        </div>
+                        {avail.length === 0 ? (
+                          <p className="text-xs text-slate-400 italic py-1">
+                            Nenhum local ativo do tipo Venda Disponível retornado pelo Horus para esta filial.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 gap-1">
+                            {avail.map((loc) => {
+                              const isLocChecked = checkedList.includes(loc.cod_local);
+                              return (
+                                <label
+                                  key={`${b.id}-${loc.cod_local}`}
+                                  className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
+                                    isLocChecked
+                                      ? 'border-teal-400 bg-teal-50/70 dark:bg-teal-950/35 font-bold text-slate-900 dark:text-white'
+                                      : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={isLocChecked}
+                                      onChange={() => toggleBranchVendaLocal(b.id, loc.cod_local)}
+                                      className="w-3.5 h-3.5 rounded text-teal-600"
+                                    />
+                                    <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 shrink-0">
+                                      #{loc.cod_local}
+                                    </span>
+                                    <span className="truncate text-[13px]">{loc.nom_local}</span>
+                                  </div>
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 text-[11px] font-bold shrink-0">
+                                    Venda Disp.
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="p-2.5 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={savingLocalsPreconfig}
+                    onClick={() => handleSaveVendaLocalsPreconfig()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                    title="Deixa estes locais pré-configurados como padrão para próximas análises e pedidos de compra"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {savingLocalsPreconfig ? 'Salvando...' : 'Salvar Pré-Configuração'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalsDropdownOpen(false);
+                      fetchProducts(companyId, selectedPublishers, selectedBranchId, selectedLocaisByBranch);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Aplicar
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
               Título ou Assunto
             </label>
             <div className="relative">
@@ -3356,8 +3622,70 @@ export default function HorusAnaliseItensPage() {
                   </div>
                 </div>
 
+                <div className="p-3 rounded-xl border border-teal-200 bg-teal-50/40 dark:border-teal-800/60 dark:bg-teal-950/20 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase text-teal-800 dark:text-teal-300 flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5" />
+                      Locais Pré-Configurados (Venda Disponível)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingLocalsPreconfig}
+                      onClick={() => handleSaveVendaLocalsPreconfig()}
+                      className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Save className="w-3 h-3" />
+                      {savingLocalsPreconfig ? 'Salvando...' : 'Salvar Padrão'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Defina quais locais do tipo <strong>Venda Disponível</strong> compõem o estoque padrão de cada filial na Análise de Itens e em Pedidos de Compra:
+                  </p>
+                  <div className="max-h-44 overflow-y-auto space-y-2 pr-1">
+                    {branches.map((b) => {
+                      const avail = b.available_venda_locals || [];
+                      const checkedList = selectedLocaisByBranch[String(b.id)] || [];
+                      return (
+                        <div key={b.id} className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
+                          <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                            {b.nome} <span className="font-mono font-normal text-slate-500">(Emp {b.cod_empresa} • Fil {b.cod_filial})</span>
+                          </div>
+                          {avail.length === 0 ? (
+                            <div className="text-xs text-slate-400 italic">Sem locais Venda Disponível retornados.</div>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {avail.map((loc) => {
+                                const isChecked = checkedList.includes(loc.cod_local);
+                                return (
+                                  <label
+                                    key={`${b.id}-cfg-${loc.cod_local}`}
+                                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-xs cursor-pointer ${
+                                      isChecked
+                                        ? 'border-teal-500 bg-teal-50 text-teal-900 dark:bg-teal-950/40 dark:text-teal-200 font-bold'
+                                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={() => toggleBranchVendaLocal(b.id, loc.cod_local)}
+                                      className="w-3.5 h-3.5 rounded text-teal-600"
+                                    />
+                                    <span className="font-mono">#{loc.cod_local}</span>
+                                    <span>{loc.nom_local}</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="space-y-1.5">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
                     Colunas Exibidas no Grid
                   </div>
                   {columnOrder.map((colKey, idx) => {

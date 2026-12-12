@@ -44,6 +44,29 @@ def _validar_cnpj(cnpj: str) -> str:
     return f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
 
 
+def _strict_validate_cnpj(v) -> Optional[str]:
+    """
+    Valida e formata estritamente o CNPJ no Create/Update (eliminando caracteres não numéricos).
+    Rejeita CNPJs com tamanho inválido ou dígito verificador incorreto.
+    """
+    if v is None:
+        return None
+    raw = str(v).strip()
+    if not raw:
+        return None
+    digits = "".join(filter(str.isdigit, raw))
+    if not digits:
+        return None
+    if 0 < len(digits) < 14:
+        # Caso venha sem zeros à esquerda de planilha/numérico, testa com zfill(14)
+        padded = digits.zfill(14)
+        try:
+            return _validar_cnpj(padded)
+        except ValueError:
+            raise ValueError("CNPJ inválido: deve conter 14 dígitos numéricos válidos.")
+    return _validar_cnpj(digits)
+
+
 def _safe_validate_cnpj(v) -> Optional[str]:
     if not v:
         return v
@@ -107,7 +130,10 @@ class SellerBranchBase(BaseModel):
 
 
 class SellerBranchCreate(SellerBranchBase):
-    pass
+    @field_validator('cnpj', mode='before')
+    @classmethod
+    def validate_cnpj(cls, v):
+        return _strict_validate_cnpj(v)
 
 
 class SellerBranchUpdate(BaseModel):
@@ -128,7 +154,7 @@ class SellerBranchUpdate(BaseModel):
     @field_validator('cnpj', mode='before')
     @classmethod
     def validate_cnpj(cls, v):
-        return _safe_validate_cnpj(v)
+        return _strict_validate_cnpj(v)
 
 
 class SellerBranchResponse(SellerBranchBase):

@@ -266,6 +266,7 @@ try:
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_analise_itens BOOLEAN NOT NULL DEFAULT FALSE"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_sql_feature_compras BOOLEAN NOT NULL DEFAULT FALSE"))
         _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_compras_only_direct_consig BOOLEAN NOT NULL DEFAULT FALSE"))
+        _conn.execute(_sql_text("ALTER TABLE cmp_settings ADD COLUMN IF NOT EXISTS horus_analise_locais_config JSON"))
         _conn.execute(_sql_text("ALTER TABLE pur_horus_order ADD COLUMN IF NOT EXISTS xml_status VARCHAR(40) NOT NULL DEFAULT 'NONE'"))
         _conn.execute(_sql_text("ALTER TABLE pur_horus_order ADD COLUMN IF NOT EXISTS last_xml_audit_id INTEGER"))
         _conn.execute(_sql_text("ALTER TABLE pur_horus_order ADD COLUMN IF NOT EXISTS last_nfe_number VARCHAR(30)"))

@@ -58,6 +58,7 @@ from app.api.horus_analise_itens import (
     _build_sargable_cfop_in,
     _load_configured_branches,
     _resolve_seller_id,
+    _save_seller_venda_locals_preconfig,
 )
 from app.models.catalog_support import Brand
 from app.models.company_settings import CompanySettings
@@ -317,6 +318,12 @@ class BranchPurchaseConfigPayload(BaseModel):
     cc_emails: Optional[str] = None
     email_subject_template: Optional[str] = None
     email_body_template: Optional[str] = None
+    preconfigured_locais: Optional[List[int]] = None
+
+
+class SaveBranchStockLocalsPayload(BaseModel):
+    company_id: Optional[int] = None
+    cod_locais: List[int] = []
 
 
 class SupplierPublisherEntry(BaseModel):
@@ -361,6 +368,7 @@ class ItemLookupPayload(BaseModel):
     query: str
     default_qty: int = 1
     limit: int = 30
+    selected_locais: Optional[List[int]] = None
 
 
 class RefreshCartItemsPayload(BaseModel):
@@ -369,6 +377,7 @@ class RefreshCartItemsPayload(BaseModel):
     cod_grp_fornecedor: int
     cod_fornecedor: int
     items: List[Dict[str, Any]]  # [{"cod_item": 123, "quantity": 5}]
+    selected_locais: Optional[List[int]] = None
 
 
 class CreatePurchaseOrderItemInput(BaseModel):
@@ -595,7 +604,38 @@ def save_branch_purchase_config(
     cfg.updated_by_user_id = uid
 
     db.commit()
+    if payload.preconfigured_locais is not None:
+        _save_seller_venda_locals_preconfig(
+            db=db,
+            seller_id=seller_id,
+            locais_by_branch={str(int(branch_id)): [int(x) for x in payload.preconfigured_locais if int(x) > 0]},
+        )
     return {"success": True, "message": f"Parametrização da filial '{branch['nome']}' salva com sucesso."}
+
+
+@router.put("/branches/{branch_id}/stock-locals")
+def save_branch_purchase_stock_locals(
+    branch_id: int,
+    payload: SaveBranchStockLocalsPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    seller_id = _resolve_seller_id(current_user, payload.company_id)
+    branch = _get_branch_or_404(db, seller_id, branch_id, current_user=current_user)
+    clean_locs = [int(x) for x in (payload.cod_locais or []) if int(x) > 0]
+    saved_map = _save_seller_venda_locals_preconfig(
+        db=db,
+        seller_id=seller_id,
+        locais_by_branch={str(int(branch_id)): clean_locs},
+    )
+    updated_branches = _load_configured_branches(db, seller_id, current_user=current_user)
+    updated_branch = next((b for b in updated_branches if int(b["id"]) == int(branch_id)), branch)
+    return {
+        "success": True,
+        "branch": updated_branch,
+        "locais_by_branch": saved_map,
+        "message": f"Locais de estoque (Venda Disponível) pré-configurados para '{branch['nome']}'!",
+    }
 
 
 # ── 2. Busca de Fornecedores na Filial & Dossiê 360° (Entradas/Consig/Acertos/Devoluções) ─
@@ -1626,11 +1666,12 @@ def _enrich_purchase_items_for_branch_and_supplier(
     cod_grp_fornecedor: int,
     cod_fornecedor: int,
     cod_items_qty: Dict[int, int],
+    selected_locais: Optional[List[int]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Dado um mapa {cod_item: quantity}, consulta no Horus SQL os dados completos do item
-    na filial selecionada (estoque disponível respeitando local, consignado recebido/enviado,
-    vendas 90d/365d, última entrada, preço de capa e editora) e cruza com pur_horus_supplier_discount.
+    na filial selecionada (estoque disponível respeitando os locais Venda Disponível marcados/pré-configurados,
+    consignado recebido/enviado, vendas 90d/365d, última entrada, preço de capa e editora) e cruza com pur_horus_supplier_discount.
     """
     if not cod_items_qty:
         return []
@@ -1638,7 +1679,12 @@ def _enrich_purchase_items_for_branch_and_supplier(
     emp = int(branch["cod_empresa"])
     fil = int(branch["cod_filial"])
     bid = int(branch["id"])
-    locais = branch.get("locais") or []
+    if selected_locais is not None:
+        locais = [int(x) for x in selected_locais if int(x) > 0]
+        has_explicit_local_filter = True
+    else:
+        locais = [int(x) for x in (branch.get("locais") or []) if int(x) > 0]
+        has_explicit_local_filter = bool(branch.get("explicit_locais_filter") or locais)
 
     # Mapa de descontos configurados para o fornecedor na filial
     disc_rows = (
@@ -1733,7 +1779,7 @@ def _enrich_purchase_items_for_branch_and_supplier(
                 "vlr_capa": capa,
                 "qtd_caixa": int(r.get("qtd_caixa") or 0),
                 "situacao_item": str(r.get("situacao_item") or ""),
-                "stock_available": int(float(r.get("saldo_disp") or 0)),
+                "stock_available": 0 if has_explicit_local_filter else int(float(r.get("saldo_disp") or 0)),
                 "stock_physical": int(float(r.get("saldo_fisico") or 0)),
                 "consigned_sent": int(float(r.get("consig_enviado") or 0)),
                 "consigned_received": int(float(r.get("consig_recebido") or 0)),
@@ -1923,6 +1969,7 @@ def lookup_purchase_items(
         cod_grp_fornecedor=payload.cod_grp_fornecedor,
         cod_fornecedor=payload.cod_fornecedor,
         cod_items_qty=cod_qty,
+        selected_locais=payload.selected_locais,
     )
     return {"items": enriched}
 
@@ -1933,7 +1980,7 @@ def refresh_purchase_cart_items(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Revalida todos os itens do carrinho (após conciliar editora ou cadastrar novo desconto no fornecedor)."""
+    """Revalida todos os itens do carrinho (após conciliar editora, trocar locais de estoque ou cadastrar desconto)."""
     seller_id = _resolve_seller_id(current_user, payload.company_id)
     branch = _get_branch_or_404(db, seller_id, payload.branch_id, current_user=current_user)
     sql_client = HorusSQLClient(db, seller_id)
@@ -1956,6 +2003,7 @@ def refresh_purchase_cart_items(
         cod_grp_fornecedor=payload.cod_grp_fornecedor,
         cod_fornecedor=payload.cod_fornecedor,
         cod_items_qty=cod_qty,
+        selected_locais=payload.selected_locais,
     )
     return {"items": enriched}
 
@@ -1966,6 +2014,7 @@ async def import_purchase_sheet_items(
     cod_grp_fornecedor: int = Form(...),
     cod_fornecedor: int = Form(...),
     company_id: Optional[int] = Form(None),
+    selected_locais_csv: Optional[str] = Form(None),
     pasted_text: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
@@ -2099,6 +2148,14 @@ async def import_purchase_sheet_items(
             ci = code_to_cod_item[c_str]
             cod_items_qty[ci] = cod_items_qty.get(ci, 0) + q_val
 
+    parsed_sel_locais: Optional[List[int]] = None
+    if selected_locais_csv is not None:
+        parsed_sel_locais = [
+            int(p.strip())
+            for p in str(selected_locais_csv).split(",")
+            if p.strip().isdigit() and int(p.strip()) > 0
+        ]
+
     enriched = _enrich_purchase_items_for_branch_and_supplier(
         db=db,
         sql_client=sql_client,
@@ -2107,6 +2164,7 @@ async def import_purchase_sheet_items(
         cod_grp_fornecedor=cod_grp_fornecedor,
         cod_fornecedor=cod_fornecedor,
         cod_items_qty=cod_items_qty,
+        selected_locais=parsed_sel_locais,
     )
     unconfigured_count = sum(1 for x in enriched if not x["publisher_configured"])
 

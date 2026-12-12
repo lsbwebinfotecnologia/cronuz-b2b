@@ -146,6 +146,7 @@ class CompanySettings(Base):
     horus_sql_feature_analise_itens = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Análise de Itens Multi-Filial (Estoque, Custos, Consignado Enviado/Recebido & Reposição)
     horus_sql_feature_compras = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Compras Multi-Filial (PEDIDOS_COMPRA AP/AE, Fornecedores/Editoras/Descontos & Conciliação de Selo)
     horus_compras_only_direct_consig = Column(Boolean, nullable=False, default=False, server_default="false")  # Quando True, sincroniza/exibe apenas pedidos de Compra Direta ('N') e Entrada em Consignação ('S'), ocultando Acertos ('P'/'F')
+    horus_analise_locais_config = Column(JSON, nullable=True)  # Mapa {"<branch_id>": [cod_local, ...]} pré-configurado de locais Venda Disponível ('V') para Análise de Itens e Compras
     horus_sql_feature_relatorios_dinamicos = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Relatórios Dinâmicos Multi-Filial + Copiloto IA (Gemini API)
     horus_sql_feature_consignacao_fornecedores = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Acertos de Consignação com Fornecedores (Cálculo SPA Multi-Filial/Local)
     horus_sql_feature_financeiro_dia = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Financeiro do Dia (Contas a Receber × Contas a Pagar em Tela Única)
