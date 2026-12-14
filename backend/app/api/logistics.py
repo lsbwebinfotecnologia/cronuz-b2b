@@ -1686,6 +1686,101 @@ async def _get_order_and_client(orders: HorusOrders, clients: HorusClients, sett
 
 # --- Preflight (pré-validação sem enviar) ---
 
+async def lookup_cep_with_fallback(
+    cep: str,
+    timeout: float = 6.0,
+) -> Tuple[Optional[Dict[str, Any]], bool, Optional[str]]:
+    """
+    Consulta CEP com fallback resiliente:
+      1. ViaCEP (viacep.com.br)
+      2. BrasilAPI (brasilapi.com.br — agrega Correios, OpenCEP, WideNet)
+      3. OpenCEP (opencep.com)
+    Retorna: (dados_normalizados | None, confirmed_not_found: bool, error_detail | None)
+    """
+    cep_digits = "".join(ch for ch in str(cep or "") if ch.isdigit())
+    if len(cep_digits) != 8:
+        return None, True, f"CEP '{cep}' inválido (esperado 8 dígitos)."
+
+    not_found_count = 0
+    last_err: Optional[str] = None
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        # 1. ViaCEP
+        try:
+            resp = await client.get(f"https://viacep.com.br/ws/{cep_digits}/json/")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and not data.get("erro"):
+                    return {
+                        "cep": data.get("cep") or cep_digits,
+                        "logradouro": data.get("logradouro") or "",
+                        "bairro": data.get("bairro") or "",
+                        "localidade": data.get("localidade") or "",
+                        "uf": data.get("uf") or "",
+                        "ibge": str(data.get("ibge") or "").strip(),
+                        "provider": "ViaCEP",
+                    }, False, None
+                not_found_count += 1
+            elif resp.status_code == 404:
+                not_found_count += 1
+        except Exception as e:
+            last_err = f"ViaCEP: {e}"
+            logger.debug(f"[Logistics.CEP] ViaCEP falhou para {cep_digits}: {e}")
+
+        # 2. BrasilAPI (agrega OpenCEP / Correios / WideNet e retorna IBGE)
+        try:
+            resp = await client.get(f"https://brasilapi.com.br/api/cep/v1/{cep_digits}")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and (data.get("city") or data.get("state")):
+                    ibge_raw = data.get("ibge")
+                    ibge_city = (
+                        str(ibge_raw.get("city") or "").strip()
+                        if isinstance(ibge_raw, dict)
+                        else str(ibge_raw or "").strip()
+                    )
+                    svc = data.get("service") or "BrasilAPI"
+                    return {
+                        "cep": data.get("cep") or cep_digits,
+                        "logradouro": data.get("street") or "",
+                        "bairro": data.get("neighborhood") or "",
+                        "localidade": data.get("city") or "",
+                        "uf": data.get("state") or "",
+                        "ibge": ibge_city,
+                        "provider": f"BrasilAPI ({svc})",
+                    }, False, None
+            elif resp.status_code == 404:
+                not_found_count += 1
+        except Exception as e:
+            last_err = f"BrasilAPI: {e}"
+            logger.debug(f"[Logistics.CEP] BrasilAPI falhou para {cep_digits}: {e}")
+
+        # 3. OpenCEP (fallback terciário)
+        try:
+            resp = await client.get(f"https://opencep.com/v1/{cep_digits}")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and not data.get("error") and (data.get("localidade") or data.get("uf")):
+                    return {
+                        "cep": data.get("cep") or cep_digits,
+                        "logradouro": data.get("logradouro") or "",
+                        "bairro": data.get("bairro") or "",
+                        "localidade": data.get("localidade") or "",
+                        "uf": data.get("uf") or "",
+                        "ibge": str(data.get("ibge") or "").strip(),
+                        "provider": "OpenCEP",
+                    }, False, None
+            elif resp.status_code == 404:
+                not_found_count += 1
+        except Exception as e:
+            last_err = f"OpenCEP: {e}"
+            logger.debug(f"[Logistics.CEP] OpenCEP falhou para {cep_digits}: {e}")
+
+    if not_found_count >= 2:
+        return None, True, f"CEP {_mask_cep(cep_digits)} não encontrado nas bases ViaCEP/BrasilAPI/OpenCEP."
+    return None, False, last_err or f"Não foi possível consultar o CEP {_mask_cep(cep_digits)} no momento."
+
+
 @router.get("/companies/{company_id}/logistics/preflight/{cod_ped}")
 async def preflight_logistics(
     company_id: int,
@@ -1879,32 +1974,28 @@ async def preflight_logistics(
                 "detail": f"CEP {cep_mascarado or cep_raw or 'ausente'} inválido no cadastro do cliente no Horus (esperado 8 dígitos com máscara 00000-000)."
             })
         else:
-            try:
-                async with httpx.AsyncClient(timeout=8.0) as vclient:
-                    vresp = await vclient.get(f"https://viacep.com.br/ws/{cep}/json/")
-                    vresp.raise_for_status()
-                    vcep_data = vresp.json()
-
-                if vcep_data.get("erro"):
-                    checks.append({
-                        "key": "cep_valid",
-                        "label": f"CEP {cep_mascarado} válido (ViaCEP)",
-                        "status": "error",
-                        "detail": f"CEP {cep_mascarado} não encontrado no ViaCEP. Corrija o endereço no Horus."
-                    })
-                else:
-                    checks.append({
-                        "key": "cep_valid",
-                        "label": f"CEP {cep_mascarado} válido (ViaCEP)",
-                        "status": "ok",
-                        "detail": f"{vcep_data.get('logradouro','')}, {vcep_data.get('bairro','')}, {vcep_data.get('localidade','')}/{vcep_data.get('uf','')}"
-                    })
-            except Exception as e:
+            vcep_found, cep_not_found, cep_net_err = await lookup_cep_with_fallback(cep, timeout=6.0)
+            if vcep_found:
+                vcep_data = vcep_found
+                checks.append({
+                    "key": "cep_valid",
+                    "label": f"CEP {cep_mascarado} válido ({vcep_found.get('provider', 'ViaCEP')})",
+                    "status": "ok",
+                    "detail": f"{vcep_found.get('logradouro','')}, {vcep_found.get('bairro','')}, {vcep_found.get('localidade','')}/{vcep_found.get('uf','')}"
+                })
+            elif cep_not_found:
+                checks.append({
+                    "key": "cep_valid",
+                    "label": f"CEP {cep_mascarado} não localizado",
+                    "status": "error",
+                    "detail": cep_net_err or f"CEP {cep_mascarado} não encontrado no ViaCEP/BrasilAPI. Corrija o endereço no Horus ou use Forçar Envio MKT."
+                })
+            else:
                 checks.append({
                     "key": "cep_valid",
                     "label": f"CEP {cep_mascarado}",
                     "status": "warning",
-                    "detail": f"Não foi possível validar o CEP no ViaCEP: {e}. O envio tentará prosseguir."
+                    "detail": f"Não foi possível validar o CEP nas APIs externas ({cep_net_err}). O envio tentará prosseguir."
                 })
 
         # ── 8. Itens do pedido ─────────────────────────────────────────
@@ -2092,22 +2183,11 @@ async def validate_cep(
             detail=f"CEP {cep_mascarado or 'não preenchido'} inválido no Horus (COD_CLI={cli_data.get('COD_CLI')})."
         )
 
-    # 4. Valida CEP no ViaCEP
-    valid = False
-    detail = ""
-    address = {}
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as vclient:
-            resp = await vclient.get(f"https://viacep.com.br/ws/{cep}/json/")
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("erro"):
-                detail = f"CEP {_mask_cep(cep)} não encontrado no ViaCEP."
-            else:
-                valid = True
-                address = data
-    except Exception as e:
-        detail = f"Erro na comunicação com ViaCEP: {e}"
+    # 4. Valida CEP com fallback (ViaCEP -> BrasilAPI -> OpenCEP)
+    vcep_found, cep_not_found, cep_err = await lookup_cep_with_fallback(cep, timeout=8.0)
+    valid = bool(vcep_found)
+    detail = "" if valid else (cep_err or f"CEP {_mask_cep(cep)} não encontrado nas bases ViaCEP/BrasilAPI.")
+    address = vcep_found or {}
 
     # 5. Persiste resultado na fila logística
     from datetime import datetime, timezone
@@ -2254,29 +2334,26 @@ async def send_to_logistics(
                     )
                 logger.warning(f"[Logistics.send] Envio FORÇADO para pedido #{cod_ped} com CEP fora do padrão ({cep_raw}). Prosseguindo com dados do Horus.")
             else:
-                # ViaCEP (tenta enriquecer IBGE/endereço; no modo force não bloqueia em caso de erro)
-                try:
-                    async with httpx.AsyncClient(timeout=5.0 if force else 10.0) as vclient:
-                        vresp = await vclient.get(f"https://viacep.com.br/ws/{cep}/json/")
-                        vresp.raise_for_status()
-                        vcep_data = vresp.json()
-                except Exception as e:
-                    vcep_data = {}
-                    logger.warning(f"[Logistics.send] ViaCEP indisponível para CEP {cep}: {e}")
-
-                if vcep_data.get("erro"):
+                # Consulta CEP com fallback resiliente (ViaCEP -> BrasilAPI -> OpenCEP)
+                vcep_found, cep_not_found, cep_err = await lookup_cep_with_fallback(cep, timeout=5.0 if force else 8.0)
+                if vcep_found:
+                    vcep_data = vcep_found
+                elif cep_not_found:
                     if not force:
                         order.situation = "CEP_INVALID"
                         order.cep_validated = False
                         order.cep_checked_at = now
-                        order.cep_error_detail = f"CEP {cep_mascarado} inválido — não encontrado no ViaCEP."
+                        order.cep_error_detail = cep_err or f"CEP {cep_mascarado} inválido — não encontrado no ViaCEP/BrasilAPI."
                         db.commit()
                         raise HTTPException(
                             status_code=422,
-                            detail=f"⚠️ CEP {cep_mascarado} inválido — corrija o endereço no Horus e tente novamente."
+                            detail=f"⚠️ {order.cep_error_detail} Corrija o endereço no Horus ou use Forçar Envio MKT."
                         )
                     vcep_data = {}
-                    logger.warning(f"[Logistics.send] Envio FORÇADO para pedido #{cod_ped}: CEP {cep_mascarado} não localizado no ViaCEP — enviando com endereço do Horus.")
+                    logger.warning(f"[Logistics.send] Envio FORÇADO para pedido #{cod_ped}: CEP {cep_mascarado} não localizado nas bases externas — enviando com endereço do Horus.")
+                else:
+                    vcep_data = {}
+                    logger.warning(f"[Logistics.send] APIs de CEP indisponíveis para {cep} ({cep_err}). Prosseguindo com endereço do Horus.")
 
             order.cep_validated = True
             order.cep_checked_at = now
