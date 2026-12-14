@@ -452,6 +452,7 @@ def get_active_logistics_error_candidates(db: Session, company_id: int) -> List[
     return [
         {
             "cod_ped_venda": int(lo.cod_ped_venda),
+            "cod_cli": int(lo.cod_cli) if lo.cod_cli is not None else None,
             "situation": (lo.situation or "").strip().upper(),
             "id_ord_sys_log": (lo.id_ord_sys_log or "").strip() or None,
             "error_log": (lo.error_log or "").strip() or None,
@@ -466,24 +467,32 @@ def evaluate_logistics_error_candidates_against_horus(
     sql_client: Any,
     cod_filial: str,
     candidates: List[Dict[str, Any]],
+    configured_filial: Optional[str] = None,
 ) -> Tuple[List[int], List[Dict[str, Any]]]:
     """
     Consulta SOMENTE LEITURA (WITH NOLOCK) no Horus SQL para os pedidos candidatos a erro ativo.
     Identifica quais já foram Cancelados (CAN/CA) ou Faturados diretamente sem WMS (FAT) no ERP
     para removê-los automaticamente dos alertas de erro.
+    Valida também COD_CLI e só gera atualizações quando a filial consultada corresponde
+    à filial logística configurada da empresa (evita colisão com pedidos antigos de outra filial).
     Thread-safe (não toca na Session do SQLAlchemy).
     """
     if not candidates:
         return [], []
 
-    horus_status_map: Dict[int, str] = {}
+    allow_mutations = (
+        configured_filial is None
+        or str(cod_filial).strip() == str(configured_filial).strip()
+    )
+
+    horus_info_map: Dict[int, Dict[str, Any]] = {}
     all_ids = [int(c["cod_ped_venda"]) for c in candidates]
     chunk_size = 400
     for idx in range(0, len(all_ids), chunk_size):
         chunk = all_ids[idx: idx + chunk_size]
         placeholders = ", ".join(["%s"] * len(chunk))
         sql = f"""
-            SELECT COD_PED_VENDA, STATUS_PEDIDO_VENDA
+            SELECT COD_PED_VENDA, STATUS_PEDIDO_VENDA, COD_CLI
             FROM PEDIDOS_VENDA WITH (NOLOCK)
             WHERE COD_FILIAL = %s
               AND COD_PED_VENDA IN ({placeholders})
@@ -493,7 +502,8 @@ def evaluate_logistics_error_candidates_against_horus(
             try:
                 pid = int(r.get("COD_PED_VENDA"))
                 st = str(r.get("STATUS_PEDIDO_VENDA") or "").strip().upper()
-                horus_status_map[pid] = st
+                cli = int(r.get("COD_CLI")) if r.get("COD_CLI") is not None else None
+                horus_info_map[pid] = {"status": st, "cod_cli": cli}
             except (TypeError, ValueError):
                 continue
 
@@ -502,42 +512,53 @@ def evaluate_logistics_error_candidates_against_horus(
 
     for c in candidates:
         pid = int(c["cod_ped_venda"])
-        st_erp = horus_status_map.get(pid)
-        if st_erp is None:
+        h_info = horus_info_map.get(pid)
+        if h_info is None:
             # Pedido não pertence a esta filial no Horus — não exibe nos erros desta filial
             continue
 
+        # Proteção contra colisão de numeração entre filiais / pedidos históricos de outro cliente
+        cand_cli = c.get("cod_cli")
+        horus_cli = h_info.get("cod_cli")
+        if cand_cli is not None and horus_cli is not None and int(cand_cli) != int(horus_cli):
+            continue
+
+        st_erp = h_info.get("status") or ""
+
         if st_erp in ("CAN", "CA"):
-            updates.append({
-                "cod_ped_venda": pid,
-                "situation": "CANCELLED",
-                "status_horus": "CAN",
-                "clear_errors": True,
-            })
+            if allow_mutations:
+                updates.append({
+                    "cod_ped_venda": pid,
+                    "situation": "CANCELLED",
+                    "status_horus": "CAN",
+                    "clear_errors": True,
+                })
             continue
 
         if st_erp == "FAT" and not c["id_ord_sys_log"]:
             # Faturado diretamente no Horus sem passar pelo WMS -> erro resolvido
-            updates.append({
-                "cod_ped_venda": pid,
-                "situation": "RESOLVED",
-                "status_horus": "FAT",
-                "clear_errors": True,
-            })
+            if allow_mutations:
+                updates.append({
+                    "cod_ped_venda": pid,
+                    "situation": "RESOLVED",
+                    "status_horus": "FAT",
+                    "clear_errors": True,
+                })
             continue
 
         if st_erp == "FAT" and c["id_ord_sys_log"] and c["situation"] == "CEP_INVALID" and not c["error_log"]:
-            updates.append({
-                "cod_ped_venda": pid,
-                "situation": "CHECKED",
-                "status_horus": "FAT",
-                "clear_errors": True,
-                "cep_validated": True,
-            })
+            if allow_mutations:
+                updates.append({
+                    "cod_ped_venda": pid,
+                    "situation": "CHECKED",
+                    "status_horus": "FAT",
+                    "clear_errors": True,
+                    "cep_validated": True,
+                })
             continue
 
         active_ids.append(pid)
-        if st_erp and c["status_horus"] != st_erp:
+        if allow_mutations and st_erp and c["status_horus"] != st_erp:
             updates.append({
                 "cod_ped_venda": pid,
                 "status_horus": st_erp,
@@ -2126,16 +2147,17 @@ async def validate_cep(
 async def send_to_logistics(
     company_id: int,
     cod_ped: int,
-    cod_filial: str = Query(...),
+    cod_filial: Optional[str] = Query(None),
+    force: bool = Query(False, description="Força a subida do pedido para o WMS MKT ignorando bloqueio do ViaCEP e usando os dados diretos do Horus"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     Envia pedido para o WMS de logística.
     Fluxo:
-      1. Valida situação na fila local
-      2. Busca_PedidosVenda → COD_CLI → Busca_ClienteB2B (API Horus REST)
-      3. Valida CEP via ViaCEP (bloqueia se inválido — HTTP 422)
+      1. Valida situação na fila local (bloqueia se já possui remessa confirmada no WMS)
+      2. Busca_PedidosVenda → COD_CLI → Busca_Cliente (API Horus REST)
+      3. Valida CEP via ViaCEP (se force=True, não bloqueia quando ViaCEP não localiza o CEP — usa endereço direto do Horus)
       4. Busca_ItensPedidosVenda (API Horus REST)
       5. Monta payload e envia ao WMS (MKT ou outro provider)
     NENHUMA consulta SQL direta ao banco do Horus.
@@ -2172,12 +2194,30 @@ async def send_to_logistics(
     # 3. Instancia API Horus REST
     horus_orders, horus_clients, horus_settings = _build_horus_clients(db, company_id)
     cnpj_destino = _get_cnpj_destino(db, company_id)
+    effective_filial = str(
+        cod_filial
+        or getattr(horus_settings, "horus_sql_cod_filial", None)
+        or getattr(horus_settings, "horus_branch", None)
+        or "1"
+    ).strip()
 
     try:
         # 4. Busca pedido + cliente via API Horus REST
         ped_data, cli_data = await _get_order_and_client(
-            horus_orders, horus_clients, horus_settings, cod_ped, cod_filial, cnpj_destino
+            horus_orders, horus_clients, horus_settings, cod_ped, effective_filial, cnpj_destino
         )
+
+        status_erp_now = str(ped_data.get("STATUS_PEDIDO_VENDA") or ped_data.get("STA_PEDIDO_VENDA") or "").strip().upper()
+        if status_erp_now in ("CAN", "CA"):
+            order.situation = "CANCELLED"
+            order.status_horus = "CAN"
+            order.error_log = None
+            order.cep_error_detail = None
+            db.commit()
+            raise HTTPException(
+                status_code=422,
+                detail=f"Pedido #{cod_ped} está Cancelado (CAN) no Horus (filial {effective_filial}) e não pode ser enviado ao WMS."
+            )
 
         # 5. Valida CEP do cliente via ViaCEP
         cep_raw = (
@@ -2202,36 +2242,41 @@ async def send_to_logistics(
                 order.situation = "PENDING_SEND"
         else:
             if not cep or len(cep) != 8:
-                order.situation = "CEP_INVALID"
-                order.cep_validated = False
-                order.cep_error_detail = f"CEP {cep_mascarado or cep_raw or 'ausente'} inválido no cadastro do cliente no Horus."
-                order.cep_checked_at = now
-                db.commit()
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"CEP {cep_mascarado or 'não informado'} inválido — corrija o endereço no Horus."
-                )
+                if not force:
+                    order.situation = "CEP_INVALID"
+                    order.cep_validated = False
+                    order.cep_error_detail = f"CEP {cep_mascarado or cep_raw or 'ausente'} inválido no cadastro do cliente no Horus."
+                    order.cep_checked_at = now
+                    db.commit()
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"CEP {cep_mascarado or 'não informado'} inválido — corrija o endereço no Horus."
+                    )
+                logger.warning(f"[Logistics.send] Envio FORÇADO para pedido #{cod_ped} com CEP fora do padrão ({cep_raw}). Prosseguindo com dados do Horus.")
+            else:
+                # ViaCEP (tenta enriquecer IBGE/endereço; no modo force não bloqueia em caso de erro)
+                try:
+                    async with httpx.AsyncClient(timeout=5.0 if force else 10.0) as vclient:
+                        vresp = await vclient.get(f"https://viacep.com.br/ws/{cep}/json/")
+                        vresp.raise_for_status()
+                        vcep_data = vresp.json()
+                except Exception as e:
+                    vcep_data = {}
+                    logger.warning(f"[Logistics.send] ViaCEP indisponível para CEP {cep}: {e}")
 
-            # ViaCEP
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as vclient:
-                    vresp = await vclient.get(f"https://viacep.com.br/ws/{cep}/json/")
-                    vresp.raise_for_status()
-                    vcep_data = vresp.json()
-            except Exception as e:
-                vcep_data = {}
-                logger.warning(f"[Logistics.send] ViaCEP indisponível para CEP {cep}: {e}")
-
-            if vcep_data.get("erro"):
-                order.situation = "CEP_INVALID"
-                order.cep_validated = False
-                order.cep_checked_at = now
-                order.cep_error_detail = f"CEP {cep_mascarado} inválido — não encontrado no ViaCEP."
-                db.commit()
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"⚠️ CEP {cep_mascarado} inválido — corrija o endereço no Horus e tente novamente."
-                )
+                if vcep_data.get("erro"):
+                    if not force:
+                        order.situation = "CEP_INVALID"
+                        order.cep_validated = False
+                        order.cep_checked_at = now
+                        order.cep_error_detail = f"CEP {cep_mascarado} inválido — não encontrado no ViaCEP."
+                        db.commit()
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"⚠️ CEP {cep_mascarado} inválido — corrija o endereço no Horus e tente novamente."
+                        )
+                    vcep_data = {}
+                    logger.warning(f"[Logistics.send] Envio FORÇADO para pedido #{cod_ped}: CEP {cep_mascarado} não localizado no ViaCEP — enviando com endereço do Horus.")
 
             order.cep_validated = True
             order.cep_checked_at = now
@@ -2242,7 +2287,7 @@ async def send_to_logistics(
         params_itens = {
             "COD_PED_VENDA": str(cod_ped),
             "COD_EMPRESA": cod_empresa,
-            "COD_FILIAL": str(cod_filial).strip(),
+            "COD_FILIAL": effective_filial,
             "OFFSET": 0,
             "LIMIT": 10000,
         }
@@ -2254,6 +2299,12 @@ async def send_to_logistics(
         items_data = []
         if res_itens and isinstance(res_itens, list):
             items_data = [i for i in res_itens if not (i.get("Falha") or i.get("FALHA") == "S")]
+
+        if not items_data:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Pedido #{cod_ped} não possui itens localizados no Horus (filial {effective_filial})."
+            )
 
         # 7. Monta payload no formato exato esperado pelo WMS MKT
         try:
@@ -2375,9 +2426,9 @@ async def send_to_logistics(
                         db=db,
                         company_id=company_id,
                         cod_ped_venda=cod_ped,
-                        action="SEND_WMS",
+                        action="FORCE_SEND_WMS" if force else "SEND_WMS",
                         status="SUCCESS",
-                        request_data={"cod_ped": cod_ped, "cod_filial": cod_filial},
+                        request_data={"cod_ped": cod_ped, "cod_filial": effective_filial, "force": force},
                         response_data=existing_wms,
                         message=f"Pedido #{cod_ped} já constava integrado no WMS ({log_settings.provider}) sob a remessa #{order.id_ord_sys_log}. Vinculado com sucesso."
                     )
@@ -2421,11 +2472,11 @@ async def send_to_logistics(
             db=db,
             company_id=company_id,
             cod_ped_venda=cod_ped,
-            action="SEND_WMS",
+            action="FORCE_SEND_WMS" if force else "SEND_WMS",
             status="SUCCESS",
             request_data=payload,
             response_data=res,
-            message=f"Pedido #{cod_ped} enviado com sucesso à logística ({log_settings.provider}). Remessa #{order.id_ord_sys_log}."
+            message=f"Pedido #{cod_ped} {'forçado e ' if force else ''}enviado com sucesso à logística ({log_settings.provider}). Remessa #{order.id_ord_sys_log}."
         )
 
         return {
@@ -2434,7 +2485,7 @@ async def send_to_logistics(
             "id_ord_sys_log": order.id_ord_sys_log,
             "situation": order.situation,
             "cep": _mask_cep(cep),
-            "message": f"Pedido #{cod_ped} enviado com sucesso à logística ({log_settings.provider}).",
+            "message": f"Pedido #{cod_ped} {'forçado e ' if force else ''}enviado com sucesso à logística ({log_settings.provider})." + (f" Remessa #{order.id_ord_sys_log}." if order.id_ord_sys_log else ""),
         }
 
     except HTTPException:
@@ -2449,9 +2500,9 @@ async def send_to_logistics(
             db=db,
             company_id=company_id,
             cod_ped_venda=cod_ped,
-            action="SEND_WMS",
+            action="FORCE_SEND_WMS" if force else "SEND_WMS",
             status="ERROR",
-            request_data={"cod_ped": cod_ped, "cod_filial": cod_filial},
+            request_data={"cod_ped": cod_ped, "cod_filial": effective_filial, "force": force},
             response_data=str(e),
             message=f"Falha no envio do pedido #{cod_ped} para logística: {e}"
         )

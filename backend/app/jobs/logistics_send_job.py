@@ -254,6 +254,10 @@ async def process_company_logistics_send(db: Session, company_id: int) -> Dict[s
                 db.add(existing)
                 db.commit()
                 db.refresh(existing)
+            else:
+                if existing.status_horus != "LEX":
+                    existing.status_horus = "LEX"
+                    db.commit()
 
             # 2. Busca dados cadastrais e endereço do cliente (com cache em memória)
             cod_cli = str(ped.get("COD_CLI") or "").strip()
