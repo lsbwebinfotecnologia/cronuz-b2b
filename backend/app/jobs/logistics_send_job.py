@@ -337,19 +337,22 @@ async def process_company_logistics_send(db: Session, company_id: int) -> Dict[s
                 if cep in viacep_cache:
                     vcep_data = viacep_cache[cep]
                 else:
-                    try:
-                        async with httpx.AsyncClient(timeout=5.0) as vclient:
-                            vresp = await vclient.get(f"https://viacep.com.br/ws/{cep}/json/")
-                            if vresp.status_code == 200:
-                                vcep_data = vresp.json()
-                                viacep_cache[cep] = vcep_data
-                    except Exception as e_vcep:
-                        logger.warning(f"[LogisticsJob] Erro ao consultar ViaCEP para {cep}: {e_vcep}")
+                    from app.api.logistics import lookup_cep_with_fallback
+                    vcep_found, cep_not_found, cep_err = await lookup_cep_with_fallback(cep, timeout=5.0)
+                    if vcep_found:
+                        vcep_data = vcep_found
+                        viacep_cache[cep] = vcep_data
+                    elif cep_not_found:
+                        vcep_data = {"erro": True, "_detail": cep_err}
+                        viacep_cache[cep] = vcep_data
+                    else:
+                        vcep_data = {}
+                        logger.warning(f"[LogisticsJob] APIs de CEP indisponíveis para {cep}: {cep_err}")
 
                 if vcep_data.get("erro"):
                     existing.situation = "CEP_INVALID"
                     existing.cep_validated = False
-                    existing.cep_error_detail = f"CEP {cep_mascarado} não localizado no ViaCEP"
+                    existing.cep_error_detail = vcep_data.get("_detail") or f"CEP {cep_mascarado} não localizado no ViaCEP/BrasilAPI"
                     db.commit()
                     stats["errors"] += 1
                     continue
