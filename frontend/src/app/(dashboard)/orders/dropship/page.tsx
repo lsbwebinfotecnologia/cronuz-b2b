@@ -44,6 +44,8 @@ interface DropshipOrder {
   manifest_id: number | null;
   manifest_number: string | null;
   manifest_at: string | null;
+  last_sync_error?: string | null;
+  last_sync_error_at?: string | null;
 }
 
 interface ManifestData {
@@ -1388,6 +1390,16 @@ export default function DropshipOrdersPage() {
                             <ClipboardList className="w-2.5 h-2.5 text-violet-500" />
                             {order.manifest_number}
                           </button>
+                        )}
+
+                        {order.status === 'PENDING' && order.last_sync_error && (
+                          <span
+                            className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 text-xs font-semibold rounded-md bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800/40 max-w-[170px] truncate"
+                            title={`Falha no envio automático ao Hórus: ${order.last_sync_error}`}
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            Erro Hórus
+                          </span>
                         )}
 
                         {order.status === 'CANCELLED' && order.cancel_reason && (

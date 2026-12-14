@@ -6,10 +6,11 @@ import {
   RefreshCw, Loader2, CheckCircle2, AlertTriangle,
   PackageSearch, ChevronLeft, ChevronRight,
   ChevronDown, ChevronUp, Clock, Send, Filter,
-  BarChart3, Boxes, CalendarClock, Settings2, Zap, ZapOff, Save,
+  BarChart3, Boxes, CalendarClock, Settings2, Zap, ZapOff, Save, ShoppingBag,
 } from 'lucide-react';
 import { getToken, getUser } from '@/lib/auth';
 import { toast } from 'sonner';
+import OrderSyncTab from './OrderSyncTab';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -64,6 +65,7 @@ export default function StockSyncLogsPage() {
   const user = getUser();
   const companyId = user?.company_id;
 
+  const [activeTab, setActiveTab] = useState<'orders' | 'stock'>('orders');
   const [data, setData] = useState<LogsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [pushing, setPushing] = useState(false);
@@ -231,62 +233,97 @@ export default function StockSyncLogsPage() {
   return (
     <div className="flex flex-col h-full overflow-y-auto">
       {/* Header */}
-      <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4 bg-gradient-to-r from-indigo-600/5 to-blue-600/5 dark:from-indigo-900/20 dark:to-blue-900/20">
-        <div className="flex items-center justify-between">
+      <div className="border-b border-slate-200 dark:border-slate-800 px-6 pt-4 bg-gradient-to-r from-indigo-600/5 to-blue-600/5 dark:from-indigo-900/20 dark:to-blue-900/20">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-blue-600 flex items-center justify-center shadow-md">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-blue-600 flex items-center justify-center shadow-md shrink-0">
               <BarChart3 className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h1 className="text-base font-bold text-slate-900 dark:text-white">Logs de Estoque — Dropship</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Histórico de sincronizações Hórus → Hub-Erdos</p>
+              <h1 className="text-base font-bold text-slate-900 dark:text-white">Automação e Logs — Dropship</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Sincronização automática e histórico de execuções (Pedidos e Estoque)
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button onClick={() => fetchLogs(currentPage)} disabled={loading}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 transition-all">
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Atualizar
-            </button>
-            {credentials.length > 1 ? (
-              <div className="flex items-center gap-1.5">
-                <select
-                  value={pushCredId}
-                  onChange={(e) => setPushCredId(e.target.value)}
-                  disabled={pushing}
-                  className="px-3 py-2 text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
-                >
-                  <option value="">Token Primário ({credentials.find(c => c.is_primary)?.label || 'Padrão'})</option>
-                  {credentials.map(c => (
-                    <option key={c.id} value={c.id}>
-                      {c.label} {c.is_primary ? '⭐ (Primário)' : ''}
-                    </option>
-                  ))}
-                </select>
+
+          {activeTab === 'stock' && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <button onClick={() => fetchLogs(currentPage)} disabled={loading}
+                className="flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 transition-all">
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                Atualizar
+              </button>
+              {credentials.length > 1 ? (
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={pushCredId}
+                    onChange={(e) => setPushCredId(e.target.value)}
+                    disabled={pushing}
+                    className="px-3 py-2 text-[13px] font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="">Token Primário ({credentials.find(c => c.is_primary)?.label || 'Padrão'})</option>
+                    {credentials.map(c => (
+                      <option key={c.id} value={c.id}>
+                        {c.label} {c.is_primary ? '⭐ (Primário)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={() => handleManualPush(pushCredId)}
+                    disabled={pushing}
+                    className="flex items-center gap-1.5 px-3 py-2 text-[13px] font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm shadow-indigo-500/30 transition-all disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {pushing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    {pushing ? 'Enviando...' : 'Enviar Agora'}
+                  </button>
+                </div>
+              ) : (
                 <button
-                  onClick={() => handleManualPush(pushCredId)}
+                  onClick={() => handleManualPush()}
                   disabled={pushing}
-                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm shadow-indigo-500/30 transition-all disabled:opacity-60 whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-3 py-2 text-[13px] font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm shadow-indigo-500/30 transition-all disabled:opacity-60"
                 >
                   {pushing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
                   {pushing ? 'Enviando...' : 'Enviar Agora'}
                 </button>
-              </div>
-            ) : (
-              <button
-                onClick={() => handleManualPush()}
-                disabled={pushing}
-                className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm shadow-indigo-500/30 transition-all disabled:opacity-60"
-              >
-                {pushing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                {pushing ? 'Enviando...' : 'Enviar Agora'}
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Abas principais */}
+        <div className="flex items-center gap-2 overflow-x-auto">
+          <button
+            onClick={() => setActiveTab('orders')}
+            className={`flex items-center gap-2 px-4 py-2.5 text-[13px] font-semibold border-b-2 transition-all whitespace-nowrap ${
+              activeTab === 'orders'
+                ? 'border-violet-600 text-violet-600 dark:text-violet-400 dark:border-violet-400'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <ShoppingBag className="w-4 h-4" />
+            Pedidos (Erdos → Hórus)
+          </button>
+          <button
+            onClick={() => setActiveTab('stock')}
+            className={`flex items-center gap-2 px-4 py-2.5 text-[13px] font-semibold border-b-2 transition-all whitespace-nowrap ${
+              activeTab === 'stock'
+                ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400 dark:border-indigo-400'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <Boxes className="w-4 h-4" />
+            Estoque (Hórus → Erdos)
+          </button>
         </div>
       </div>
 
-      <div className="p-6 space-y-4 flex-1">
+      <div className="p-4 sm:p-6 space-y-4 flex-1">
+        {activeTab === 'orders' ? (
+          <OrderSyncTab companyId={companyId} credentials={credentials} />
+        ) : (
+        <>
 
         {/* Painel de Configuração do Sync Automático */}
         <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
@@ -620,6 +657,8 @@ export default function StockSyncLogsPage() {
             </div>
           )}
         </motion.div>
+        </>
+        )}
       </div>
     </div>
   );

@@ -37,6 +37,17 @@ interface DropshipOrder {
   cancelled_at: string | null;
   cancel_reason: string | null;
   erdos_credential_label?: string | null;
+  last_sync_error?: string | null;
+  last_sync_error_at?: string | null;
+  horus_send_state?: {
+    running: boolean;
+    percent: number;
+    step: string;
+    status: string;
+    error?: string | null;
+    errors?: string[];
+    updated_at?: string;
+  } | null;
   created_at: string | null;
   // Campos Erdos em tempo real
   erdos_status: string | null;
@@ -283,23 +294,23 @@ export default function DropshipOrderDetailPage() {
     setSendingToHorus(true);
     try {
       const token = getToken();
-      const res = await fetch(`${API_URL}/dropship/orders/${companyId}/${order.id}/send-to-horus`, {
+      const res = await fetch(`${API_URL}/dropship/orders/${companyId}/${order.id}/send-to-horus?async_mode=true`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
-      if (res.ok) {
-        if (data.errors?.length > 0) {
-          toast.warning(`Enviado com avisos: ${data.errors.join(' | ')}`);
-        } else {
-          toast.success(`Pedidos gerados! Remessa: #${data.horus_pedido_remessa} | Venda: #${data.horus_pedido_venda}`);
+      if (res.status === 202 || res.ok) {
+        if (data.horus_send_state) {
+          setOrder(prev => prev ? { ...prev, horus_send_state: data.horus_send_state } : prev);
         }
-        fetchOrder();
+        if (data.status === 'already_running') {
+          toast.info('Envio já está em andamento no servidor. Acompanhando progresso...');
+        }
+        // Polling assume a partir daqui e encerra sendingToHorus ao concluir
       } else {
-        // O backend pode retornar detail como string OU como { mensagem, erros: [] }
+        setSendingToHorus(false);
         const detail = data.detail;
         if (detail && typeof detail === 'object' && detail.erros) {
-          // Validação pré-voo: exibe mensagem principal + cada erro individualmente
           toast.error(detail.mensagem || 'Erro ao enviar ao Hórus', { duration: 6000 });
           (detail.erros as string[]).forEach((err: string) => {
             toast.error(err, { duration: 8000 });
@@ -308,9 +319,59 @@ export default function DropshipOrderDetailPage() {
           toast.error(typeof detail === 'string' ? detail : 'Erro ao enviar ao Hórus');
         }
       }
-    } catch { toast.error('Erro de conexão.'); }
-    finally { setSendingToHorus(false); }
+    } catch {
+      setSendingToHorus(false);
+      toast.error('Erro de conexão ao iniciar o envio.');
+    }
   };
+
+  // Polling de progresso em tempo real enquanto o envio ao Hórus estiver rodando
+  const isHorusSendRunning = Boolean(order?.horus_send_state?.running) || sendingToHorus;
+  useEffect(() => {
+    if (!companyId || !order?.id) return;
+    if (!order?.horus_send_state?.running && !sendingToHorus) return;
+
+    let cancelled = false;
+    const interval = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const token = getToken();
+        const res = await fetch(`${API_URL}/dropship/orders/${companyId}/${order.id}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const fresh: DropshipOrder = await res.json();
+        if (cancelled) return;
+        setOrder(fresh);
+
+        const st = fresh.horus_send_state;
+        const stillRunning = Boolean(st?.running) && fresh.status === 'PENDING';
+        if (!stillRunning) {
+          clearInterval(interval);
+          setSendingToHorus(false);
+          if (fresh.status === 'SENT_TO_HORUS') {
+            if (st?.errors && st.errors.length > 0) {
+              toast.warning(`Enviado com avisos: ${st.errors.join(' | ')}`, { duration: 7000 });
+            } else {
+              toast.success(
+                `Pedidos gerados! Remessa: #${fresh.horus_pedido_remessa || '-'} | Venda: #${fresh.horus_pedido_venda || '-'}`,
+                { duration: 6000 }
+              );
+            }
+          } else if (st?.status === 'error') {
+            toast.error(st.error || 'Falha ao enviar pedido para o Hórus.', { duration: 8000 });
+          }
+        }
+      } catch {
+        // tolera oscilação momentânea de rede durante polling
+      }
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [companyId, order?.id, order?.horus_send_state?.running, sendingToHorus]);
 
   const handleCheckErdosStatus = () => checkErdosStatus(false);
 
@@ -455,11 +516,11 @@ export default function DropshipOrderDetailPage() {
           {order.status === 'PENDING' && (
             <button
               onClick={handleSendToHorus}
-              disabled={sendingToHorus}
+              disabled={isHorusSendRunning}
               className="flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 text-white text-sm font-semibold rounded-xl shadow-md transition-all disabled:opacity-60"
             >
-              {sendingToHorus ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              Enviar para o Hórus
+              {isHorusSendRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+              {isHorusSendRunning ? 'Enviando ao Hórus...' : 'Enviar para o Hórus'}
             </button>
           )}
           {order.status === 'SENT_TO_HORUS' && (
@@ -486,6 +547,55 @@ export default function DropshipOrderDetailPage() {
           )}
         </div>
       </div>
+
+      {/* Barra de Progresso do Envio em Tempo Real ao Hórus */}
+      {isHorusSendRunning && (
+        <div className="bg-violet-50 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800/50 rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Loader2 className="w-5 h-5 animate-spin text-violet-600 dark:text-violet-400 shrink-0" />
+              <div>
+                <p className="text-sm font-bold text-violet-900 dark:text-violet-200">
+                  Enviando pedido para o Hórus ERP...
+                </p>
+                <p className="text-[13px] text-violet-700 dark:text-violet-300">
+                  {order.horus_send_state?.step || 'Processando integração com o ERP...'}
+                </p>
+              </div>
+            </div>
+            <span className="text-sm font-mono font-bold text-violet-700 dark:text-violet-300 shrink-0">
+              {order.horus_send_state?.percent ?? 15}%
+            </span>
+          </div>
+          <div className="w-full h-2.5 bg-violet-200/70 dark:bg-violet-900/40 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-violet-600 to-indigo-600 rounded-full transition-all duration-500 ease-out"
+              style={{ width: `${Math.max(10, order.horus_send_state?.percent ?? 15)}%` }}
+            />
+          </div>
+          <p className="text-xs text-violet-600/80 dark:text-violet-400/80">
+            O processamento continua seguro no servidor mesmo que o Hórus demore para responder — não há risco de duplicidade.
+          </p>
+        </div>
+      )}
+
+      {/* Banner de Erro Automático no Hórus */}
+      {order.status === 'PENDING' && order.last_sync_error && (
+        <div className="bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/40 rounded-2xl p-5 space-y-1.5">
+          <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300 font-bold text-sm">
+            <AlertTriangle className="w-5 h-5 shrink-0" />
+            <span>Falha no último envio automático para o Hórus</span>
+          </div>
+          <p className="text-[13px] text-rose-700 dark:text-rose-200 font-mono break-words">
+            {order.last_sync_error}
+          </p>
+          {order.last_sync_error_at && (
+            <p className="text-xs text-rose-600/80 dark:text-rose-400/80">
+              Registrado em: {formatDate(order.last_sync_error_at)}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Banner de Cancelamento */}
       {order.status === 'CANCELLED' && (

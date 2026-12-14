@@ -76,6 +76,12 @@ class DropshipConfig(Base):
     stock_sync_last_run = Column(DateTime(timezone=True), nullable=True)
     stock_sync_enabled = Column(Boolean, default=False, nullable=False)
 
+    # Sincronização automática de pedidos (Hub-Erdos → Cronuz → Hórus)
+    order_sync_interval_min = Column(Integer, default=30, server_default='30', nullable=False)
+    order_sync_last_run = Column(DateTime(timezone=True), nullable=True)
+    order_sync_enabled = Column(Boolean, default=False, server_default='false', nullable=False)
+    order_auto_send_horus = Column(Boolean, default=True, server_default='true', nullable=False)
+
     # ─────────────────────────────────────────────────────────────────
     # Comportamento do envio ao Hórus
     # ─────────────────────────────────────────────────────────────────
@@ -164,6 +170,12 @@ class DropshipOrder(Base):
     # Log de eventos do ciclo de vida (array JSON)
     # Cada entrada: {\"at\": ISO, \"event\": str, \"detail\": str}
     logs = Column(JSON, nullable=True, default=list)
+
+    # Último erro de envio automático/manual ao Hórus (limpo ao enviar com sucesso)
+    last_sync_error = Column(Text, nullable=True)
+    last_sync_error_at = Column(DateTime(timezone=True), nullable=True)
+    # Progresso em tempo real do envio assíncrono ao Hórus (compartilhado entre workers)
+    horus_send_state = Column(JSON, nullable=True)
 
     # Credencial Erdos que originou este pedido — usada no despacho (token errado = 404)
     erdos_credential_id = Column(

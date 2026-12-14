@@ -97,8 +97,8 @@ class HorusClient:
             # Horus ERP pode ser lento — timeout generoso para não perder requisições
             timeout=httpx.Timeout(
                 connect=10.0,   # conexão TCP
-                read=60.0,      # aguarda resposta do Horus
-                write=10.0,
+                read=90.0,      # aguarda resposta do Horus
+                write=15.0,
                 pool=5.0,
             ),
             follow_redirects=True
@@ -160,10 +160,11 @@ class HorusClient:
                     params=params or {},
                 )
                 return data
-            # Falha de conexão TCP/DNS — endpoint nunca foi alcançado
+            # Falha de conexão TCP/DNS/Timeout — endpoint pode não ter respondido
             req_url = str(e.request.url) if e.request else f"{self._client.base_url}{endpoint}"
-            log.error(f"[HorusClient.get] Falha de conexão em {req_url}: {e}")
-            raise Exception(f"Hórus sem conexão [{req_url}]: {e}")
+            err_detail = str(e).strip() or f"{type(e).__name__} (tempo limite ou falha de rede)"
+            log.error(f"[HorusClient.get] Falha de conexão em {req_url}: {err_detail}")
+            raise Exception(f"Hórus sem conexão [{req_url}]: {err_detail}")
 
     async def post(self, endpoint: str, json_data: Any, params: Optional[Dict[str, Any]] = None) -> Any:
         import logging
@@ -223,8 +224,9 @@ class HorusClient:
                 )
                 return data
             req_url = str(e.request.url) if e.request else f"{self._client.base_url}{endpoint}"
-            log.error(f"[HorusClient.post] Falha de conexão em {req_url}: {e}")
-            raise Exception(f"Hórus sem conexão [{req_url}]: {e}")
+            err_detail = str(e).strip() or f"{type(e).__name__} (tempo limite ou falha de rede)"
+            log.error(f"[HorusClient.post] Falha de conexão em {req_url}: {err_detail}")
+            raise Exception(f"Hórus sem conexão [{req_url}]: {err_detail}")
 
             
     async def test_api(self) -> Dict[str, Any]:

@@ -185,6 +185,10 @@ class DropshipConfigCreate(BaseModel):
     # Sincronização de estoque
     stock_sync_interval_min: int = 30
     stock_sync_enabled: bool = False
+    # Sincronização automática de pedidos
+    order_sync_interval_min: int = 30
+    order_sync_enabled: bool = False
+    order_auto_send_horus: bool = True
     # Comportamento do envio
     usar_pedido_remessa: bool = True
 
@@ -227,6 +231,11 @@ class DropshipConfigResponse(BaseModel):
     stock_sync_interval_min: int
     stock_sync_enabled: bool
     stock_sync_last_run: Optional[datetime]
+    # Pedidos automáticos
+    order_sync_interval_min: int = 30
+    order_sync_enabled: bool = False
+    order_auto_send_horus: bool = True
+    order_sync_last_run: Optional[datetime] = None
     # Comportamento do envio
     usar_pedido_remessa: bool = True
     created_at: Optional[datetime]
@@ -278,6 +287,10 @@ class DropshipOrderResponse(BaseModel):
     manifest_id: Optional[int] = None
     manifest_number: Optional[str] = None
     manifest_at: Optional[datetime] = None
+    # Último erro e estado de envio em tempo real ao Hórus
+    last_sync_error: Optional[str] = None
+    last_sync_error_at: Optional[datetime] = None
+    horus_send_state: Optional[Any] = None
 
     class Config:
         from_attributes = True
@@ -363,6 +376,7 @@ def get_dropship_config(
             api_token=None, api_base_url="https://wxcapqbtvgttooamglxx.supabase.co/functions/v1/api-fornecedor",
             horus_customer_id=None, horus_fiscal_param_remessa=None, horus_fiscal_param_venda=None,
             stock_sync_interval_min=30, stock_sync_enabled=False, stock_sync_last_run=None,
+            order_sync_interval_min=30, order_sync_enabled=False, order_auto_send_horus=True, order_sync_last_run=None,
             usar_pedido_remessa=True,
             created_at=None, updated_at=None
         )
@@ -761,239 +775,175 @@ async def sync_dropship_orders(
     _require_seller_or_master(current_user, company_id)
 
     config = _get_config_or_404(db, company_id)
-    _ensure_credentials_migrated(config, db)
 
-    # Carrega credenciais ativas
-    credentials = (
-        db.query(DspErdosCredential)
-        .filter(
-            DspErdosCredential.config_id == config.id,
-            DspErdosCredential.is_active == True,
+    try:
+        from app.jobs.dropship_orders_job import execute_sync_orders
+        result = await execute_sync_orders(config=config, db=db)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return {
+        "synced": result["synced"],
+        "skipped": result["skipped"],
+        "errors": result["errors"],
+        "total_hub": result["total_hub"],
+        "credentials_synced": result["credentials_synced"],
+        "by_credential": result["by_credential"],
+    }
+
+
+@router.post("/orders/{company_id}/sync-and-send")
+async def sync_and_send_dropship_orders(
+    company_id: int,
+    erdos_credential_id: Optional[int] = Query(None, description="Filtrar token/credencial específico"),
+    send_to_horus: bool = Query(True, description="Enviar pedidos pendentes ao Hórus após receber"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Executa manualmente o ciclo completo de pedidos Dropship:
+      1) Recebe novos pedidos do Hub-Erdos (todas credenciais ativas ou filtro)
+      2) Envia pedidos PENDING ao Hórus ERP
+      3) Registra log em dsp_order_sync_log
+    """
+    _require_seller_or_master(current_user, company_id)
+    config = _get_config_or_404(db, company_id)
+
+    try:
+        from app.jobs.dropship_orders_job import do_order_sync_and_send
+        return await do_order_sync_and_send(
+            config=config,
+            db=db,
+            triggered_by="manual",
+            credential_id=erdos_credential_id,
+            send_to_horus=send_to_horus,
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao sincronizar pedidos: {str(e)}")
+
+
+@router.get("/orders/{company_id}/sync-logs")
+async def get_order_sync_logs(
+    company_id: int,
+    page: int = 1,
+    page_size: int = 15,
+    status: Optional[str] = None,
+    erdos_credential_id: Optional[int] = Query(None, description="Filtrar logs por token/credencial"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Lista o histórico de execuções do sync automático/manual de pedidos Dropship."""
+    _require_seller_or_master(current_user, company_id)
+
+    from sqlalchemy import or_
+    from sqlalchemy.orm import joinedload
+    from app.models.dropship_order_sync_log import DropshipOrderSyncLog
+
+    query = (
+        db.query(DropshipOrderSyncLog)
+        .options(joinedload(DropshipOrderSyncLog.erdos_credential))
+        .filter(DropshipOrderSyncLog.company_id == company_id)
+    )
+    if status:
+        query = query.filter(DropshipOrderSyncLog.status == status)
+    if erdos_credential_id:
+        query = query.filter(
+            or_(
+                DropshipOrderSyncLog.erdos_credential_id == erdos_credential_id,
+                DropshipOrderSyncLog.details_payload["orders"].contains([{"erdos_credential_id": erdos_credential_id}]),
+                DropshipOrderSyncLog.details_payload["by_credential"].contains([{"credential_id": erdos_credential_id}]),
+            )
+        )
+
+    total = query.count()
+    logs_rows = (
+        query
+        .order_by(DropshipOrderSyncLog.executed_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
         .all()
     )
 
-    if not credentials:
-        raise HTTPException(
-            status_code=400,
-            detail="Nenhuma credencial Erdos ativa configurada. Configure ao menos uma credencial em Configurações → Dropship Horus."
-        )
-
-    synced = 0
-    skipped = 0
-    errors = []
-    total_hub = 0
-    base_dir = f"uploads/{company_id}/dropship"
-    # Rastreia contagem por credencial: {cred_id: {"label": ..., "synced": N, "hub_total": N}}
-    per_credential: dict = {}
-
-    async def _sync_single_credential(cred: DspErdosCredential):
-        nonlocal synced, skipped, total_hub
-        client = _build_erdos_client_from_cred(config, cred)
-        cred_synced = 0
-        cred_hub_total = 0
-        try:
-            # ── Etapa 1: Prontos para despacho ───────────────────────────────
-            try:
-                pending_orders = await client.get_pending_orders()
-            except ErdosClientError as e:
-                errors.append({"credential": cred.label, "error": str(e)})
-                await client.close()
-                return
-
-            total_hub += len(pending_orders)
-            cred_hub_total += len(pending_orders)
-
-            for order_data in pending_orders:
-                external_id = order_data.get("id_pedido_erdos")
-                if not external_id:
-                    continue
-
-                existing = db.query(DropshipOrder).filter(
-                    DropshipOrder.company_id == company_id,
-                    DropshipOrder.external_order_id == external_id
-                ).first()
-
-                if existing:
-                    if not existing.erdos_credential_id:
-                        existing.erdos_credential_id = cred.id
-                    if existing.status not in ["PENDING"]:
-                        skipped += 1
-                        continue
-
-                order_dir = f"{base_dir}/{external_id}"
-                xml_path = danfe_path = label_path = None
-
-                doc_fiscal = order_data.get("documentos_fiscais", {}) or {}
-                logistica  = order_data.get("logistica", {}) or {}
-                xml_url    = doc_fiscal.get("url_xml_nfe_venda_6120")
-                danfe_url  = doc_fiscal.get("url_pdf_danfe")
-                label_url  = logistica.get("url_pdf_etiqueta_postagem")
-
-                try:
-                    if xml_url:
-                        xml_path = await _download_and_store(client, xml_url, f"{order_dir}/nfe.xml")
-                    if danfe_url:
-                        danfe_path = await _download_and_store(client, danfe_url, f"{order_dir}/danfe.pdf")
-                    if label_url:
-                        label_path = await _download_and_store(client, label_url, f"{order_dir}/etiqueta.pdf")
-                except Exception as e:
-                    errors.append({"credential": cred.label, "order": external_id, "error": f"Download: {str(e)}"})
-
-                released_at = None
-                try:
-                    data_lib = order_data.get("data_liberacao")
-                    if data_lib:
-                        released_at = datetime.fromisoformat(data_lib.replace("Z", "+00:00"))
-                except Exception:
-                    pass
-
-                if existing:
-                    existing.external_reference = order_data.get("referencia")
-                    existing.channel            = order_data.get("canal_origem")
-                    existing.released_at        = released_at
-                    existing.customer_data      = order_data.get("dados_cliente")
-                    existing.items_data         = order_data.get("itens")
-                    existing.logistics_data     = {k: v for k, v in logistica.items() if k != "url_pdf_etiqueta_postagem"}
-                    existing.fiscal_data        = {k: v for k, v in doc_fiscal.items() if not k.startswith("url_")}
-                    if xml_path:   existing.xml_path   = xml_path
-                    if danfe_path: existing.danfe_path = danfe_path
-                    if label_path: existing.label_path = label_path
-                    existing.synced_at          = datetime.utcnow()
-                    # Atualiza credencial se ainda não tiver
-                    if not existing.erdos_credential_id:
-                        existing.erdos_credential_id = cred.id
-                else:
-                    new_order = DropshipOrder(
-                        company_id=company_id,
-                        config_id=config.id,
-                        erdos_credential_id=cred.id,  # ← vincula credencial
-                        external_order_id=external_id,
-                        external_reference=order_data.get("referencia"),
-                        channel=order_data.get("canal_origem"),
-                        status="PENDING",
-                        released_at=released_at,
-                        customer_data=order_data.get("dados_cliente"),
-                        items_data=order_data.get("itens"),
-                        logistics_data={k: v for k, v in logistica.items() if k != "url_pdf_etiqueta_postagem"},
-                        fiscal_data={k: v for k, v in doc_fiscal.items() if not k.startswith("url_")},
-                        xml_path=xml_path,
-                        danfe_path=danfe_path,
-                        label_path=label_path,
-                        synced_at=datetime.utcnow(),
-                    )
-                    db.add(new_order)
-                    synced += 1
-                    cred_synced += 1
-
-            # ── Etapa 2: Recupera pedidos ausentes (status avançado) ────────
-            try:
-                all_erdos_orders = await client.get_all_orders()
-                db.flush()
-
-                known_ids = {
-                    row.external_order_id
-                    for row in db.query(DropshipOrder).filter(
-                        DropshipOrder.company_id == company_id
-                    ).all()
-                }
-
-                for ep in all_erdos_orders:
-                    ep_id     = ep.get("id")
-                    ep_status = ep.get("status", "")
-                    if not ep_id or ep_id in known_ids or ep_status == "cancelado":
-                        continue
-
-                    master    = ep.get("pedidos_master") or {}
-                    items_raw = ep.get("itens_sub_pedido") or []
-                    items_normalized = [
-                        {
-                            "sku_fornecedor": i.get("sku") or i.get("sku_fornecedor"),
-                            "titulo":         i.get("titulo"),
-                            "quantidade":     i.get("quantidade"),
-                        }
-                        for i in items_raw
-                    ]
-
-                    order_dir  = f"{base_dir}/{ep_id}"
-                    xml_path   = danfe_path = label_path = None
-                    for fetch_fn, store_name, url_key in [
-                        (client.get_xml_url,   "nfe.xml",      ("url", "url_xml", "url_documento")),
-                        (client.get_danfe_url, "danfe.pdf",    ("url", "url_danfe", "url_documento")),
-                        (client.get_label_url, "etiqueta.pdf", ("url", "url_etiqueta", "url_documento")),
-                    ]:
-                        try:
-                            resp    = await fetch_fn(ep_id)
-                            doc_url = next((resp.get(k) for k in url_key if resp.get(k)), None)
-                            if doc_url:
-                                stored = await _download_and_store(client, doc_url, f"{order_dir}/{store_name}")
-                                if store_name == "nfe.xml":      xml_path   = stored
-                                elif store_name == "danfe.pdf":  danfe_path = stored
-                                else:                            label_path = stored
-                        except Exception:
-                            pass
-
-                    released_at = None
-                    try:
-                        raw_dt = ep.get("criado_em") or ep.get("data_liberacao")
-                        if raw_dt:
-                            released_at = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
-                    except Exception:
-                        pass
-
-                    recovered_order = DropshipOrder(
-                        company_id=company_id,
-                        config_id=config.id,
-                        erdos_credential_id=cred.id,  # ← vincula credencial
-                        external_order_id=ep_id,
-                        external_reference=master.get("referencia"),
-                        channel=master.get("canal_origem"),
-                        status="PENDING",
-                        released_at=released_at,
-                        customer_data=None,
-                        items_data=items_normalized,
-                        logistics_data={"forma_envio": None},
-                        fiscal_data={},
-                        xml_path=xml_path,
-                        danfe_path=danfe_path,
-                        label_path=label_path,
-                        synced_at=datetime.utcnow(),
-                    )
-                    db.add(recovered_order)
-                    synced += 1
-                    cred_synced += 1
-                    log.info(
-                        f"[DropshipSync] Pedido recuperado (cred={cred.label} status={ep_status}): "
-                        f"company={company_id} external_ref={master.get('referencia')} id={ep_id}"
-                    )
-
-            except Exception as e:
-                log.warning(f"[DropshipSync] Etapa de recuperação falhou para cred={cred.label}: {e}")
-                errors.append({"credential": cred.label, "type": "recovery_sync", "error": str(e)})
-
-        finally:
-            await client.close()
-            # Registra resumo desta credencial no breakdown
-            per_credential[str(cred.id)] = {
-                "label": cred.label,
-                "hub_total": cred_hub_total,
-                "synced": cred_synced,
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, -(-total // page_size)),
+        "logs": [
+            {
+                "id": entry.id,
+                "triggered_by": entry.triggered_by,
+                "status": entry.status,
+                "credentials_checked": entry.credentials_checked,
+                "orders_received": entry.orders_received,
+                "orders_updated": entry.orders_updated,
+                "orders_sent_horus": entry.orders_sent_horus,
+                "orders_partial_horus": entry.orders_partial_horus,
+                "orders_failed": entry.orders_failed,
+                "details_payload": entry.details_payload,
+                "error_msg": entry.error_msg,
+                "executed_at": entry.executed_at.isoformat() if entry.executed_at else None,
+                "erdos_credential_id": entry.erdos_credential_id,
+                "erdos_credential_label": entry.erdos_credential.label if entry.erdos_credential else None,
             }
+            for entry in logs_rows
+        ],
+    }
 
-    # Itera sobre todas as credenciais ativas
-    for cred in credentials:
-        await _sync_single_credential(cred)
+
+@router.get("/orders/{company_id}/sync-config")
+def get_order_sync_config(
+    company_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna configuração atual de automação de pedidos Dropship."""
+    _require_seller_or_master(current_user, company_id)
+    config = _get_config_or_404(db, company_id)
+    return {
+        "order_sync_enabled": config.order_sync_enabled,
+        "order_sync_interval_min": config.order_sync_interval_min,
+        "order_auto_send_horus": config.order_auto_send_horus,
+        "order_sync_last_run": config.order_sync_last_run.isoformat() if config.order_sync_last_run else None,
+    }
+
+
+@router.patch("/orders/{company_id}/sync-config")
+def patch_order_sync_config(
+    company_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Atualiza configuração de automação de pedidos Dropship.
+    Campos aceitos: order_sync_enabled (bool), order_sync_interval_min (int >= 1), order_auto_send_horus (bool).
+    """
+    _require_seller_or_master(current_user, company_id)
+    config = _get_config_or_404(db, company_id)
+
+    if "order_sync_enabled" in payload:
+        config.order_sync_enabled = bool(payload["order_sync_enabled"])
+
+    if "order_auto_send_horus" in payload:
+        config.order_auto_send_horus = bool(payload["order_auto_send_horus"])
+
+    if "order_sync_interval_min" in payload:
+        interval = int(payload["order_sync_interval_min"])
+        if interval < 1:
+            raise HTTPException(status_code=400, detail="Intervalo mínimo é 1 minuto.")
+        config.order_sync_interval_min = interval
 
     db.commit()
-
     return {
-        "synced": synced,
-        "skipped": skipped,
-        "errors": errors,
-        "total_hub": total_hub,
-        "credentials_synced": len(credentials),
-        # Breakdown por token: [{"label": "Ivanilda", "hub_total": 5, "synced": 2}, ...]
-        "by_credential": list(per_credential.values()),
+        "order_sync_enabled": config.order_sync_enabled,
+        "order_sync_interval_min": config.order_sync_interval_min,
+        "order_auto_send_horus": config.order_auto_send_horus,
+        "order_sync_last_run": config.order_sync_last_run.isoformat() if config.order_sync_last_run else None,
     }
 
 
@@ -1455,6 +1405,8 @@ def _validate_preflight(
     fiscal_intra: Optional[str],
     fiscal_inter: Optional[str],
     usar_pedido_remessa: bool = True,
+    fiscal_venda: Optional[str] = None,
+    customer_erdos: Optional[Any] = None,
 ) -> List[str]:
     """
     Valida todos os dados obrigatórios ANTES de qualquer chamada ao Hórus.
@@ -1473,8 +1425,13 @@ def _validate_preflight(
     """
     erros: List[str] = []
 
-    # --- Idempotência: já foi enviado? ---
-    if order.horus_pedido_remessa or order.horus_pedido_venda:
+    # --- Idempotência: já foi enviado completamente? ---
+    already_complete = (
+        (bool(order.horus_pedido_remessa) and bool(order.horus_pedido_venda))
+        if usar_pedido_remessa
+        else bool(order.horus_pedido_venda)
+    )
+    if already_complete:
         erros.append(
             f"Pedido já foi enviado ao Hórus anteriormente "
             f"(Remessa: {order.horus_pedido_remessa or '-'} | "
@@ -1518,14 +1475,15 @@ def _validate_preflight(
             )
 
     # --- Parâmetro fiscal da Venda ---
-    if not config.horus_fiscal_param_venda:
+    resolved_fiscal_venda = fiscal_venda or config.horus_fiscal_param_venda
+    if not resolved_fiscal_venda:
         erros.append(
             "Parâmetro fiscal de VENDA não configurado. "
             "Acesse Configurações → Dropship Horus e preencha o campo COD_PARAM_FISCAL Venda."
         )
 
     # --- Customer ERDOS ---
-    if not config.horus_customer_id:
+    if not customer_erdos and not config.horus_customer_id:
         erros.append("Customer parceiro (ERDOS) não vinculado na configuração Dropship.")
 
     return erros
@@ -1539,6 +1497,7 @@ def _validate_preflight(
 async def send_order_to_horus(
     company_id: int,
     order_id: int,
+    async_mode: bool = Query(False, description="Se True, inicia em background e retorna 202 imediatamente para polling de progresso"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1546,14 +1505,10 @@ async def send_order_to_horus(
     Envia o pedido Dropship para o Hórus ERP criando dois pedidos:
 
     1. Pedido de Remessa (CFOP 6.923) — com dados do cliente CONSUMIDOR FINAL
-       - Busca cliente por CPF no Hórus; se não encontrar, cria via InsCliente
-       - COD_ITEM obtido via Busca_ProdutoB2B (cacheado por 24h por ISBN)
-       - COD_PARAM_FISCAL: intraestadual ou interestadual (por UF)
+    2. Pedido de Venda (CFOP 6.118) — com customer ERDOS configurado
 
-    2. Pedido de Venda (CFOP 6.118) — com customer ERDOS configurado (inalterado)
-       - COD_ITEM e VLR_CAPA do mesmo cache da remessa
-
-    Ambos terminam em status LEX.
+    Com async_mode=True: valida pré-voo imediatamente, marca horus_send_state em banco
+    e processa em background para evitar timeouts HTTP (Nginx/Cloudflare) em pedidos lentos.
     """
     _require_seller_or_master(current_user, company_id)
 
@@ -1572,541 +1527,130 @@ async def send_order_to_horus(
     if not config:
         raise HTTPException(status_code=400, detail="Configuração Dropship não encontrada.")
 
-    # 3. Carregar credencial Erdos do pedido (multi-token)
-    cred = order.erdos_credential
-    if not cred:
-        # Fallback: tenta carregar a credencial primária (pedidos legados sem cred vinculada)
-        cred = db.query(DspErdosCredential).filter(
-            DspErdosCredential.config_id == config.id,
-            DspErdosCredential.is_primary == True,
-            DspErdosCredential.is_active == True,
-        ).first() or db.query(DspErdosCredential).filter(
-            DspErdosCredential.config_id == config.id,
-            DspErdosCredential.is_active == True,
-        ).first()
+    from app.jobs.dropship_orders_job import execute_send_order_to_horus
 
-    # Parâmetros fiscais: da credencial (por CNPJ) ou do config legado
-    fiscal_intra = (
-        (cred.horus_fiscal_param_remessa_intra if cred else None)
-        or config.horus_fiscal_param_remessa_intra
-        or config.horus_fiscal_param_remessa
+    if not async_mode:
+        return await execute_send_order_to_horus(
+            order=order,
+            config=config,
+            db=db,
+            raise_http_errors=True,
+        )
+
+    # ── Modo Assíncrono Seguro (evita 504/Failed to fetch + alimenta barra de progresso) ──
+    import asyncio
+    from fastapi.responses import JSONResponse
+    from sqlalchemy import text
+    from app.db.session import SessionLocal
+
+    # Pré-validação rápida antes de enfileirar
+    cred = order.erdos_credential or db.query(DspErdosCredential).filter(
+        DspErdosCredential.config_id == config.id,
+        DspErdosCredential.is_active == True,
+    ).order_by(DspErdosCredential.is_primary.desc()).first()
+
+    fiscal_intra = (cred.horus_fiscal_param_remessa_intra if cred else None) or config.horus_fiscal_param_remessa_intra or config.horus_fiscal_param_remessa
+    fiscal_inter = (cred.horus_fiscal_param_remessa_inter if cred else None) or config.horus_fiscal_param_remessa_inter or config.horus_fiscal_param_remessa
+    fiscal_venda = (cred.horus_fiscal_param_venda if cred else None) or config.horus_fiscal_param_venda
+    customer_erdos = cred.horus_customer if (cred and cred.horus_customer_id) else (
+        db.query(Customer).filter(Customer.id == config.horus_customer_id).first() if config.horus_customer_id else None
     )
-    fiscal_inter = (
-        (cred.horus_fiscal_param_remessa_inter if cred else None)
-        or config.horus_fiscal_param_remessa_inter
-        or config.horus_fiscal_param_remessa
-    )
-    fiscal_venda = (
-        (cred.horus_fiscal_param_venda if cred else None)
-        or config.horus_fiscal_param_venda
-    )
-
-    # 4. Carregar empresa e customer ERDOS da credencial
-    company = db.query(Company).filter(Company.id == company_id).first()
-    if not company:
-        raise HTTPException(status_code=404, detail="Empresa não encontrada.")
-
-    # Customer: da credencial (obrigatório no multi-token) ou do config legado
-    if cred and cred.horus_customer_id:
-        customer_erdos = cred.horus_customer
-    else:
-        customer_erdos = db.query(Customer).filter(Customer.id == config.horus_customer_id).first() if config.horus_customer_id else None
-
     if not customer_erdos or not customer_erdos.id_guid or not customer_erdos.id_doc:
         raise HTTPException(status_code=400, detail="Customer ERDOS não possui id_guid/id_doc configurados.")
 
-    # 5. Validação Pré-Voo (✅ tudo antes de qualquer chamada ao Hórus)
-    customer_data = order.customer_data or {}
-    usar_remessa = getattr(config, "usar_pedido_remessa", True)
     preflight_errors = _validate_preflight(
         order=order,
         config=config,
-        customer_data=customer_data,
+        customer_data=order.customer_data or {},
         fiscal_intra=fiscal_intra,
         fiscal_inter=fiscal_inter,
-        usar_pedido_remessa=usar_remessa,
+        usar_pedido_remessa=getattr(config, "usar_pedido_remessa", True),
+        fiscal_venda=fiscal_venda,
+        customer_erdos=customer_erdos,
     )
     if preflight_errors:
         raise HTTPException(
             status_code=422,
             detail={
-                "mensagem": "Validação falhou. Corrija os erros abaixo antes de reenviar o pedido ao Hórus.",
+                "mensagem": "Validação falhou. Corrija os erros abaixo antes de enviar o pedido ao Hórus.",
                 "erros": preflight_errors,
-            }
+            },
         )
 
-    # 6. Verificar integração Hórus habilitada
-    settings = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
-    if not settings or not settings.horus_enabled:
+    settings_row = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
+    if not settings_row or not settings_row.horus_enabled:
         raise HTTPException(status_code=400, detail="Integração Hórus não habilitada.")
 
-    from app.integrators.horus_clients import HorusClients
-    from app.integrators.horus_orders import HorusOrders
-
-    # 7. Preparar dados base (sempre em CAIXA ALTA para integração ERP)
-    customer_data = order.customer_data or {}
-    ext_id        = str(order.external_reference or order.external_order_id or order.id).strip().upper()
-    cod_origem_remessa = f"RM-{ext_id[:20]}".upper()
-    cod_origem_venda   = f"VD-{ext_id[:20]}".upper()
-    cnpj_destino       = re.sub(r"\D", "", str(company.document or ""))
-    id_doc_erdos       = re.sub(r"\D", "", str(customer_erdos.id_doc)) if customer_erdos.id_doc else ""
-    id_guid_erdos      = (customer_erdos.id_guid or "").strip().upper()
-
-    # 8. Determinar parâmetro fiscal da remessa (intra × inter estado)
-    uf_seller  = str(getattr(settings, "state", "") or getattr(company, "state", "") or "").strip().upper()
-    uf_cliente = str(customer_data.get("uf") or "").strip().upper()
-    if uf_seller and uf_cliente and uf_seller == uf_cliente:
-        fiscal_remessa = fiscal_intra or fiscal_inter
-    else:
-        fiscal_remessa = fiscal_inter or fiscal_intra
-
-    horus_clients = HorusClients(db, company_id)
-    horus_orders  = HorusOrders(db, company_id)
-
-    errors: list = []
-    cod_ped_remessa = None
-    cod_ped_venda   = None
-    cod_cli_final   = order.horus_cod_cli_final  # reutiliza se já foi buscado antes
-
-    # Buscar COD_CLI do cliente parceiro ERDOS no Hórus para a credencial correspondente:
-    # 1º: Da credencial vinculada ao pedido
-    # 2º: Se vazia, busca no Hórus pelo CPF/CNPJ de customer_erdos e persiste na credencial
-    # 3º: Fallback: config legado se não houver credencial multi-token
-    cod_cli_erdos = getattr(cred, "horus_customer_cod_cli", None) if cred else getattr(config, "horus_customer_cod_cli", None)
-
-    if not cod_cli_erdos and customer_erdos and customer_erdos.document:
-        doc_erdos_clean = re.sub(r"\D", "", str(customer_erdos.document))
-        try:
-            busca_erdos = await horus_clients.get_client_b2c(cnpj_destino="", cpf=doc_erdos_clean)
-            if busca_erdos and not busca_erdos.get("error") and busca_erdos.get("data"):
-                cod_cli_erdos = str(busca_erdos["data"].get("COD_CLI") or busca_erdos["data"].get("CODIGO") or "").strip()
-                if cod_cli_erdos:
-                    if cred:
-                        cred.horus_customer_cod_cli = cod_cli_erdos
-                    if config and (not cred or getattr(cred, "is_primary", False)):
-                        config.horus_customer_cod_cli = cod_cli_erdos
-                    db.commit()
-                    log.info(f"[Dropship] COD_CLI do cliente ERDOS ({customer_erdos.name}) no Hórus salvo na credencial: {cod_cli_erdos}")
-        except Exception as _e_erdos:
-            log.warning(f"[Dropship] Busca_Cliente p/ Erdos falhou: {_e_erdos}")
-
-    log.info(f"[Dropship] COD_CLI ERDOS confirmado p/ alteração de status B2B (cred={getattr(cred, 'label', 'N/A')}): {cod_cli_erdos}")
-
-    try:
-        itens = order.items_data or []
-
-        # ───────────────────────────────────────────────────────────────────
-        # STEP A — Pré-buscar COD_ITEM e VLR_CAPA de todos os itens (cache)
-        # ───────────────────────────────────────────────────────────────────
-        item_info_map: Dict[str, Dict[str, Any]] = {}
-        for item in itens:
-            isbn = (
-                item.get("sku")
-                or item.get("sku_fornecedor")
-                or item.get("isbn")
-                or item.get("barras_isbn")
-                or ""
-            ).strip().upper()
-            if isbn and isbn not in item_info_map:
-                info = await _get_horus_item_info(
-                    db=db,
-                    company_id=company_id,
-                    isbn=isbn,
-                    horus_orders=horus_orders,
-                    cnpj_destino=cnpj_destino,
-                    id_doc_erdos=id_doc_erdos,
-                    id_guid_erdos=id_guid_erdos,
-                    horus_clients=horus_clients,   # habilita Busca_Acervo (B2C) como fonte primária
-                )
-                item_info_map[isbn] = info
-
-        # ───────────────────────────────────────────────────────────────────
-        # STEP B — Buscar/criar cliente final no Hórus
-        # (executado apenas quando usar_pedido_remessa=True)
-        # ───────────────────────────────────────────────────────────────────
-        if usar_remessa:
-            if not cod_cli_final:
-                try:
-                    cod_cli_final = await _get_or_create_horus_customer(
-                        horus_clients=horus_clients,
-                        customer_data=customer_data,
-                        config=config,
-                        cnpj_destino=cnpj_destino,
-                        seller_company=company,
-                    )
-                except ValueError as e:
-                    raise HTTPException(
-                        status_code=422,
-                        detail={
-                            "mensagem": "Falha ao registrar o cliente no Hórus. Nenhum pedido foi enviado.",
-                            "erros": [str(e)],
-                        }
-                    )
-
-            # Segurança final: se ainda None após busca/criação
-            if not cod_cli_final:
-                raise HTTPException(
-                    status_code=422,
-                    detail={
-                        "mensagem": "Não foi possível registrar ou localizar o cliente no Hórus.",
-                        "erros": ["CPF/CNPJ não retornou COD_CLI válido. Verifique os dados e tente novamente."]
-                    }
-                )
-
-            # ───────────────────────────────────────────────────────────────────
-            # PEDIDO 1 — REMESSA (CFOP 6.923): B2C — entrega ao cliente final
-            # Usa horus_clients (sem CNPJ_DESTINO) + parâmetros B2C obrigatórios (CAIXA ALTA)
-            # ───────────────────────────────────────────────────────────────────
-            obs_remessa = (
-                f"DROPSHIP ERDOS | PEDIDO ERDOS #{order.external_order_id} | REF: {order.external_reference or order.external_order_id} "
-                f"| CLIENTE: {customer_data.get('nome', 'N/A')} "
-                f"| CPF: {customer_data.get('cpf_cnpj', 'N/A')} "
-                f"| CEP: {customer_data.get('cep', 'N/A')}"
-            ).upper()
-            remessa_params: Dict[str, Any] = {
-                "TIPO_PEDIDO_V_T_D":  "L",
-                "COD_PARAM_FISCAL":   fiscal_remessa,
-                "COD_PEDIDO_ORIGEM":  cod_origem_remessa,
-                "OBS_PEDIDO":         obs_remessa,
-            }
-            # COD_EMPRESA e COD_FILIAL — obrigatórios B2C
-            if settings.horus_company:
-                remessa_params["COD_EMPRESA"] = settings.horus_company
-            if settings.horus_branch:
-                remessa_params["COD_FILIAL"] = settings.horus_branch
-            # COD_CLI — cliente final encontrado/criado (obrigatório B2C)
-            if cod_cli_final:
-                remessa_params["COD_CLI"] = cod_cli_final
-            # Parâmetros opcionais/obrigatórios B2C da config do seller
-            if config.horus_cod_metodo:
-                remessa_params["COD_METODO"] = config.horus_cod_metodo
-            if config.horus_cod_endereco:
-                remessa_params["COD_TPO_END"] = config.horus_cod_endereco
-            if config.horus_cod_transp:
-                remessa_params["COD_TRANSP"] = config.horus_cod_transp
-            if config.horus_frete_emit_dest:
-                remessa_params["FRETE_EMIT_DEST"] = str(config.horus_frete_emit_dest).strip().upper()
-
-            remessa_params = _uppercase_payload(remessa_params)
-            remessa_result = await horus_clients.get(  # type: ignore[attr-defined]
-                "InsPedidoVenda", params=remessa_params
+    # Se já está em execução (lock ativo), apenas retorna 202 para o frontend acompanhar via polling
+    cur_state = order.horus_send_state or {}
+    if cur_state.get("running"):
+        order_lock_key = 9200000 + int(order.id)
+        can_lock = db.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": order_lock_key}).scalar()
+        if not can_lock:
+            return JSONResponse(
+                status_code=202,
+                content={"status": "already_running", "async_mode": True, "order_id": order.id, "horus_send_state": cur_state},
             )
-
-            if remessa_result and isinstance(remessa_result, list):
-                if remessa_result[0].get("Falha"):
-                    msg_horus = remessa_result[0].get('Mensagem', 'Erro desconhecido no Hórus')
-                    raise HTTPException(
-                        status_code=422,
-                        detail={
-                            "mensagem": "Falha ao criar o Pedido de Remessa no Hórus. O Pedido de Venda NÃO foi enviado.",
-                            "erros": [f"Remessa (InsPedidoVenda): {msg_horus}"],
-                        }
-                    )
-                else:
-                    cod_ped_remessa = remessa_result[0].get("COD_PED_VENDA")
-
-            if not cod_ped_remessa:
-                raise HTTPException(
-                    status_code=422,
-                    detail={
-                        "mensagem": "Hórus não retornou o código do Pedido de Remessa. O Pedido de Venda NÃO foi enviado.",
-                        "erros": ["Verifique os parâmetros enviados e tente novamente."],
-                    }
-                )
-
-            # Remessa criada — inserir itens (B2C)
-            for item in itens:
-                isbn = (
-                    item.get("sku") or item.get("sku_fornecedor")
-                    or item.get("isbn") or item.get("barras_isbn") or ""
-                ).strip().upper()
-                qty = int(item.get("quantidade") or item.get("qty") or 1)
-                if not isbn:
-                    errors.append(f"Item sem SKU/ISBN: {item}")
-                    continue
-
-                info = item_info_map.get(isbn, {})
-                cod_item = info.get("cod_item")
-                vlr_capa = info.get("vlr_capa", 0.0)
-
-                if not cod_item:
-                    errors.append(f"COD_ITEM não encontrado para ISBN={isbn} — item não inserido na remessa")
-                    continue
-
-                perc_desc = float(config.perc_desconto_remessa or 0)
-                vlr_liq = round(vlr_capa * (1 - perc_desc / 100), 2) if perc_desc > 0 else float(vlr_capa)
-                item_params_remessa: Dict[str, Any] = {
-                    "COD_PED_VENDA": cod_ped_remessa,
-                    "COD_ITEM":      cod_item,
-                    "QTD_PEDIDA":    qty,
-                    "VLR_LIQUIDO":   vlr_liq,
-                }
-                if settings.horus_company:
-                    item_params_remessa["COD_EMPRESA"] = settings.horus_company
-                if settings.horus_branch:
-                    item_params_remessa["COD_FILIAL"] = settings.horus_branch
-                if cod_cli_final:
-                    item_params_remessa["COD_CLI"] = cod_cli_final
-
-                item_params_remessa = _uppercase_payload(item_params_remessa)
-                await horus_clients.get(  # type: ignore[attr-defined]
-                    "InsItensPedidoVenda", params=item_params_remessa
-                )
-
-            # Muda status Remessa → AltStatus_Pedido (target: LEX ou config)
-            if cod_ped_remessa:
-                target_status = (config.horus_status_envio_erp or "LEX").strip().upper()
-                alt_status_params: Dict[str, Any] = {
-                    "COD_EMPRESA":   settings.horus_company,
-                    "COD_FILIAL":    settings.horus_branch,
-                    "COD_CLI":       cod_cli_final,
-                    "COD_PED_VENDA": cod_ped_remessa,
-                    "STA_PEDIDO":    target_status,
-                }
-                alt_status_params = _uppercase_payload({k: v for k, v in alt_status_params.items() if v is not None and v != ""})
-                try:
-                    alt_res = await horus_clients.get(  # type: ignore[attr-defined]
-                        "AltStatus_Pedido", params=alt_status_params
-                    )
-                    log.info(f"[Dropship] AltStatus_Pedido remessa resposta: {alt_res}")
-                    if alt_res and isinstance(alt_res, list) and len(alt_res) > 0:
-                        item_alt = alt_res[0]
-                        if item_alt.get("Falha") or item_alt.get("FALHA") == "S":
-                            msg_alt = item_alt.get("Mensagem") or item_alt.get("MENSAGEM") or str(item_alt)
-                            errors.append(f"AltStatus_Pedido Remessa ({target_status}): {msg_alt}")
-                    elif alt_res and isinstance(alt_res, dict):
-                        if alt_res.get("Falha") or alt_res.get("FALHA") == "S":
-                            msg_alt = alt_res.get("Mensagem") or alt_res.get("MENSAGEM") or str(alt_res)
-                            errors.append(f"AltStatus_Pedido Remessa ({target_status}): {msg_alt}")
-                except Exception as _e:
-                    log.error(f"[Dropship] AltStatus_Pedido remessa falhou: {_e}")
-                    errors.append(f"AltStatus_Pedido Remessa ({target_status}): {_e}")
-        # fim if usar_remessa
-
-        # ─────────────────────────────────────────────────────────────────────────
-        # PEDIDO 2 — VENDA (CFOP 6.118): customer ERDOS → LAP → LFT (CAIXA ALTA)
-        # ─────────────────────────────────────────────────────────────────────────
-        # Enviado como padrão B2B com TIPO_PEDIDO_V_T_D='L' (Logística).
-        # O COD_PARAM_FISCAL é pré-configurado nas settings do cliente ERDOS no Hórus.
-        # NÃO enviar COD_FORMA, QTD_PARCELAS, CONDICAO_PAGAMENTO neste pedido.
-        # Fluxo de status: [criado] → AltStatus (LAP) → Pular_expedicao (LFT)
-        # OBS_PEDIDO: inclui dados do cliente quando remessa está desativada (em CAIXA ALTA)
-        if usar_remessa:
-            obs_venda = (
-                f"DROPSHIP VENDA ERDOS | PEDIDO ERDOS #{order.external_order_id} | REF: {order.external_reference or order.external_order_id}"
-            ).upper()
-        else:
-            c = customer_data
-            end_partes = [
-                c.get("endereco", ""),
-                c.get("numero", ""),
-                c.get("complemento") or "",
-            ]
-            end_str = ", ".join(p for p in end_partes if p).rstrip(", ")
-            localidade = f"{c.get('cidade', '')} - {c.get('uf', '')}".strip(" -")
-            bairro = c.get("bairro", "")
-            cep = f"CEP: {c.get('cep', '')}".strip() if c.get("cep") else ""
-            obs_venda = (
-                f"DROPSHIP VENDA ERDOS | REF: {order.external_reference or order.external_order_id} "
-                f"| CLIENTE: {c.get('nome', 'N/A')} | CPF/CNPJ: {c.get('cpf_cnpj', 'N/A')} "
-                f"| END: {end_str} - {bairro} - {localidade} - {cep}"
-            ).replace(" -  - ", " - ").strip(" |").upper()
-
-        venda_params: Dict[str, Any] = {
-            "ID_DOC":            id_doc_erdos,
-            "ID_GUID":           id_guid_erdos,
-            "CNPJ_DESTINO":      cnpj_destino,
-            "TIPO_PEDIDO_V_T_D": "L",
-            "COD_PEDIDO_ORIGEM": cod_origem_venda,
-            "COD_PARAM_FISCAL":  fiscal_venda,
-            "OBS_PEDIDO":        obs_venda,
-        }
-        # Adicionar VLR_FRETE ao pedido de Venda se configurado
-        taxa_frete = float(config.vlr_taxa_frete or 0)
-        if taxa_frete > 0:
-            venda_params["VLR_FRETE"] = round(taxa_frete, 2)
-        # COD_EMPRESA, COD_FILIAL e COD_METODO NÃO devem ser enviados no pedido de Venda B2B
-
-        venda_params = _uppercase_payload(venda_params)
-        venda_result = await horus_orders.get(  # type: ignore[attr-defined]
-            "InsPedidoVenda", params=venda_params
-        )
-
-        if venda_result and isinstance(venda_result, list):
-            if venda_result[0].get("Falha"):
-                errors.append(f"Venda: {venda_result[0].get('Mensagem', 'Erro desconhecido')}")
-            else:
-                cod_ped_venda = venda_result[0].get("COD_PED_VENDA")
-
-        if cod_ped_venda:
-            for item in itens:
-                isbn = (
-                    item.get("sku") or item.get("sku_fornecedor")
-                    or item.get("isbn") or item.get("barras_isbn") or ""
-                ).strip().upper()
-                qty = int(item.get("quantidade") or item.get("qty") or 1)
-                if not isbn:
-                    continue
-
-                info = item_info_map.get(isbn, {})
-                vlr_capa = info.get("vlr_capa", 0.0)
-
-                # ── Tabela de Preços: desconto por ISBN e por credencial (Venda 6.118 apenas) ──
-                # Filtra por (company_id, erdos_credential_id, isbn) — cada CNPJ Erdos tem seus próprios descontos.
-                price_entry = db.query(DropshipPriceTable).filter(
-                    DropshipPriceTable.company_id == company_id,
-                    DropshipPriceTable.erdos_credential_id == order.erdos_credential_id,
-                    DropshipPriceTable.isbn == isbn,
-                    DropshipPriceTable.data_validade >= date.today(),
-                ).first()
-
-                if price_entry and vlr_capa:
-                    desc_pct = float(price_entry.desconto or 0)
-                    vlr_liquido_venda = round(float(vlr_capa) * (1 - desc_pct / 100), 2)
-                    price_to_send: Optional[float] = vlr_liquido_venda
-                    log.info(
-                        f"[Dropship][Venda][PriceTable] ISBN={isbn} desconto={desc_pct}% "
-                        f"vlr_capa={vlr_capa} → VLR_LIQUIDO={vlr_liquido_venda}"
-                    )
-                else:
-                    price_to_send = None  # sem desconto: não envia VLR_LIQUIDO
-
-                res_item = await horus_orders.send_order_item(  # type: ignore[attr-defined]
-                    id_doc=id_doc_erdos,
-                    id_guid=id_guid_erdos,
-                    cnpj_destino=cnpj_destino,
-                    cod_pedido_origem=cod_origem_venda,
-                    isbn=isbn,
-                    qty=qty,
-                    price=price_to_send,  # VLR_LIQUIDO só se ISBN na tabela de preços e valido
-                )
-                log.info(f"[Dropship] InsItensPedidoVenda (Venda B2B) resposta p/ ISBN={isbn}: {res_item}")
-                if res_item and isinstance(res_item, list) and len(res_item) > 0:
-                    msg_item = res_item[0].get("Mensagem") or res_item[0].get("MENSAGEM") or ""
-                    if res_item[0].get("Falha") or (msg_item and msg_item != "REGISTRO ENVIADO COM SUCESSO!"):
-                        errors.append(f"Venda item {isbn}: {msg_item or 'Falha ao inserir item'}")
-
-            # STEP 1: AltStatus → LAP (COD_EMPRESA, COD_FILIAL, COD_CLI, COD_PED_VENDA, STA_PEDIDO)
-            try:
-                alt_venda_params: Dict[str, Any] = {
-                    "COD_PED_VENDA": cod_ped_venda,
-                    "STA_PEDIDO":    "LAP",
-                }
-                if settings.horus_company:
-                    alt_venda_params["COD_EMPRESA"] = settings.horus_company
-                if settings.horus_branch:
-                    alt_venda_params["COD_FILIAL"] = settings.horus_branch
-                if cod_cli_erdos:
-                    alt_venda_params["COD_CLI"] = cod_cli_erdos
-
-                alt_venda_params = _uppercase_payload(alt_venda_params)
-                res_alt_venda = await horus_clients.get(  # type: ignore[attr-defined]
-                    "AltStatus_Pedido", params=alt_venda_params
-                )
-                log.info(f"[Dropship] AltStatus_Pedido venda B2B resposta: {res_alt_venda}")
-                if res_alt_venda and isinstance(res_alt_venda, list) and len(res_alt_venda) > 0:
-                    item_alt = res_alt_venda[0]
-                    if item_alt.get("Falha") or item_alt.get("FALHA") == "S":
-                        msg_alt = item_alt.get("Mensagem") or item_alt.get("MENSAGEM") or str(item_alt)
-                        errors.append(f"Venda AltStatus (LAP): {msg_alt}")
-            except Exception as e_lap:
-                errors.append(f"Venda AltStatus (LAP): {str(e_lap)}")
-
-            # STEP 2: Pular_expedicao → LFT (COD_EMPRESA, COD_FILIAL, COD_CLI, COD_PED_VENDA, COD_LOCAL)
-            try:
-                cod_local_val = getattr(settings, 'horus_stock_local', None)
-                if not cod_local_val or str(cod_local_val).strip() == '':
-                    cod_local_val = 0
-
-                pular_params: Dict[str, Any] = {
-                    "COD_PED_VENDA": cod_ped_venda,
-                    "COD_LOCAL":     cod_local_val,
-                }
-                if settings.horus_company:
-                    pular_params["COD_EMPRESA"] = settings.horus_company
-                if settings.horus_branch:
-                    pular_params["COD_FILIAL"] = settings.horus_branch
-                if cod_cli_erdos:
-                    pular_params["COD_CLI"] = cod_cli_erdos
-
-                pular_params = _uppercase_payload(pular_params)
-                res_pular = await horus_clients.get(  # type: ignore[attr-defined]
-                    "Pular_expedicao", params=pular_params
-                )
-                log.info(f"[Dropship] Pular_expedicao venda B2B resposta: {res_pular}")
-                if res_pular and isinstance(res_pular, list) and len(res_pular) > 0:
-                    item_p = res_pular[0]
-                    if item_p.get("Falha") or item_p.get("FALHA") == "S":
-                        msg_p = item_p.get("Mensagem") or item_p.get("MENSAGEM") or str(item_p)
-                        errors.append(f"Venda Pular_expedicao (LFT): {msg_p}")
-            except Exception as e_pular:
-                errors.append(f"Venda Pular_expedicao (LFT): {str(e_pular)}")
-
-            # STEP 3 (sem remessa): AltStatus final da Venda — status configurável (padrão LEX)
-            if not usar_remessa:
-                target_status_venda = (getattr(config, 'horus_status_pedido_venda', None) or "LEX").strip().upper()
-                try:
-                    alt_venda_final_params: Dict[str, Any] = {
-                        "COD_PED_VENDA": cod_ped_venda,
-                        "STA_PEDIDO":    target_status_venda,
-                    }
-                    if settings.horus_company:
-                        alt_venda_final_params["COD_EMPRESA"] = settings.horus_company
-                    if settings.horus_branch:
-                        alt_venda_final_params["COD_FILIAL"] = settings.horus_branch
-                    if cod_cli_erdos:
-                        alt_venda_final_params["COD_CLI"] = cod_cli_erdos
-
-                    alt_venda_final_params = _uppercase_payload(alt_venda_final_params)
-                    res_alt_final = await horus_clients.get(
-                        "AltStatus_Pedido", params=alt_venda_final_params
-                    )
-                    log.info(f"[Dropship] AltStatus_Pedido venda (sem remessa) {target_status_venda}: {res_alt_final}")
-                    if res_alt_final and isinstance(res_alt_final, list) and len(res_alt_final) > 0:
-                        item_af = res_alt_final[0]
-                        if item_af.get("Falha") or item_af.get("FALHA") == "S":
-                            msg_af = item_af.get("Mensagem") or item_af.get("MENSAGEM") or str(item_af)
-                            errors.append(f"AltStatus Venda ({target_status_venda}): {msg_af}")
-                except Exception as e_alt_final:
-                    log.error(f"[Dropship] AltStatus Venda final falhou: {e_alt_final}")
-                    errors.append(f"AltStatus Venda ({target_status_venda}): {str(e_alt_final)}")
-    except Exception as e:
-        await horus_orders.close()  # type: ignore[attr-defined]
-        await horus_clients.close()  # type: ignore[attr-defined]
-        raise HTTPException(status_code=500, detail=f"Erro na integração Hórus: {str(e)}")
-
-    await horus_orders.close()   # type: ignore[attr-defined]
-    await horus_clients.close()  # type: ignore[attr-defined]
-
-    # Persistir resultados no pedido
-    if cod_ped_remessa or cod_ped_venda:
-        order.status = "SENT_TO_HORUS"
-        order.horus_pedido_remessa = cod_ped_remessa
-        order.horus_pedido_venda   = cod_ped_venda
-        order.horus_cod_cli_final  = cod_cli_final
-        order.sent_to_horus_at     = datetime.utcnow()
+        db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": order_lock_key})
         db.commit()
 
-        # Notificar Erdos: muda status para "preparando"
-        try:
-            config_obj = db.query(DropshipConfig).filter(DropshipConfig.id == order.config_id).first()
-            if config_obj:
-                erdos_cli = _build_erdos_client(config_obj)
-                await erdos_cli.update_order_status(
-                    id_pedido_erdos=order.external_order_id,
-                    status="preparando",
-                )
-                await erdos_cli.close()
-        except Exception:
-            pass  # não bloqueia o fluxo principal
-
-    return {
-        "status": "ok" if not errors else "partial",
-        "horus_pedido_remessa": cod_ped_remessa,
-        "horus_pedido_venda": cod_ped_venda,
-        "horus_cod_cli_final": cod_cli_final,
-        "errors": errors,
+    initial_state = {
+        "running": True,
+        "percent": 10,
+        "step": "Iniciando envio seguro para o Hórus...",
+        "status": "running",
+        "error": None,
+        "errors": [],
+        "updated_at": datetime.utcnow().isoformat(),
     }
+    order.horus_send_state = initial_state
+    db.commit()
+
+    async def _bg_send(cid: int, oid: int):
+        bg_db = SessionLocal()
+        try:
+            bg_order = bg_db.query(DropshipOrder).filter(
+                DropshipOrder.id == oid,
+                DropshipOrder.company_id == cid,
+            ).first()
+            if not bg_order:
+                return
+            bg_config = bg_db.query(DropshipConfig).filter(DropshipConfig.id == bg_order.config_id).first()
+            if not bg_config:
+                return
+            await execute_send_order_to_horus(
+                order=bg_order,
+                config=bg_config,
+                db=bg_db,
+                raise_http_errors=False,
+            )
+        except Exception as _bg_err:
+            log.error(f"[Dropship] Erro inesperado em task async send-to-horus order={oid}: {_bg_err}", exc_info=True)
+            try:
+                err_order = bg_db.query(DropshipOrder).filter(DropshipOrder.id == oid).first()
+                if err_order:
+                    err_order.last_sync_error = str(_bg_err)[:1000]
+                    err_order.last_sync_error_at = datetime.utcnow()
+                    err_order.horus_send_state = {
+                        "running": False,
+                        "percent": 100,
+                        "step": "Erro inesperado ao enviar ao Hórus",
+                        "status": "error",
+                        "error": str(_bg_err)[:1000],
+                        "errors": [str(_bg_err)],
+                        "updated_at": datetime.utcnow().isoformat(),
+                    }
+                    bg_db.commit()
+            except Exception:
+                bg_db.rollback()
+        finally:
+            bg_db.close()
+
+    asyncio.create_task(_bg_send(company_id, order.id))
+    return JSONResponse(
+        status_code=202,
+        content={"status": "queued", "async_mode": True, "order_id": order.id, "horus_send_state": initial_state},
+    )
 
 
 # ==============================================================================
