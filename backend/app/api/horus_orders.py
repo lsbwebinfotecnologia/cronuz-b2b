@@ -99,7 +99,8 @@ async def list_horus_orders(
     except HorusSQLConfigError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    cod_filial = str(filial or settings.horus_sql_cod_filial or settings.horus_branch or "1").strip()
+    configured_filial = str(settings.horus_sql_cod_filial or settings.horus_branch or "1").strip()
+    cod_filial = str(filial or configured_filial).strip()
     target_metodo = (cod_metodo or settings.horus_vendas_metodo or "").strip()
 
     from app.api.logistics import (
@@ -114,7 +115,7 @@ async def list_horus_orders(
     def _execute_query():
         # 0. Concilia candidatos a erro de logística diretamente com o status real no Horus (WITH NOLOCK)
         active_error_ids, reconcile_updates = evaluate_logistics_error_candidates_against_horus(
-            sql_client, cod_filial, error_candidates
+            sql_client, cod_filial, error_candidates, configured_filial=configured_filial
         )
 
         items: List[Dict[str, Any]] = []

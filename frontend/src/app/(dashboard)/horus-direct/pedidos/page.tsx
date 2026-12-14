@@ -154,7 +154,10 @@ export default function HorusOrdersPage() {
   const [totalPages, setTotalPages] = useState(1);
 
   // Estados de filtros
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [selectedFilial, setSelectedFilial] = useState('1');
+  const [forceOrderNumber, setForceOrderNumber] = useState('');
+  const [forcingMktSend, setForcingMktSend] = useState(false);
   const [diasAlertaExpedicao, setDiasAlertaExpedicao] = useState<number>(3);
   const [statusTab, setStatusTab] = useState<'DEFAULT' | 'LFT' | 'FAT' | 'CAN' | 'TODOS'>('DEFAULT');
   const [searchQuery, setSearchQuery] = useState('');
@@ -255,6 +258,8 @@ export default function HorusOrdersPage() {
         }
       } catch (e) {
         console.error('[HorusOrders] Erro ao carregar settings:', e);
+      } finally {
+        if (isMounted) setConfigLoaded(true);
       }
     }
     loadInitialConfig();
@@ -263,6 +268,7 @@ export default function HorusOrdersPage() {
 
   // Carrega métodos de venda disponíveis
   const fetchMethods = useCallback(async () => {
+    if (!configLoaded) return;
     try {
       const token = getToken();
       if (!token) return;
@@ -283,11 +289,13 @@ export default function HorusOrdersPage() {
     } catch (e) {
       console.error('[HorusOrders] Erro ao carregar métodos:', e);
     }
-  }, [companyId, selectedFilial]);
+  }, [companyId, selectedFilial, configLoaded]);
 
   useEffect(() => {
-    fetchMethods();
-  }, [fetchMethods]);
+    if (configLoaded) {
+      fetchMethods();
+    }
+  }, [fetchMethods, configLoaded]);
 
   // Busca fila da logística
   const fetchLogisticsQueue = useCallback(async () => {
@@ -403,8 +411,10 @@ export default function HorusOrdersPage() {
   }, [companyId, page, pageSize, selectedFilial, diasAlertaExpedicao, statusTab, selectedMetodo, debouncedSearch, dataInicio, dataFim, filterLogisticsErrors, fetchLogisticsQueue]);
 
   useEffect(() => {
-    fetchOrders();
-  }, [fetchOrders]);
+    if (configLoaded) {
+      fetchOrders();
+    }
+  }, [fetchOrders, configLoaded]);
 
   // Executa Sincronização e Conciliação com WMS por período
   const handleExecuteSyncWms = async () => {
@@ -564,18 +574,19 @@ export default function HorusOrdersPage() {
     }
   };
 
-  // Envio de pedido para WMS (só chamado após preflight OK)
-  const handleSendToLogistics = async () => {
+  // Envio de pedido para WMS (padrão ou forçado ignorando bloqueio do ViaCEP)
+  const handleSendToLogistics = async (forceSend = false) => {
     if (!sendModal || !companyId) return;
     setSendingLogistics(true);
     try {
-      const r = await fetch(
-        `${API}/companies/${companyId}/logistics/send/${sendModal.order.cod_ped_venda}?cod_filial=${selectedFilial}`,
-        { method: 'POST', headers: { Authorization: `Bearer ${getToken()}` } }
-      );
+      const url = `${API}/companies/${companyId}/logistics/send/${sendModal.order.cod_ped_venda}?cod_filial=${encodeURIComponent(selectedFilial.trim() || '1')}${forceSend ? '&force=true' : ''}`;
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${getToken()}` }
+      });
       const data = await r.json();
       if (!r.ok) throw new Error(data.detail || 'Erro ao enviar pedido.');
-      toast.success(`Pedido #${sendModal.order.cod_ped_venda} enviado à logística!`);
+      toast.success(data.message || `Pedido #${sendModal.order.cod_ped_venda} enviado à logística!`);
       const sentOrderCod = sendModal.order.cod_ped_venda;
       setSendModal(null);
       setPreflight(null);
@@ -609,6 +620,48 @@ export default function HorusOrdersPage() {
     }
   };
 
+  // Força a subida direta de um pedido X pelo número para a logística MKT
+  const handleForceSendOrderToMkt = async () => {
+    const cleanDigits = forceOrderNumber.replace(/\D/g, '').trim();
+    const codPed = parseInt(cleanDigits, 10);
+    if (!codPed || isNaN(codPed) || codPed <= 0) {
+      toast.error('Informe um número de pedido Horus válido (ex: 20369).');
+      return;
+    }
+    if (!companyId) return;
+    setForcingMktSend(true);
+    try {
+      const filialParam = encodeURIComponent(selectedFilial.trim() || '1');
+      const r = await fetch(
+        `${API}/companies/${companyId}/logistics/send/${codPed}?cod_filial=${filialParam}&force=true`,
+        { method: 'POST', headers: { Authorization: `Bearer ${getToken()}` } }
+      );
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        throw new Error(data.detail || `Erro ao forçar envio do pedido #${codPed} para o MKT.`);
+      }
+      toast.success(data.message || `Pedido #${codPed} enviado à logística MKT com sucesso!`);
+      setForceOrderNumber('');
+      setLogisticsMap(prev => ({
+        ...prev,
+        [codPed]: {
+          situation: data.situation || 'IN_LOGISTICS',
+          cep_validated: true,
+          cep_error_detail: null,
+          error_log: null,
+          id_ord_sys_log: data.id_ord_sys_log || prev[codPed]?.id_ord_sys_log || null
+        },
+      }));
+      fetchOrders();
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : 'Falha ao forçar envio do pedido ao MKT.';
+      toast.error(msg);
+      fetchLogisticsQueue();
+    } finally {
+      setForcingMktSend(false);
+    }
+  };
+
   // Badge de situação logística
   const getLogisticsBadge = (
     logi: {
@@ -623,7 +676,11 @@ export default function HorusOrdersPage() {
   ) => {
     // Só mostra botão Enviar para pedidos LEX que ainda não tenham ID confirmado no WMS
     const sta = (order.sta_pedido_venda || '').toUpperCase().trim();
-    if (!logi || (logi.situation === 'IN_LOGISTICS' && !logi.id_ord_sys_log)) {
+    if (
+      !logi ||
+      (logi.situation === 'IN_LOGISTICS' && !logi.id_ord_sys_log) ||
+      (sta === 'LEX' && logi.situation === 'RESOLVED' && !logi.id_ord_sys_log)
+    ) {
       if (sta !== 'LEX') return <span className="text-slate-300 dark:text-slate-600 text-xs">—</span>;
       return (
         <button
@@ -889,6 +946,34 @@ export default function HorusOrdersPage() {
             />
             <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">dias</span>
           </div>
+
+          {/* Forçar Subida de Pedido Específico para Logística MKT */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleForceSendOrderToMkt();
+            }}
+            className="flex items-center gap-1.5 bg-indigo-50/80 dark:bg-indigo-950/30 pl-3 pr-1.5 py-1 rounded-xl border border-indigo-200 dark:border-indigo-800/60"
+            title="Digite o número do pedido no Horus para forçar o envio direto à logística MKT (ignora bloqueio do ViaCEP)"
+          >
+            <span className="text-xs font-bold text-indigo-800 dark:text-indigo-300 whitespace-nowrap">Forçar MKT:</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={forceOrderNumber}
+              onChange={(e) => setForceOrderNumber(e.target.value.replace(/[^\d#]/g, ''))}
+              placeholder="Nº Pedido"
+              className="w-24 bg-white dark:bg-slate-900 px-2 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 text-[13px] font-mono font-bold text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <button
+              type="submit"
+              disabled={forcingMktSend || !forceOrderNumber.replace(/\D/g, '')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              {forcingMktSend ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+              Subir MKT
+            </button>
+          </form>
 
           <button
             type="button"
@@ -1840,20 +1925,32 @@ export default function HorusOrdersPage() {
             </div>
 
             {/* Footer */}
-            <div className="flex gap-3 p-5 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex flex-wrap gap-2.5 p-5 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => { setSendModal(null); setPreflight(null); }}
                 disabled={sendingLogistics}
-                className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-600 text-sm font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                className="flex-1 min-w-[110px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-600 text-sm font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
               >
                 Cancelar
               </button>
+              {preflight && !preflight.can_send && !preflight.checks.some(c => c.status === 'error' && ['queue_status', 'order_items', 'logistics_config'].includes(c.key)) && (
+                <button
+                  type="button"
+                  onClick={() => handleSendToLogistics(true)}
+                  disabled={sendingLogistics || loadingPreflight}
+                  className="flex-1 min-w-[150px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  title="Ignora bloqueios do ViaCEP e envia os dados diretos do Horus para o WMS MKT"
+                >
+                  {sendingLogistics ? <Loader2 className="h-4 w-4 animate-spin" /> : <Zap className="h-4 w-4" />}
+                  {sendingLogistics ? 'Forçando envio...' : 'Forçar Envio MKT'}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleSendToLogistics}
+                onClick={() => handleSendToLogistics(false)}
                 disabled={sendingLogistics || loadingPreflight || !preflight?.can_send}
-                className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-bold disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                className="flex-1 min-w-[140px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-sm font-bold disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
               >
                 {sendingLogistics ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
                 {sendingLogistics ? 'Enviando ao WMS...' : loadingPreflight ? 'Validando...' : !preflight?.can_send && preflight ? 'Corrija os erros' : 'Enviar WMS'}
