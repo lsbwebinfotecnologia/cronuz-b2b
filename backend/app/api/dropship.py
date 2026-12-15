@@ -1425,24 +1425,15 @@ def _validate_preflight(
     """
     erros: List[str] = []
 
-    # --- Idempotência: já foi enviado completamente? ---
-    already_complete = (
-        (bool(order.horus_pedido_remessa) and bool(order.horus_pedido_venda))
-        if usar_pedido_remessa
-        else bool(order.horus_pedido_venda)
-    )
-    if already_complete:
-        erros.append(
-            f"Pedido já foi enviado ao Hórus anteriormente "
-            f"(Remessa: {order.horus_pedido_remessa or '-'} | "
-            f"Venda: {order.horus_pedido_venda or '-'}). "
-            f"Não é possível reenviar para evitar duplicidade."
-        )
-        return erros  # retorna imediatamente — sem checar mais nada
-
-    # --- Status do pedido ---
+    # --- Status do pedido (fonte principal de idempotência) ---
     if order.status != "PENDING":
-        erros.append(f"Pedido não está pendente (status: {order.status}). Apenas pedidos PENDING podem ser enviados.")
+        erros.append(
+            f"Pedido não está pendente (status: {order.status}"
+            f"{f' | Remessa: {order.horus_pedido_remessa}' if order.horus_pedido_remessa else ''}"
+            f"{f' | Venda: {order.horus_pedido_venda}' if order.horus_pedido_venda else ''}). "
+            f"Apenas pedidos PENDING podem ser enviados."
+        )
+        return erros
 
     # --- Itens ---
     itens = order.items_data or []
