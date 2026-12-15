@@ -322,6 +322,66 @@ async def execute_sync_orders(
     }
 
 
+async def _fetch_horus_order_summary(
+    horus_clients: Any,
+    cod_empresa: Any,
+    cod_filial: Any,
+    cod_ped_venda: str,
+    cod_cli: Optional[str] = None,
+) -> tuple[int, str]:
+    """Consulta QTD_ITENS_TOTAL e STATUS_PEDIDO_VENDA no Hórus via Busca_PedidosVenda."""
+    if not cod_empresa or not cod_filial or not cod_ped_venda:
+        return 0, ""
+    try:
+        params: Dict[str, Any] = {
+            "COD_EMPRESA": str(cod_empresa).strip().upper(),
+            "COD_FILIAL": str(cod_filial).strip().upper(),
+            "COD_PED_VENDA": str(cod_ped_venda).strip(),
+            "LIMIT": 1,
+            "OFFSET": 0,
+        }
+        if cod_cli:
+            params["COD_CLI"] = str(cod_cli).strip()
+        res = await horus_clients.get("Busca_PedidosVenda", params=params)
+        if res and isinstance(res, list):
+            for row in res:
+                if not row.get("Falha") and str(row.get("COD_PED_VENDA") or "").strip() == str(cod_ped_venda).strip():
+                    qty = int(row.get("QTD_ITENS_TOTAL") or 0)
+                    status = str(row.get("STATUS_PEDIDO_VENDA") or "").strip().upper()
+                    return qty, status
+    except Exception as e:
+        log.warning(f"[Dropship] Busca_PedidosVenda resumo pedido={cod_ped_venda} falhou: {e}")
+    return 0, ""
+
+
+async def _check_horus_item_inserted(
+    horus_orders: Any,
+    cod_ped_venda: str,
+    isbn: str,
+    cod_item: Optional[Any] = None,
+) -> bool:
+    """Verifica no Hórus se um item já foi gravado no pedido após timeout/erro de rede."""
+    try:
+        existing_items = await horus_orders.get_order_items(cod_ped_venda, limit=50)
+        if existing_items and isinstance(existing_items, list) and not existing_items[0].get("Falha"):
+            isbn_norm = str(isbn or "").strip().upper()
+            cod_item_norm = str(cod_item or "").strip()
+            for row in existing_items:
+                row_isbn = str(
+                    row.get("BARRAS_ISBN")
+                    or row.get("COD_BARRA")
+                    or row.get("COD_BARRAS")
+                    or row.get("COD_ISBN")
+                    or ""
+                ).strip().upper()
+                row_cod = str(row.get("COD_ITEM") or "").strip()
+                if (isbn_norm and row_isbn == isbn_norm) or (cod_item_norm and row_cod == cod_item_norm):
+                    return True
+    except Exception as e:
+        log.warning(f"[Dropship] Falha ao checar itens do pedido #{cod_ped_venda} após erro: {e}")
+    return False
+
+
 async def execute_send_order_to_horus(
     order: DropshipOrder,
     config: DropshipConfig,
@@ -692,14 +752,26 @@ async def execute_send_order_to_horus(
                             )
                         else:
                             cod_ped_remessa = str(remessa_result[0].get("COD_PED_VENDA") or "").strip() or None
-                elif remessa_existing_items_count == 0:
-                    # Confirma itens caso cod_ped_remessa tenha vindo do checkpoint local
-                    try:
-                        rem_items_exist = await horus_orders.get_order_items(cod_ped_remessa, limit=50)
-                        if rem_items_exist and isinstance(rem_items_exist, list) and not rem_items_exist[0].get("Falha"):
-                            remessa_existing_items_count = len(rem_items_exist)
-                    except Exception:
-                        pass
+                elif remessa_existing_items_count == 0 or not remessa_existing_status:
+                    # Reconcilia contagem real de itens e status atual no Hórus quando veio do checkpoint local
+                    remessa_existing_items_count, remessa_existing_status = await _fetch_horus_order_summary(
+                        horus_clients=horus_clients,
+                        cod_empresa=settings.horus_company,
+                        cod_filial=settings.horus_branch,
+                        cod_ped_venda=cod_ped_remessa,
+                        cod_cli=cod_cli_final,
+                    )
+                    if remessa_existing_items_count == 0:
+                        try:
+                            rem_items_exist = await horus_orders.get_order_items(cod_ped_remessa, limit=50)
+                            if rem_items_exist and isinstance(rem_items_exist, list) and not rem_items_exist[0].get("Falha"):
+                                remessa_existing_items_count = len(rem_items_exist)
+                        except Exception:
+                            pass
+                    log.info(
+                        f"[Dropship] Remessa #{cod_ped_remessa} reconciliada do checkpoint "
+                        f"(itens={remessa_existing_items_count}, status={remessa_existing_status})"
+                    )
 
                 if not cod_ped_remessa:
                     msg_empty = "Hórus não retornou o código do Pedido de Remessa."
@@ -753,12 +825,21 @@ async def execute_send_order_to_horus(
                             item_params_remessa["COD_CLI"] = cod_cli_final
 
                         item_params_remessa = _uppercase_payload(item_params_remessa)
-                        res_rem_item = await horus_clients.get("InsItensPedidoVenda", params=item_params_remessa)  # type: ignore[attr-defined]
-                        if res_rem_item and isinstance(res_rem_item, list) and len(res_rem_item) > 0:
-                            item_r0 = res_rem_item[0]
-                            if item_r0.get("Falha") or item_r0.get("FALHA") == "S":
-                                msg_ri = item_r0.get("Mensagem") or item_r0.get("MENSAGEM") or str(item_r0)
-                                errors.append(f"Remessa item {isbn}: {msg_ri}")
+                        try:
+                            res_rem_item = await horus_clients.get("InsItensPedidoVenda", params=item_params_remessa)  # type: ignore[attr-defined]
+                            if res_rem_item and isinstance(res_rem_item, list) and len(res_rem_item) > 0:
+                                item_r0 = res_rem_item[0]
+                                if item_r0.get("Falha") or item_r0.get("FALHA") == "S":
+                                    msg_ri = item_r0.get("Mensagem") or item_r0.get("MENSAGEM") or str(item_r0)
+                                    errors.append(f"Remessa item {isbn}: {msg_ri}")
+                        except Exception as e_rem_item:
+                            if await _check_horus_item_inserted(horus_orders, cod_ped_remessa, isbn, cod_item=cod_item):
+                                log.warning(
+                                    f"[Dropship] Timeout/erro em InsItensPedidoVenda Remessa #{cod_ped_remessa} "
+                                    f"(ISBN={isbn}), mas o item já foi gravado no Hórus ({e_rem_item}). Prosseguindo."
+                                )
+                            else:
+                                raise
 
                 # Muda status Remessa → AltStatus_Pedido (target: LEX ou config) se ainda estiver NOV/desconhecido
                 target_status = (config.horus_status_envio_erp or "LEX").strip().upper()
@@ -786,8 +867,21 @@ async def execute_send_order_to_horus(
                                 msg_alt = alt_res.get("Mensagem") or alt_res.get("MENSAGEM") or str(alt_res)
                                 errors.append(f"AltStatus_Pedido Remessa ({target_status}): {msg_alt}")
                     except Exception as _e:
-                        log.error(f"[Dropship] AltStatus_Pedido remessa falhou: {_e}")
-                        errors.append(f"AltStatus_Pedido Remessa ({target_status}): {_e}")
+                        _, status_rem_now = await _fetch_horus_order_summary(
+                            horus_clients=horus_clients,
+                            cod_empresa=settings.horus_company,
+                            cod_filial=settings.horus_branch,
+                            cod_ped_venda=cod_ped_remessa,
+                            cod_cli=cod_cli_final,
+                        )
+                        if status_rem_now in (target_status, "LEX", "FAT", "ENT"):
+                            log.warning(
+                                f"[Dropship] AltStatus_Pedido Remessa #{cod_ped_remessa} teve erro ({_e}), "
+                                f"mas já está com status={status_rem_now} no Hórus. Prosseguindo."
+                            )
+                        else:
+                            log.error(f"[Dropship] AltStatus_Pedido remessa falhou: {_e}")
+                            errors.append(f"AltStatus_Pedido Remessa ({target_status}): {_e}")
 
             # ─────────────────────────────────────────────────────────────────────────
             # PEDIDO 2 — VENDA (CFOP 6.118): customer ERDOS → LAP → LFT (CAIXA ALTA)
@@ -866,13 +960,25 @@ async def execute_send_order_to_horus(
                         errors.append(f"Venda: {venda_result[0].get('Mensagem', 'Erro desconhecido')}")
                     else:
                         cod_ped_venda = str(venda_result[0].get("COD_PED_VENDA") or "").strip() or None
-            elif venda_existing_items_count == 0:
-                try:
-                    vd_items_exist = await horus_orders.get_order_items(cod_ped_venda, limit=50)
-                    if vd_items_exist and isinstance(vd_items_exist, list) and not vd_items_exist[0].get("Falha"):
-                        venda_existing_items_count = len(vd_items_exist)
-                except Exception:
-                    pass
+            elif venda_existing_items_count == 0 or not venda_existing_status:
+                venda_existing_items_count, venda_existing_status = await _fetch_horus_order_summary(
+                    horus_clients=horus_clients,
+                    cod_empresa=settings.horus_company,
+                    cod_filial=settings.horus_branch,
+                    cod_ped_venda=cod_ped_venda,
+                    cod_cli=cod_cli_erdos,
+                )
+                if venda_existing_items_count == 0:
+                    try:
+                        vd_items_exist = await horus_orders.get_order_items(cod_ped_venda, limit=50)
+                        if vd_items_exist and isinstance(vd_items_exist, list) and not vd_items_exist[0].get("Falha"):
+                            venda_existing_items_count = len(vd_items_exist)
+                    except Exception:
+                        pass
+                log.info(
+                    f"[Dropship] Venda #{cod_ped_venda} reconciliada do checkpoint "
+                    f"(itens={venda_existing_items_count}, status={venda_existing_status})"
+                )
 
             if cod_ped_venda:
                 # Checkpoint imediato da Venda no banco
@@ -907,20 +1013,34 @@ async def execute_send_order_to_horus(
                         else:
                             price_to_send = None
 
-                        res_item = await horus_orders.send_order_item(  # type: ignore[attr-defined]
-                            id_doc=id_doc_erdos,
-                            id_guid=id_guid_erdos,
-                            cnpj_destino=cnpj_destino,
-                            cod_pedido_origem=cod_origem_venda,
-                            isbn=isbn,
-                            qty=qty,
-                            price=price_to_send,
-                        )
-                        log.info(f"[Dropship] InsItensPedidoVenda (Venda B2B) resposta p/ ISBN={isbn}: {res_item}")
-                        if res_item and isinstance(res_item, list) and len(res_item) > 0:
-                            msg_item = res_item[0].get("Mensagem") or res_item[0].get("MENSAGEM") or ""
-                            if res_item[0].get("Falha") or (msg_item and msg_item != "REGISTRO ENVIADO COM SUCESSO!"):
-                                errors.append(f"Venda item {isbn}: {msg_item or 'Falha ao inserir item'}")
+                        try:
+                            res_item = await horus_orders.send_order_item(  # type: ignore[attr-defined]
+                                id_doc=id_doc_erdos,
+                                id_guid=id_guid_erdos,
+                                cnpj_destino=cnpj_destino,
+                                cod_pedido_origem=cod_origem_venda,
+                                isbn=isbn,
+                                qty=qty,
+                                price=price_to_send,
+                            )
+                            log.info(f"[Dropship] InsItensPedidoVenda (Venda B2B) resposta p/ ISBN={isbn}: {res_item}")
+                            if res_item and isinstance(res_item, list) and len(res_item) > 0:
+                                msg_item = res_item[0].get("Mensagem") or res_item[0].get("MENSAGEM") or ""
+                                if res_item[0].get("Falha") or (msg_item and msg_item != "REGISTRO ENVIADO COM SUCESSO!"):
+                                    errors.append(f"Venda item {isbn}: {msg_item or 'Falha ao inserir item'}")
+                        except Exception as e_vd_item:
+                            if await _check_horus_item_inserted(
+                                horus_orders,
+                                cod_ped_venda,
+                                isbn,
+                                cod_item=info.get("cod_item"),
+                            ):
+                                log.warning(
+                                    f"[Dropship] Timeout/erro em InsItensPedidoVenda Venda #{cod_ped_venda} "
+                                    f"(ISBN={isbn}), mas o item já foi gravado no Hórus ({e_vd_item}). Prosseguindo p/ LAP/LFT."
+                                )
+                            else:
+                                raise
 
                 if venda_existing_status not in ("LFT", "LEX", "FAT", "ENT"):
                     # STEP 1: AltStatus → LAP
@@ -946,35 +1066,63 @@ async def execute_send_order_to_horus(
                                     msg_alt = item_alt.get("Mensagem") or item_alt.get("MENSAGEM") or str(item_alt)
                                     errors.append(f"Venda AltStatus (LAP): {msg_alt}")
                         except Exception as e_lap:
-                            errors.append(f"Venda AltStatus (LAP): {str(e_lap)}")
+                            _, status_vd_now = await _fetch_horus_order_summary(
+                                horus_clients=horus_clients,
+                                cod_empresa=settings.horus_company,
+                                cod_filial=settings.horus_branch,
+                                cod_ped_venda=cod_ped_venda,
+                                cod_cli=cod_cli_erdos,
+                            )
+                            if status_vd_now in ("LAP", "LFT", "LEX", "FAT", "ENT"):
+                                log.warning(
+                                    f"[Dropship] AltStatus (LAP) Venda #{cod_ped_venda} teve erro ({e_lap}), "
+                                    f"mas já está com status={status_vd_now} no Hórus. Prosseguindo."
+                                )
+                                venda_existing_status = status_vd_now
+                            else:
+                                errors.append(f"Venda AltStatus (LAP): {str(e_lap)}")
 
                     # STEP 2: Pular_expedicao → LFT
-                    try:
-                        cod_local_val = getattr(settings, "horus_stock_local", None)
-                        if not cod_local_val or str(cod_local_val).strip() == "":
-                            cod_local_val = 0
+                    if venda_existing_status not in ("LFT", "LEX", "FAT", "ENT"):
+                        try:
+                            cod_local_val = getattr(settings, "horus_stock_local", None)
+                            if not cod_local_val or str(cod_local_val).strip() == "":
+                                cod_local_val = 0
 
-                        pular_params: Dict[str, Any] = {
-                            "COD_PED_VENDA": cod_ped_venda,
-                            "COD_LOCAL": cod_local_val,
-                        }
-                        if settings.horus_company:
-                            pular_params["COD_EMPRESA"] = settings.horus_company
-                        if settings.horus_branch:
-                            pular_params["COD_FILIAL"] = settings.horus_branch
-                        if cod_cli_erdos:
-                            pular_params["COD_CLI"] = cod_cli_erdos
+                            pular_params: Dict[str, Any] = {
+                                "COD_PED_VENDA": cod_ped_venda,
+                                "COD_LOCAL": cod_local_val,
+                            }
+                            if settings.horus_company:
+                                pular_params["COD_EMPRESA"] = settings.horus_company
+                            if settings.horus_branch:
+                                pular_params["COD_FILIAL"] = settings.horus_branch
+                            if cod_cli_erdos:
+                                pular_params["COD_CLI"] = cod_cli_erdos
 
-                        pular_params = _uppercase_payload(pular_params)
-                        res_pular = await horus_clients.get("Pular_expedicao", params=pular_params)  # type: ignore[attr-defined]
-                        log.info(f"[Dropship] Pular_expedicao venda B2B resposta: {res_pular}")
-                        if res_pular and isinstance(res_pular, list) and len(res_pular) > 0:
-                            item_p = res_pular[0]
-                            if item_p.get("Falha") or item_p.get("FALHA") == "S":
-                                msg_p = item_p.get("Mensagem") or item_p.get("MENSAGEM") or str(item_p)
-                                errors.append(f"Venda Pular_expedicao (LFT): {msg_p}")
-                    except Exception as e_pular:
-                        errors.append(f"Venda Pular_expedicao (LFT): {str(e_pular)}")
+                            pular_params = _uppercase_payload(pular_params)
+                            res_pular = await horus_clients.get("Pular_expedicao", params=pular_params)  # type: ignore[attr-defined]
+                            log.info(f"[Dropship] Pular_expedicao venda B2B resposta: {res_pular}")
+                            if res_pular and isinstance(res_pular, list) and len(res_pular) > 0:
+                                item_p = res_pular[0]
+                                if item_p.get("Falha") or item_p.get("FALHA") == "S":
+                                    msg_p = item_p.get("Mensagem") or item_p.get("MENSAGEM") or str(item_p)
+                                    errors.append(f"Venda Pular_expedicao (LFT): {msg_p}")
+                        except Exception as e_pular:
+                            _, status_vd_now = await _fetch_horus_order_summary(
+                                horus_clients=horus_clients,
+                                cod_empresa=settings.horus_company,
+                                cod_filial=settings.horus_branch,
+                                cod_ped_venda=cod_ped_venda,
+                                cod_cli=cod_cli_erdos,
+                            )
+                            if status_vd_now in ("LFT", "LEX", "FAT", "ENT"):
+                                log.warning(
+                                    f"[Dropship] Pular_expedicao Venda #{cod_ped_venda} teve erro ({e_pular}), "
+                                    f"mas já está com status={status_vd_now} no Hórus. Prosseguindo."
+                                )
+                            else:
+                                errors.append(f"Venda Pular_expedicao (LFT): {str(e_pular)}")
 
                     # STEP 3 (sem remessa): AltStatus final da Venda
                     if not usar_remessa:
@@ -1180,8 +1328,6 @@ async def do_order_sync_and_send(
                 .filter(
                     DropshipOrder.company_id == company_id,
                     DropshipOrder.status == "PENDING",
-                    DropshipOrder.horus_pedido_remessa.is_(None),
-                    DropshipOrder.horus_pedido_venda.is_(None),
                 )
             )
             if credential_id:
