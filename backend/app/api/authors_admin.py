@@ -12,6 +12,7 @@ from app.models.company import Company
 from app.models.company_settings import CompanySettings
 from app.models.user import User
 from app.core.dependencies import get_current_user
+from app.core import security
 from app.schemas.author import (
     AuthorCreate, AuthorUpdate, AuthorResponse, AuthorListResponse,
     HorusAuthorSearchItem
@@ -367,8 +368,8 @@ def set_author_password_manually(
             detail="A senha deve ter no mínimo 6 caracteres."
         )
 
-    # Hash SHA-256 (mesmo padrão do portal do autor)
-    author.password_hash = hashlib.sha256(new_password.encode()).hexdigest()
+    # Hash bcrypt (mesmo padrão do portal do autor)
+    author.password_hash = security.get_password_hash(new_password)
     author.status = "ATIVO"
     # Limpa tokens de ativação pendentes
     author.activation_token_hash = None

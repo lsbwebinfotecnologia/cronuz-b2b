@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Header, Query
 from sqlalchemy.orm import Session
 from typing import Optional, List, Dict, Any
 import hashlib
+import hmac
 import re
 from datetime import datetime, timedelta, timezone
 from jose import jwt, JWTError
@@ -201,8 +202,30 @@ def author_login(data: AuthorLoginRequest, db: Session = Depends(get_db)):
             )
         raise HTTPException(status_code=403, detail="Sua conta está desativada. Entre em contato com a editora.")
 
-    if not author.password_hash or not security.verify_password(data.password, author.password_hash):
+    if not author.password_hash:
         raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
+
+    stored_hash = author.password_hash.strip()
+    is_legacy_sha256 = (
+        len(stored_hash) == 64
+        and not stored_hash.startswith("$")
+        and all(c in "0123456789abcdefABCDEF" for c in stored_hash)
+    )
+
+    if is_legacy_sha256:
+        candidate_sha256 = hashlib.sha256(data.password.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(candidate_sha256, stored_hash.lower()):
+            raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
+        # Migra automaticamente hash SHA-256 legado para bcrypt
+        author.password_hash = security.get_password_hash(data.password)
+    else:
+        try:
+            password_ok = security.verify_password(data.password, stored_hash)
+        except ValueError:
+            logger.warning(f"Hash de senha não reconhecido para autor id={author.id}")
+            password_ok = False
+        if not password_ok:
+            raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
 
     author.last_login_at = datetime.now(timezone.utc)
     db.commit()
