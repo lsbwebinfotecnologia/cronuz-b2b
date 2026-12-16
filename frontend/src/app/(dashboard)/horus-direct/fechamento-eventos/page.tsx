@@ -30,6 +30,7 @@ import {
   FileCheck2,
   Calendar,
   FlaskConical,
+  Lock,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getToken, getUser } from '@/lib/auth';
@@ -144,6 +145,7 @@ interface HorusCustomer {
   cpf?: string | null;
   cnpj?: string | null;
   email?: string | null;
+  sta_aprov_fin?: string | null;
 }
 
 interface ItemDivergence {
@@ -393,6 +395,8 @@ export default function HorusFechamentoEventosPage() {
   const [batches, setBatches] = useState<any[]>([]);
   const [loadingBatches, setLoadingBatches] = useState(false);
   const [expandedBatchId, setExpandedBatchId] = useState<number | null>(null);
+  const [removingBatchId, setRemovingBatchId] = useState<number | null>(null);
+  const [removingCouponId, setRemovingCouponId] = useState<number | null>(null);
 
   const authHeaders = useCallback(() => {
     const token = getToken();
@@ -502,6 +506,78 @@ export default function HorusFechamentoEventosPage() {
       setLoadingBatches(false);
     }
   }, [authHeaders]);
+
+  const handleRemoveBatchFromPdv = async (batch: any) => {
+    if (!batch?.can_remove_batch) {
+      toast.error('Este lote não pode ser removido porque já possui nota fiscal vinculada no Horus.');
+      return;
+    }
+    const ok = window.confirm(
+      `Remover o Lote #${batch.id} ("${batch.title}") do PDV do Horus?\n\n` +
+        `• ${batch.removable_count} cupom(ns) pré-salvo(s) (sem número de nota) serão excluídos de NF_SERIE no Horus.\n` +
+        `• Se o fechamento veio do PDV B2B, as vendas serão liberadas para novo fechamento.\n` +
+        `• A trava de segurança revalida ao vivo no Horus antes de apagar.`
+    );
+    if (!ok) return;
+
+    setRemovingBatchId(batch.id);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/batches/${batch.id}/remove-from-pdv`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data?.detail || 'Não foi possível remover o lote do PDV Horus.');
+        await loadBatches();
+        return;
+      }
+      toast.success(
+        `Lote #${batch.id} removido com segurança do PDV Horus (${data.removed_count || 0} cupom(ns) estornado(s)).`
+      );
+      await loadBatches();
+      loadContext();
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro de comunicação ao remover lote.');
+    } finally {
+      setRemovingBatchId(null);
+    }
+  };
+
+  const handleRemoveCouponFromPdv = async (batch: any, cp: any) => {
+    if (!cp?.can_remove) {
+      toast.error(cp?.remove_block_reason || 'Este cupom já possui nota fiscal vinculada e não pode ser removido.');
+      return;
+    }
+    const ok = window.confirm(
+      `Remover o Cupom #${cp.coupon_seq} (COD_SERIE ${cp.horus_cod_serie || '—'} • ${fmtBRL(cp.total_net)}) do PDV do Horus?\n\n` +
+        `A remoção só é concluída se o cupom continuar sem número de nota fiscal no Horus.`
+    );
+    if (!ok) return;
+
+    setRemovingCouponId(cp.id);
+    try {
+      const res = await fetch(`${API_URL}/horus-event-closing/coupons/${cp.id}/remove-from-pdv`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data?.detail || 'Não foi possível remover o cupom do PDV Horus.');
+        await loadBatches();
+        return;
+      }
+      toast.success(
+        `Cupom #${cp.coupon_seq} (COD_SERIE ${cp.horus_cod_serie || '—'}) removido com segurança do PDV Horus.`
+      );
+      await loadBatches();
+      loadContext();
+    } catch (e: any) {
+      toast.error(e?.message || 'Erro de comunicação ao remover cupom.');
+    } finally {
+      setRemovingCouponId(null);
+    }
+  };
 
   useEffect(() => {
     loadContext();
@@ -2886,9 +2962,16 @@ export default function HorusFechamentoEventosPage() {
                               className="w-full text-left px-3.5 py-2.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center justify-between gap-2 cursor-pointer"
                             >
                               <div>
-                                <p className="text-[13px] font-semibold text-slate-900 dark:text-white">
-                                  {c.cod_cli} — {c.nom_cli}
-                                </p>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <p className="text-[13px] font-semibold text-slate-900 dark:text-white">
+                                    {c.cod_cli} — {c.nom_cli}
+                                  </p>
+                                  {c.sta_aprov_fin === 'N' && (
+                                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                                      Fin. pendente no Horus
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-xs text-slate-500">
                                   {c.cpf || c.cnpj || 'Sem CPF/CNPJ (Consumidor)'}
                                 </p>
@@ -2903,20 +2986,30 @@ export default function HorusFechamentoEventosPage() {
                     )}
 
                     {selectedCustomer && (
-                      <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3 flex items-center justify-between gap-2">
-                        <div>
-                          <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Cliente Selecionado</p>
-                          <p className="text-[13px] font-bold text-emerald-950 dark:text-emerald-200">
-                            {selectedCustomer.cod_cli} — {selectedCustomer.nom_cli}
-                          </p>
+                      <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Cliente Selecionado</p>
+                            <p className="text-[13px] font-bold text-emerald-950 dark:text-emerald-200">
+                              {selectedCustomer.cod_cli} — {selectedCustomer.nom_cli}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCustomer({ cod_cli: 1, nom_cli: 'CONSUMIDORES DIVERSOS', sta_aprov_fin: 'S' })}
+                            className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 underline cursor-pointer"
+                          >
+                            Usar Cód. 1
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedCustomer({ cod_cli: 1, nom_cli: 'CONSUMIDORES DIVERSOS' })}
-                          className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 underline cursor-pointer"
-                        >
-                          Usar Cód. 1
-                        </button>
+                        {selectedCustomer.sta_aprov_fin === 'N' && (
+                          <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 px-2.5 py-1.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <span>
+                              Atenção: este cliente está com aprovação financeira pendente (<code>STA_APROV_FIN = N</code>) no Horus. Verifique se não é um cadastro duplicado antes de enviar ao PDV.
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3797,28 +3890,46 @@ export default function HorusFechamentoEventosPage() {
             <div className="space-y-3">
               {batches.map((b) => {
                 const open = expandedBatchId === b.id;
+                const isRemovingThisBatch = removingBatchId === b.id;
+                const isRemovedBatch = b.status === 'REMOVED';
                 return (
-                  <div key={b.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedBatchId(open ? null : b.id)}
-                      className="w-full px-4 py-3.5 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3 text-left cursor-pointer"
-                    >
-                      <div>
-                        <p className="text-sm font-bold text-slate-900 dark:text-white">
-                          Lote #{b.id} — {b.title}
-                        </p>
+                  <div
+                    key={b.id}
+                    className={`rounded-2xl border overflow-hidden ${
+                      isRemovedBatch
+                        ? 'border-slate-200/80 dark:border-slate-800 opacity-80'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="w-full px-4 py-3.5 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedBatchId(open ? null : b.id)}
+                        className="text-left flex-1 min-w-[240px] cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="text-sm font-bold text-slate-900 dark:text-white">
+                            Lote #{b.id} — {b.title}
+                          </p>
+                          {isRemovedBatch && (
+                            <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200">
+                              Removido do PDV
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-slate-500 mt-0.5">
                           {b.nom_pdve} (Caixa {b.nro_caixa}) • Cliente: {b.cod_cli} - {b.nom_cli} • {fmtDateBR(b.created_at)}
                         </p>
-                      </div>
+                      </button>
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
                           {fmtBRL(b.total_net_amount)}
                         </span>
-                        <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
-                          Aguardando PDV: {b.pending_count}
-                        </span>
+                        {!isRemovedBatch && (
+                          <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                            Aguardando PDV: {b.pending_count}
+                          </span>
+                        )}
                         <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
                           Emitidos: {b.finalized_count}
                         </span>
@@ -3827,9 +3938,45 @@ export default function HorusFechamentoEventosPage() {
                             Cancelados: {b.cancelled_count}
                           </span>
                         )}
-                        {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        {b.removed_count > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200">
+                            Removidos: {b.removed_count}
+                          </span>
+                        )}
+                        {b.can_remove_batch ? (
+                          <button
+                            type="button"
+                            disabled={isRemovingThisBatch || removingCouponId !== null}
+                            onClick={() => handleRemoveBatchFromPdv(b)}
+                            title="Remover todos os cupons pré-salvos deste lote do PDV Horus (permitido apenas sem nota fiscal vinculada)"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-xs font-bold hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 cursor-pointer"
+                          >
+                            {isRemovingThisBatch ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                            Remover do PDV
+                          </button>
+                        ) : b.finalized_count > 0 ? (
+                          <span
+                            title="Lote protegido: já possui NFC-e emitida no Horus e não pode ser removido."
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-500"
+                          >
+                            <Lock className="w-3 h-3" />
+                            Protegido
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => setExpandedBatchId(open ? null : b.id)}
+                          className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                          aria-label={open ? 'Recolher lote' : 'Expandir lote'}
+                        >
+                          {open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </button>
                       </div>
-                    </button>
+                    </div>
 
                     {open && (
                       <div className="p-4 overflow-x-auto bg-white dark:bg-slate-900">
@@ -3843,11 +3990,12 @@ export default function HorusFechamentoEventosPage() {
                               <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-right">Valor Líq.</th>
                               <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Status ao Vivo (Horus)</th>
                               <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">NFC-e / COO</th>
+                              <th className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 text-center">Ação</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                             {(b.coupons || []).map((cp: any) => (
-                              <tr key={cp.id}>
+                              <tr key={cp.id} className={cp.live_state === 'REMOVED' ? 'opacity-60' : ''}>
                                 <td className="px-3 py-2 text-[13px] font-mono">#{cp.coupon_seq}</td>
                                 <td className="px-3 py-2 text-[13px] font-mono font-bold">{cp.horus_cod_serie || '—'}</td>
                                 <td className="px-3 py-2 text-[13px] font-mono text-slate-600">{cp.horus_nf_serie_label}</td>
@@ -3866,6 +4014,13 @@ export default function HorusFechamentoEventosPage() {
                                     <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-700">
                                       Cancelado no Horus
                                     </span>
+                                  ) : cp.live_state === 'REMOVED' ? (
+                                    <span
+                                      title={cp.error_message || 'Removido do PDV Horus'}
+                                      className="px-2 py-0.5 rounded-full text-xs font-bold bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+                                    >
+                                      Removido do PDV
+                                    </span>
                                   ) : (
                                     <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-slate-100 text-slate-700">
                                       {cp.live_state}
@@ -3874,6 +4029,38 @@ export default function HorusFechamentoEventosPage() {
                                 </td>
                                 <td className="px-3 py-2 text-[13px] font-mono text-slate-600">
                                   {cp.horus_live?.nro_coo ? `COO ${cp.horus_live.nro_coo} (${cp.horus_live.nf_serie})` : '—'}
+                                </td>
+                                <td className="px-3 py-2 text-center">
+                                  {cp.can_remove ? (
+                                    <button
+                                      type="button"
+                                      disabled={removingCouponId === cp.id || isRemovingThisBatch}
+                                      onClick={() => handleRemoveCouponFromPdv(b, cp)}
+                                      title="Remover este cupom pré-salvo do PDV Horus (sem nota fiscal emitida)"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {removingCouponId === cp.id ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      )}
+                                      Remover
+                                    </button>
+                                  ) : cp.live_state === 'FINALIZED' ? (
+                                    <span
+                                      title={cp.remove_block_reason || 'Cupom com nota fiscal emitida — remoção bloqueada.'}
+                                      className="inline-flex items-center gap-1 text-xs font-semibold text-slate-400"
+                                    >
+                                      <Lock className="w-3.5 h-3.5" />
+                                      NF vinculada
+                                    </span>
+                                  ) : cp.live_state === 'REMOVED' ? (
+                                    <span className="text-xs text-slate-400" title={cp.error_message || ''}>
+                                      Estornado
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs text-slate-400">—</span>
+                                  )}
                                 </td>
                               </tr>
                             ))}

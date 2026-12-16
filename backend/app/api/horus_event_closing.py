@@ -1369,13 +1369,15 @@ def search_horus_customers(
         if not term:
             rows = client.query(
                 """
-                SELECT TOP 25 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO
+                SELECT TOP 25 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO, STA_APROV_FIN
                 FROM CLIENTES
                 WHERE COD_CLI = 1
                    OR UPPER(NOM_CLI) LIKE '%CONSUMIDOR%'
                    OR UPPER(NOM_CLI) LIKE '%FEIRA%'
                    OR UPPER(NOM_CLI) LIKE '%EVENTO%'
-                ORDER BY CASE WHEN COD_CLI = 1 THEN 0 ELSE 1 END, COD_CLI DESC
+                ORDER BY CASE WHEN COD_CLI = 1 THEN 0 ELSE 1 END,
+                         CASE WHEN ISNULL(STA_APROV_FIN, 'S') = 'S' THEN 0 ELSE 1 END,
+                         COD_CLI ASC
                 """,
                 max_rows=30,
             )
@@ -1383,13 +1385,15 @@ def search_horus_customers(
             like_doc = f"%{term}%"
             rows = client.query(
                 """
-                SELECT TOP 30 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO
+                SELECT TOP 30 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO, STA_APROV_FIN
                 FROM CLIENTES
                 WHERE COD_CLI = %s
                    OR CPF LIKE %s
                    OR CNPJ LIKE %s
                    OR NOM_CLI LIKE %s
-                ORDER BY CASE WHEN COD_CLI = %s THEN 0 ELSE 1 END, NOM_CLI
+                ORDER BY CASE WHEN COD_CLI = %s THEN 0 ELSE 1 END,
+                         CASE WHEN ISNULL(STA_APROV_FIN, 'S') = 'S' THEN 0 ELSE 1 END,
+                         NOM_CLI
                 """,
                 (int(term), like_doc, like_doc, like_doc, int(term)),
                 max_rows=30,
@@ -1398,12 +1402,14 @@ def search_horus_customers(
             like_txt = f"%{term}%"
             rows = client.query(
                 """
-                SELECT TOP 30 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO
+                SELECT TOP 30 COD_CLI, NOM_CLI, CPF, CNPJ, EMAIL, TPO_PESSOA, STA_ATIVO, STA_APROV_FIN
                 FROM CLIENTES
                 WHERE NOM_CLI LIKE %s
                    OR CPF LIKE %s
                    OR CNPJ LIKE %s
-                ORDER BY CASE WHEN COD_CLI = 1 THEN 0 ELSE 1 END, NOM_CLI
+                ORDER BY CASE WHEN COD_CLI = 1 THEN 0 ELSE 1 END,
+                         CASE WHEN ISNULL(STA_APROV_FIN, 'S') = 'S' THEN 0 ELSE 1 END,
+                         NOM_CLI
                 """,
                 (like_txt, like_txt, like_txt),
                 max_rows=30,
@@ -1421,6 +1427,7 @@ def search_horus_customers(
                 "email": (r.get("EMAIL") or "").strip() or None,
                 "tpo_pessoa": (r.get("TPO_PESSOA") or "F").strip(),
                 "sta_ativo": (r.get("STA_ATIVO") or "S").strip(),
+                "sta_aprov_fin": (r.get("STA_APROV_FIN") or "S").strip(),
             }
             for r in rows
         ]
@@ -3214,7 +3221,302 @@ def commit_event_closing_to_horus(
     }
 
 
-# ── Histórico de Lotes & Status ao Vivo no Horus ─────────────────────────────
+# ── Histórico de Lotes, Status ao Vivo & Remoção Segura do PDV Horus ─────────
+
+def _inspect_horus_fiscal_lock(row: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
+    """
+    Avalia ao vivo se um registro em NF_SERIE já possui documento fiscal vinculado
+    ou foi finalizado no PDV do Horus.
+    Retorna (bloqueado, motivo). Se bloqueado=True, a remoção é ESTRITAMENTE proibida.
+    """
+    if not row:
+        return False, None
+
+    nro_coo = row.get("NRO_COO") if "NRO_COO" in row else row.get("nro_coo")
+    cod_chave = row.get("COD_CHAVE") if "COD_CHAVE" in row else row.get("cod_chave")
+    nome_arq = (row.get("NOME_ARQUIVO_NFE") if "NOME_ARQUIVO_NFE" in row else row.get("nome_arquivo_nfe")) or ""
+    cod_ret = row.get("COD_RETORNO") if "COD_RETORNO" in row else row.get("cod_retorno")
+    tpo_serie = str((row.get("TPO_SERIE") if "TPO_SERIE" in row else row.get("tpo_serie")) or "").strip().upper()
+    sta_lancto = str((row.get("STA_LANCTO") if "STA_LANCTO" in row else row.get("sta_lancto")) or "").strip().upper()
+    dat_proc = row.get("DAT_PROCESSO") if "DAT_PROCESSO" in row else row.get("dat_processo")
+
+    if nro_coo is not None and str(nro_coo).strip() not in ("", "0"):
+        return True, f"NFC-e/COO nº {nro_coo} já vinculada no Horus."
+    if cod_chave is not None and str(cod_chave).strip() not in ("", "0"):
+        return True, "Chave fiscal (COD_CHAVE) já gerada no Horus."
+    if str(nome_arq).strip() != "":
+        return True, "Arquivo XML fiscal já gerado no Horus."
+    if cod_ret is not None and str(cod_ret).strip() == "100":
+        return True, "Cupom autorizado na SEFAZ (código 100)."
+    if tpo_serie == "PDVFIM" or sta_lancto == "P":
+        return True, f"Venda já finalizada no PDV ({tpo_serie}/{sta_lancto})."
+    if dat_proc is not None and sta_lancto != "N":
+        return True, "Venda já processada no Horus."
+    return False, None
+
+
+def _recalculate_batch_after_removal(
+    db: Session,
+    batch: HorusEventClosingBatch,
+    removed_pos_sale_ids: List[int],
+) -> None:
+    """Atualiza totais, status e liberação de vendas PDV do lote após remoção segura."""
+    all_coupons = (
+        db.query(HorusEventClosingCoupon)
+        .filter(HorusEventClosingCoupon.batch_id == batch.id)
+        .all()
+    )
+    active_sent = [cp for cp in all_coupons if cp.status == "SENT"]
+    active_failed = [cp for cp in all_coupons if cp.status == "FAILED"]
+    removed_list = [cp for cp in all_coupons if cp.status == "REMOVED"]
+
+    if len(active_sent) == 0 and len(active_failed) == 0 and len(removed_list) > 0:
+        batch.status = "REMOVED"
+        batch.coupons_count = 0
+        batch.total_items_qty = 0
+        batch.total_gross_amount = Decimal("0.00")
+        batch.total_discount_amount = Decimal("0.00")
+        batch.total_net_amount = Decimal("0.00")
+    else:
+        batch.coupons_count = len(active_sent)
+        batch.total_items_qty = sum(int(cp.total_qty or 0) for cp in active_sent)
+        batch.total_gross_amount = sum((_dec2(cp.subtotal_gross) for cp in active_sent), Decimal("0.00"))
+        batch.total_discount_amount = sum((_dec2(cp.total_discount) for cp in active_sent), Decimal("0.00"))
+        batch.total_net_amount = sum((_dec2(cp.total_net) for cp in active_sent), Decimal("0.00"))
+        if len(active_sent) > 0 and len(active_failed) == 0:
+            batch.status = "SENT"
+        elif len(active_sent) > 0 and len(active_failed) > 0:
+            batch.status = "PARTIAL_ERROR"
+        elif len(active_failed) > 0:
+            batch.status = "FAILED"
+
+    summary_dict = dict(batch.summary_json or {})
+    prev_closed = [int(x) for x in (summary_dict.get("closed_pos_sale_ids") or [])]
+    if batch.status == "REMOVED":
+        # Libera integralmente todas as vendas do PDV Cronuz daquele lote (inclusive consolidado)
+        summary_dict["closed_pos_sale_ids"] = []
+    elif removed_pos_sale_ids and prev_closed:
+        rem_set = set(int(x) for x in removed_pos_sale_ids)
+        summary_dict["closed_pos_sale_ids"] = [x for x in prev_closed if x not in rem_set]
+    batch.summary_json = summary_dict
+    flag_modified(batch, "summary_json")
+
+
+def _remove_coupons_from_horus_pdv_safe(
+    db: Session,
+    cid: int,
+    batch: HorusEventClosingBatch,
+    target_coupons: List[HorusEventClosingCoupon],
+    current_user: Any,
+) -> Dict[str, Any]:
+    """
+    Remove de forma atômica e 100% segura os cupons pré-salvos (PDVNOV / STA_LANCTO='N')
+    do Horus SQL Server, bloqueando integralmente se QUALQUER cupom já possuir nota/NFC-e
+    vinculada no Horus (verificação com UPDLOCK + HOLDLOCK dentro da mesma transação).
+    """
+    if not target_coupons:
+        raise HTTPException(status_code=400, detail="Nenhum cupom elegível para remoção.")
+
+    client = HorusSQLClient(db, cid)
+    conn = client.create_dedicated_connection(autocommit=False, timeout=120)
+    deleted_in_horus: List[int] = []
+    already_absent_in_horus: List[int] = []
+
+    try:
+        with conn.cursor() as cur:
+            # Fase 1: Lock + verificação quíntupla ao vivo de TODOS os cupons antes de apagar qualquer linha
+            existing_series_to_delete: List[int] = []
+            for cp in target_coupons:
+                if cp.horus_cod_serie is None:
+                    continue
+                cod_s = int(cp.horus_cod_serie)
+                cur.execute(
+                    """
+                    SELECT COD_SERIE, NF_SERIE, TPO_SERIE, STA_LANCTO, NRO_COO,
+                           DAT_PROCESSO, COD_RETORNO, COD_CHAVE, NOME_ARQUIVO_NFE
+                    FROM NF_SERIE WITH (UPDLOCK, HOLDLOCK)
+                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_SERIE = %s
+                    """,
+                    (batch.cod_empresa, batch.cod_filial, cod_s),
+                )
+                row = cur.fetchone()
+                if not row:
+                    already_absent_in_horus.append(cod_s)
+                    continue
+
+                blocked, reason = _inspect_horus_fiscal_lock(row)
+                if blocked:
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Remoção bloqueada por segurança: Cupom #{cp.coupon_seq} "
+                            f"(COD_SERIE {cod_s}) não pode ser removido — {reason}"
+                        ),
+                    )
+
+                sta = str(row.get("STA_LANCTO") or "").strip().upper()
+                tpo = str(row.get("TPO_SERIE") or "").strip().upper()
+                if sta != "N" or tpo != "PDVNOV":
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Remoção bloqueada por segurança: Cupom #{cp.coupon_seq} "
+                            f"(COD_SERIE {cod_s}) está com status {tpo}/{sta} no Horus "
+                            f"e não é mais uma pré-venda aberta no PDV."
+                        ),
+                    )
+                existing_series_to_delete.append(cod_s)
+
+            # Fase 2: Exclusão na ordem exata de integridade referencial (LANCTOS -> ITENS -> NF_SERIE)
+            for cod_s in existing_series_to_delete:
+                cur.execute(
+                    "DELETE FROM NF_SERIE_LANCTOS WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_SERIE = %s",
+                    (batch.cod_empresa, batch.cod_filial, cod_s),
+                )
+                cur.execute(
+                    "DELETE FROM NF_SERIE_ITENS WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_SERIE = %s",
+                    (batch.cod_empresa, batch.cod_filial, cod_s),
+                )
+                cur.execute(
+                    """
+                    DELETE FROM NF_SERIE
+                    WHERE COD_EMPRESA = %s
+                      AND COD_FILIAL = %s
+                      AND COD_SERIE = %s
+                      AND TPO_SERIE = 'PDVNOV'
+                      AND STA_LANCTO = 'N'
+                      AND (NRO_COO IS NULL OR NRO_COO = 0)
+                      AND COD_CHAVE IS NULL
+                      AND ISNULL(NOME_ARQUIVO_NFE, '') = ''
+                    """,
+                    (batch.cod_empresa, batch.cod_filial, cod_s),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Remoção abortada: o registro COD_SERIE {cod_s} mudou de status "
+                            f"durante a operação (possivelmente finalizado no PDV). Atualize a tela."
+                        ),
+                    )
+                deleted_in_horus.append(cod_s)
+
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        log.exception("[EventClosing] Erro ao remover cupons do Horus batch=%s: %s", batch.id, e)
+        raise HTTPException(status_code=502, detail=f"Erro ao remover registros pré-salvos do Horus: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    # Fase 3: Marca trilha auditável no PostgreSQL (sem apagar histórico) e libera vendas do PDV B2B
+    usu_tag = _horus_user_tag(current_user)
+    now_str = datetime.now(BRT_TZ).strftime("%d/%m/%Y %H:%M")
+    removed_pos_ids: List[int] = []
+    for cp in target_coupons:
+        cp.status = "REMOVED"
+        note = f"Removido do PDV Horus por {usu_tag} em {now_str}"
+        if cp.horus_cod_serie and int(cp.horus_cod_serie) in already_absent_in_horus:
+            note += " (registro já não constava no Horus)"
+        cp.error_message = note
+        if cp.source_pos_sale_id is not None:
+            removed_pos_ids.append(int(cp.source_pos_sale_id))
+
+    _recalculate_batch_after_removal(db, batch, removed_pos_ids)
+    db.commit()
+
+    return {
+        "batch_id": batch.id,
+        "batch_status": batch.status,
+        "removed_count": len(target_coupons),
+        "deleted_horus_series": deleted_in_horus,
+        "already_absent_horus_series": already_absent_in_horus,
+    }
+
+
+@router.post("/batches/{batch_id}/remove-from-pdv")
+def remove_batch_from_horus_pdv(
+    batch_id: int,
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Remove do PDV Horus todos os cupons pré-salvos de um lote, SOMENTE se NENHUM
+    cupom do lote possuir número de nota fiscal / NFC-e vinculada.
+    """
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    batch = (
+        db.query(HorusEventClosingBatch)
+        .filter(
+            HorusEventClosingBatch.id == batch_id,
+            HorusEventClosingBatch.company_id == cid,
+        )
+        .first()
+    )
+    if not batch:
+        raise HTTPException(status_code=404, detail="Lote de fechamento não encontrado.")
+
+    target_coupons = [cp for cp in (batch.coupons or []) if cp.status == "SENT"]
+    if not target_coupons:
+        raise HTTPException(status_code=400, detail="Este lote não possui cupons ativos pendentes no PDV para remoção.")
+
+    return _remove_coupons_from_horus_pdv_safe(db, cid, batch, target_coupons, current_user)
+
+
+@router.post("/coupons/{coupon_id}/remove-from-pdv")
+def remove_single_coupon_from_horus_pdv(
+    coupon_id: int,
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Remove um único cupom pré-salvo do PDV Horus, SOMENTE se ele ainda não possuir
+    número de nota fiscal / NFC-e vinculada no Horus.
+    """
+    cid = _resolve_company_id(current_user, company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    coupon = (
+        db.query(HorusEventClosingCoupon)
+        .filter(
+            HorusEventClosingCoupon.id == coupon_id,
+            HorusEventClosingCoupon.company_id == cid,
+        )
+        .first()
+    )
+    if not coupon:
+        raise HTTPException(status_code=404, detail="Cupom não encontrado.")
+    if coupon.status != "SENT":
+        raise HTTPException(status_code=400, detail=f"Cupom já está com status '{coupon.status}' e não pode ser removido novamente.")
+
+    batch = (
+        db.query(HorusEventClosingBatch)
+        .filter(
+            HorusEventClosingBatch.id == coupon.batch_id,
+            HorusEventClosingBatch.company_id == cid,
+        )
+        .first()
+    )
+    if not batch:
+        raise HTTPException(status_code=404, detail="Lote do cupom não encontrado.")
+
+    return _remove_coupons_from_horus_pdv_safe(db, cid, batch, [coupon], current_user)
+
 
 @router.get("/batches")
 def list_event_closing_batches(
@@ -3239,10 +3541,11 @@ def list_event_closing_batches(
         int(cp.horus_cod_serie)
         for b in batches
         for cp in (b.coupons or [])
-        if cp.horus_cod_serie is not None
+        if cp.horus_cod_serie is not None and cp.status == "SENT"
     ]
 
     horus_status_map: Dict[int, Dict[str, Any]] = {}
+    horus_live_ok = True
     if all_series:
         try:
             client = HorusSQLClient(db, cid)
@@ -3253,7 +3556,8 @@ def list_event_closing_batches(
                 rows = client.query(
                     f"""
                     SELECT COD_SERIE, NF_SERIE, TPO_SERIE, STA_LANCTO, NRO_COO,
-                           DAT_PROCESSO, COD_RETORNO, VLR_TOTAL_LIQUIDO
+                           DAT_PROCESSO, COD_RETORNO, COD_CHAVE, NOME_ARQUIVO_NFE,
+                           VLR_TOTAL_LIQUIDO
                     FROM NF_SERIE
                     WHERE COD_SERIE IN ({ph})
                     """,
@@ -3268,8 +3572,11 @@ def list_event_closing_batches(
                         "nro_coo": r.get("NRO_COO"),
                         "dat_processo": str(r.get("DAT_PROCESSO")) if r.get("DAT_PROCESSO") else None,
                         "cod_retorno": r.get("COD_RETORNO"),
+                        "cod_chave": r.get("COD_CHAVE"),
+                        "nome_arquivo_nfe": (r.get("NOME_ARQUIVO_NFE") or "").strip() or None,
                     }
         except Exception as e:
+            horus_live_ok = False
             log.warning("[EventClosing] Nao foi possivel consultar status ao vivo no Horus: %s", e)
 
     out = []
@@ -3278,21 +3585,42 @@ def list_event_closing_batches(
         pending_count = 0
         finalized_count = 0
         cancelled_count = 0
+        removed_count = 0
+        removable_count = 0
         for cp in (b.coupons or []):
-            hs = horus_status_map.get(int(cp.horus_cod_serie)) if cp.horus_cod_serie else None
+            hs = horus_status_map.get(int(cp.horus_cod_serie)) if (cp.horus_cod_serie and cp.status == "SENT") else None
             live_state = "FAILED"
-            if cp.status == "SENT" and hs:
-                if hs["sta_lancto"] == "C":
-                    live_state = "CANCELLED"
-                    cancelled_count += 1
-                elif hs["tpo_serie"] == "PDVFIM" and hs["sta_lancto"] == "P":
+            can_remove = False
+            remove_block_reason: Optional[str] = None
+
+            if cp.status == "REMOVED":
+                live_state = "REMOVED"
+                removed_count += 1
+            elif cp.status == "SENT" and hs:
+                fiscal_locked, lock_reason = _inspect_horus_fiscal_lock(hs)
+                if fiscal_locked:
                     live_state = "FINALIZED"
                     finalized_count += 1
+                    can_remove = False
+                    remove_block_reason = lock_reason
+                elif hs["sta_lancto"] == "C":
+                    live_state = "CANCELLED"
+                    cancelled_count += 1
+                    can_remove = False
+                    remove_block_reason = "Cupom já cancelado no Horus."
                 else:
                     live_state = "PENDING_PDV"
                     pending_count += 1
+                    can_remove = True
+                    removable_count += 1
             elif cp.status == "SENT":
                 live_state = "NOT_FOUND_HORUS"
+                # Só libera remoção se a consulta ao Horus realmente respondeu (evita remover às cegas se SQL cair)
+                if horus_live_ok:
+                    can_remove = True
+                    removable_count += 1
+                else:
+                    remove_block_reason = "Sem conexão ao vivo com o Horus para validar status fiscal."
 
             c_list.append({
                 "id": cp.id,
@@ -3309,7 +3637,11 @@ def list_event_closing_batches(
                 "error_message": cp.error_message,
                 "live_state": live_state,
                 "horus_live": hs,
+                "can_remove": can_remove,
+                "remove_block_reason": remove_block_reason,
             })
+
+        can_remove_batch = horus_live_ok and removable_count > 0 and finalized_count == 0
 
         out.append({
             "id": b.id,
@@ -3331,6 +3663,9 @@ def list_event_closing_batches(
             "pending_count": pending_count,
             "finalized_count": finalized_count,
             "cancelled_count": cancelled_count,
+            "removed_count": removed_count,
+            "removable_count": removable_count,
+            "can_remove_batch": can_remove_batch,
             "created_at": b.created_at.isoformat() if b.created_at else None,
             "coupons": c_list,
         })
