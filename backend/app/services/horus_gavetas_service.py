@@ -33,10 +33,16 @@ from app.models.seller_branch import SellerBranch
 logger = logging.getLogger("cronuz.horus_gavetas")
 
 
+def _clean_text(raw: Optional[Any], max_len: int) -> str:
+    if raw is None:
+        return ""
+    return str(raw).replace("\x00", "").strip()[:max_len]
+
+
 def normalize_isbn(raw: Optional[str]) -> str:
     if not raw:
         return ""
-    s = str(raw).strip()
+    s = str(raw).replace("\x00", "").strip()
     if s.endswith(".0"):
         s = s[:-2]
     return s.replace("-", "").replace(" ", "").strip()
@@ -46,7 +52,7 @@ def normalize_gaveta(raw: Optional[str]) -> str:
     """Regra 11: Dados enviados ao Horus ERP sempre em CAIXA ALTA e limitados a 50 chars (varchar(50))."""
     if not raw:
         return ""
-    return str(raw).strip().upper()[:50]
+    return str(raw).replace("\x00", "").strip().upper()[:50]
 
 
 def get_horus_direct_status(db: Session, company_id: int) -> Dict[str, Any]:
@@ -323,18 +329,20 @@ def fetch_horus_catalog_chunk_keyset(
     Retorna: (parsed_items, raw_row_count, new_last_cod_item).
     """
     safe_limit = max(100, min(int(batch_size), 10000))
+    # IMPORTANTE: CAST(... AS NVARCHAR(...)) força o SQL Server a enviar strings em UTF-16LE,
+    # evitando UnicodeDecodeError ('charmap' codec can't decode byte 0x81/0x8d/etc.) no pytds!
     if only_with_stock:
         sql = f"""
             SELECT TOP {safe_limit}
                 I.COD_ITEM,
-                COALESCE(
+                CAST(COALESCE(
                     NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
                     NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
-                ) AS ISBN,
-                I.NOM_ITEM AS TITULO,
-                E.NOM_EDITORA AS EDITORA,
-                G.NOM_GENERO AS CATEGORIA,
-                IL.NOM_GAVETA AS GAVETA
+                ) AS NVARCHAR(60)) AS ISBN,
+                CAST(ISNULL(I.NOM_ITEM, '') AS NVARCHAR(255)) AS TITULO,
+                CAST(ISNULL(E.NOM_EDITORA, '') AS NVARCHAR(255)) AS EDITORA,
+                CAST(ISNULL(G.NOM_GENERO, '') AS NVARCHAR(100)) AS CATEGORIA,
+                CAST(ISNULL(IL.NOM_GAVETA, '') AS NVARCHAR(50)) AS GAVETA
             FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
             INNER JOIN (
                 SELECT COD_ITEM
@@ -364,14 +372,14 @@ def fetch_horus_catalog_chunk_keyset(
         sql = f"""
             SELECT TOP {safe_limit}
                 I.COD_ITEM,
-                COALESCE(
+                CAST(COALESCE(
                     NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
                     NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
-                ) AS ISBN,
-                I.NOM_ITEM AS TITULO,
-                E.NOM_EDITORA AS EDITORA,
-                G.NOM_GENERO AS CATEGORIA,
-                IL.NOM_GAVETA AS GAVETA
+                ) AS NVARCHAR(60)) AS ISBN,
+                CAST(ISNULL(I.NOM_ITEM, '') AS NVARCHAR(255)) AS TITULO,
+                CAST(ISNULL(E.NOM_EDITORA, '') AS NVARCHAR(255)) AS EDITORA,
+                CAST(ISNULL(G.NOM_GENERO, '') AS NVARCHAR(100)) AS CATEGORIA,
+                CAST(ISNULL(IL.NOM_GAVETA, '') AS NVARCHAR(50)) AS GAVETA
             FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
             LEFT JOIN EDITORA E WITH (NOLOCK)
                 ON E.COD_EDITORA = I.COD_EDITORA
@@ -405,9 +413,9 @@ def fetch_horus_catalog_chunk_keyset(
         isbn = normalize_isbn(row.get("ISBN"))
         if not isbn:
             continue
-        title = str(row.get("TITULO") or "Sem Título").strip()[:255]
-        pub = str(row.get("EDITORA") or "").strip()[:255] or None
-        cat = str(row.get("CATEGORIA") or "").strip()[:100] or None
+        title = _clean_text(row.get("TITULO"), 255) or "Sem Título"
+        pub = _clean_text(row.get("EDITORA"), 255) or None
+        cat = _clean_text(row.get("CATEGORIA"), 100) or None
         gav = normalize_gaveta(row.get("GAVETA")) or None
         parsed.append({
             "horus_cod_item": str(ci),
@@ -478,14 +486,14 @@ def stream_horus_catalog_items(
                 sql = """
                     SELECT
                         I.COD_ITEM,
-                        COALESCE(
+                        CAST(COALESCE(
                             NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
                             NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
-                        ) AS ISBN,
-                        I.NOM_ITEM AS TITULO,
-                        E.NOM_EDITORA AS EDITORA,
-                        G.NOM_GENERO AS CATEGORIA,
-                        IL.NOM_GAVETA AS GAVETA
+                        ) AS NVARCHAR(60)) AS ISBN,
+                        CAST(ISNULL(I.NOM_ITEM, '') AS NVARCHAR(255)) AS TITULO,
+                        CAST(ISNULL(E.NOM_EDITORA, '') AS NVARCHAR(255)) AS EDITORA,
+                        CAST(ISNULL(G.NOM_GENERO, '') AS NVARCHAR(100)) AS CATEGORIA,
+                        CAST(ISNULL(IL.NOM_GAVETA, '') AS NVARCHAR(50)) AS GAVETA
                     FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
                     INNER JOIN (
                         SELECT COD_ITEM
@@ -514,14 +522,14 @@ def stream_horus_catalog_items(
                 sql = """
                     SELECT
                         I.COD_ITEM,
-                        COALESCE(
+                        CAST(COALESCE(
                             NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
                             NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
-                        ) AS ISBN,
-                        I.NOM_ITEM AS TITULO,
-                        E.NOM_EDITORA AS EDITORA,
-                        G.NOM_GENERO AS CATEGORIA,
-                        IL.NOM_GAVETA AS GAVETA
+                        ) AS NVARCHAR(60)) AS ISBN,
+                        CAST(ISNULL(I.NOM_ITEM, '') AS NVARCHAR(255)) AS TITULO,
+                        CAST(ISNULL(E.NOM_EDITORA, '') AS NVARCHAR(255)) AS EDITORA,
+                        CAST(ISNULL(G.NOM_GENERO, '') AS NVARCHAR(100)) AS CATEGORIA,
+                        CAST(ISNULL(IL.NOM_GAVETA, '') AS NVARCHAR(50)) AS GAVETA
                     FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
                     LEFT JOIN EDITORA E WITH (NOLOCK)
                         ON E.COD_EDITORA = I.COD_EDITORA
@@ -612,12 +620,12 @@ def fetch_horus_gavetas_for_local(
                 """
                 SELECT
                     IL.COD_ITEM,
-                    IL.NOM_GAVETA AS GAVETA,
-                    COALESCE(
+                    CAST(ISNULL(IL.NOM_GAVETA, '') AS NVARCHAR(50)) AS GAVETA,
+                    CAST(COALESCE(
                         NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
                         NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
-                    ) AS ISBN,
-                    I.NOM_ITEM AS TITULO,
+                    ) AS NVARCHAR(60)) AS ISBN,
+                    CAST(ISNULL(I.NOM_ITEM, '') AS NVARCHAR(255)) AS TITULO,
                     ISNULL(ST.SALDO_TOTAL, 0) AS SALDO_LOCAL
                 FROM ITENS_LOCAL IL WITH (NOLOCK)
                 INNER JOIN ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
@@ -796,9 +804,9 @@ def push_gavetas_to_horus(
                     f"""
                     SELECT
                         COD_ITEM,
-                        LTRIM(RTRIM(ISNULL(COD_BARRA_ITEM, ''))) AS B1,
-                        LTRIM(RTRIM(ISNULL(COD_ISBN_ITEM, ''))) AS B2,
-                        LTRIM(RTRIM(ISNULL(COD_BARRA_ITEM_ALT, ''))) AS B3
+                        CAST(LTRIM(RTRIM(ISNULL(COD_BARRA_ITEM, ''))) AS NVARCHAR(60)) AS B1,
+                        CAST(LTRIM(RTRIM(ISNULL(COD_ISBN_ITEM, ''))) AS NVARCHAR(60)) AS B2,
+                        CAST(LTRIM(RTRIM(ISNULL(COD_BARRA_ITEM_ALT, ''))) AS NVARCHAR(60)) AS B3
                     FROM ITENS_ESTOQUE_GERAL WITH (NOLOCK)
                     WHERE LTRIM(RTRIM(COD_BARRA_ITEM)) IN ({ph})
                        OR LTRIM(RTRIM(COD_ISBN_ITEM)) IN ({ph})

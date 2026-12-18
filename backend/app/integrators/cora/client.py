@@ -261,7 +261,7 @@ class CoraClient:
         except requests.RequestException as e:
             raise CoraAPIError(f"Falha de comunicação com o Cora ({method} {path}): {e}", is_outage=True)
 
-        if resp.status_code == 401:
+        if resp.status_code >= 400:
             raw_body = resp.text or ""
             if _is_gateway_introspect_outage(raw_body):
                 # Erro interno no servidor de autenticação do Banco Cora (Keycloak/RESTEasy):
@@ -273,6 +273,8 @@ class CoraClient:
                     payload=raw_body[:2000],
                     is_outage=True,
                 )
+
+        if resp.status_code == 401:
             if _retry:
                 # Token expirado/revogado: renova uma única vez
                 self.invalidate_token()
