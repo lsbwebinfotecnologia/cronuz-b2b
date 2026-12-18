@@ -1,6 +1,9 @@
+import logging
+import re
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from typing import List
+from typing import Any, Dict, List, Optional
 
 from app.db.session import get_db
 from app.models.user import User
@@ -13,6 +16,459 @@ from pydantic import BaseModel
 from app.models.company_settings import CompanySettings
 from app.models.order import Order, OrderItem
 from app.core import security
+
+log = logging.getLogger(__name__)
+BRT_TZ = timezone(timedelta(hours=-3))
+
+
+def _parse_horus_datetime_brt(raw: Any) -> Optional[datetime]:
+    """
+    Converte datas/horários retornados pelo Horus (ISO com/sem Z ou dd/mm/yyyy HH:MM:SS)
+    para datetime timezone-aware no Horário Oficial de Brasília (UTC-3).
+    Observação: o TServerB2B do Horus costuma serializar o horário local do SQL Server
+    com sufixo 'Z' (ex.: '2026-12-17T08:52:52.680Z' para 08:52 BRT), portanto preserva-se
+    a hora de parede em BRT_TZ.
+    """
+    if not raw:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+
+    # 1. Formato brasileiro: DD/MM/YYYY HH:MM:SS ou DD/MM/YYYY
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"):
+        try:
+            dt = datetime.strptime(txt, fmt)
+            return dt.replace(tzinfo=BRT_TZ)
+        except ValueError:
+            pass
+
+    # 2. Formato ISO: YYYY-MM-DDTHH:MM:SS(.fff)Z ou YYYY-MM-DD HH:MM:SS
+    iso_clean = re.sub(r"Z$", "", txt)
+    iso_clean = re.sub(r"[+-]\d{2}:\d{2}$", "", iso_clean)
+    iso_clean = iso_clean.replace("T", " ")
+    if "." in iso_clean:
+        iso_clean = iso_clean.split(".", 1)[0]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(iso_clean.strip(), fmt)
+            return dt.replace(tzinfo=BRT_TZ)
+        except ValueError:
+            pass
+
+    return None
+
+
+def _is_horus_order_same_recent_attempt(
+    horus_order: Optional[Dict[str, Any]],
+    cart: Any,
+    now_brt: Optional[datetime] = None,
+    max_age_days: int = 7,
+) -> tuple[bool, Optional[datetime]]:
+    """
+    Avalia por dia/horário (e assinatura OBS_PEDIDO) se o pedido já existente no Horus
+    corresponde de fato a uma tentativa recente deste mesmo carrinho, evitando confundir
+    com pedidos antigos históricos que por acaso tinham o mesmo número.
+    """
+    if not isinstance(horus_order, dict) or not horus_order.get("COD_PED_VENDA"):
+        return False, None
+
+    now = now_brt or datetime.now(BRT_TZ)
+    nf_dict = horus_order.get("NOTA_FISCAL") if isinstance(horus_order.get("NOTA_FISCAL"), dict) else {}
+    h_dt = (
+        _parse_horus_datetime_brt(horus_order.get("DAT_PEDIDO"))
+        or _parse_horus_datetime_brt(horus_order.get("DAT_ENVIO"))
+        or _parse_horus_datetime_brt(nf_dict.get("DAT_EMISSAO_NF"))
+    )
+
+    cart_created = getattr(cart, "created_at", None)
+    cart_created_brt: Optional[datetime] = None
+    if isinstance(cart_created, datetime):
+        cart_created_brt = cart_created.astimezone(BRT_TZ) if cart_created.tzinfo else cart_created.replace(tzinfo=BRT_TZ)
+
+    obs_upper = str(horus_order.get("OBS_PEDIDO") or "").upper()
+    cart_id = getattr(cart, "id", None)
+    matches_b2b_obs = bool(cart_id is not None and f"B2B PEDIDO {cart_id}" in obs_upper)
+
+    if h_dt is not None:
+        # 1. Pedido muito antigo (mais de max_age_days dias): NÃO é tentativa recente do carrinho atual
+        if (now - h_dt) > timedelta(days=max_age_days):
+            return False, h_dt
+        # 2. Pedido criado ANTES de o cliente abrir este carrinho (com folga de 2h de relógio/fuso):
+        #    é um pedido anterior já encerrado, não uma duplicação deste carrinho
+        if cart_created_brt is not None and h_dt < (cart_created_brt - timedelta(hours=2)):
+            return False, h_dt
+        return True, h_dt
+
+    # Fallback se o Horus não devolveu data: só considera recente se a assinatura bater e o carrinho for recente
+    if matches_b2b_obs:
+        if cart_created_brt is None or (now - cart_created_brt) <= timedelta(days=max_age_days):
+            return True, None
+    return False, None
+
+
+def _horus_status_label_pt(status_code: str) -> str:
+    mapping = {
+        "NOV": "Em processamento",
+        "LAP": "Em aprovação",
+        "LEX": "Em separação",
+        "IMP": "Em separação",
+        "CON": "Em conferência",
+        "LFT": "Pronto para faturamento",
+        "FAT": "Faturado",
+        "CAN": "Cancelado",
+    }
+    return mapping.get((status_code or "").strip().upper(), "Em andamento")
+
+
+def _extract_existing_horus_item_quantities(
+    horus_order: Optional[Dict[str, Any]],
+    horus_items: Optional[List[Dict[str, Any]]] = None,
+) -> tuple[bool, Dict[str, int], Dict[str, int]]:
+    """
+    Extrai os itens já gravados/faturados no pedido existente do Horus:
+      1. Prioriza `horus_items` (retorno de `Busca_ItensPedidosVenda`, quando disponível).
+      2. Fallback automático para `horus_order['NOTA_FISCAL']['ITENS']` (garante leitura exata
+         em pedidos `FAT` mesmo quando `Busca_ItensPedidosVenda` falha por bug interno do Horus).
+    Retorna `(items_verified, qty_by_cod_item, qty_by_isbn)`.
+    """
+    qty_by_cod: Dict[str, int] = {}
+    qty_by_isbn: Dict[str, int] = {}
+
+    if isinstance(horus_items, list) and len(horus_items) > 0:
+        valid_rows = [r for r in horus_items if isinstance(r, dict) and not r.get("Falha")]
+        if valid_rows:
+            for hi in valid_rows:
+                h_cod = str(hi.get("COD_ITEM") or "").strip()
+                h_isbn = _normalize_isbn_key(
+                    hi.get("COD_BARRA_ITEM") or hi.get("COD_BARRA_ITEM_ALT") or hi.get("COD_ISBN_ITEM") or hi.get("BARRAS_ISBN")
+                )
+                raw_q = hi.get("QTD_PEDIDA") if hi.get("QTD_PEDIDA") is not None else hi.get("QT_PEDIDA", 0)
+                try:
+                    h_qty = int(float(str(raw_q).replace(",", ".")))
+                except (ValueError, TypeError):
+                    h_qty = 0
+                if h_qty <= 0:
+                    continue
+                if h_cod:
+                    qty_by_cod[h_cod] = qty_by_cod.get(h_cod, 0) + h_qty
+                if h_isbn:
+                    qty_by_isbn[h_isbn] = qty_by_isbn.get(h_isbn, 0) + h_qty
+            return True, qty_by_cod, qty_by_isbn
+
+    nf = (horus_order or {}).get("NOTA_FISCAL")
+    if isinstance(nf, dict) and isinstance(nf.get("ITENS"), list) and len(nf["ITENS"]) > 0:
+        for ni in nf["ITENS"]:
+            if not isinstance(ni, dict):
+                continue
+            h_cod = str(ni.get("COD_ITEM") or "").strip()
+            h_isbn = _normalize_isbn_key(
+                ni.get("COD_BARRA_ITEM") or ni.get("BARRAS_ISBN") or ni.get("COD_ISBN_ITEM")
+            )
+            raw_q = ni.get("QTD_ITENS") if ni.get("QTD_ITENS") is not None else ni.get("QTD_ATENDIDA", 0)
+            try:
+                h_qty = int(float(str(raw_q).replace(",", ".")))
+            except (ValueError, TypeError):
+                h_qty = 0
+            if h_qty <= 0:
+                continue
+            if h_cod:
+                qty_by_cod[h_cod] = qty_by_cod.get(h_cod, 0) + h_qty
+            if h_isbn:
+                qty_by_isbn[h_isbn] = qty_by_isbn.get(h_isbn, 0) + h_qty
+        if qty_by_cod or qty_by_isbn:
+            return True, qty_by_cod, qty_by_isbn
+
+    return False, {}, {}
+
+
+def _compute_complementary_split(
+    cart_items: List[Any],
+    qty_by_cod: Dict[str, int],
+    qty_by_isbn: Dict[str, int],
+    best_by_isbn: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Compara os itens do carrinho atual com os itens já enviados/faturados no 1º pedido,
+    separando rigorosamente:
+      - `already_sent`: itens que já foram no primeiro pedido (total ou parcialmente)
+      - `complementary`: ESTRITAMENTE o que NÃO foi no primeiro pedido (`qtd_carrinho - qtd_ja_enviada`)
+    """
+    already_sent: List[Dict[str, Any]] = []
+    complementary: List[Dict[str, Any]] = []
+    best_map = best_by_isbn or {}
+
+    for item in cart_items:
+        isbn_key = _normalize_isbn_key(getattr(item, "ean_isbn", None) or getattr(item, "sku", None))
+        best_node = best_map.get(isbn_key)
+        cand_cods = []
+        if best_node and best_node.get("cod_item"):
+            cand_cods.append(str(best_node["cod_item"]).strip())
+        if getattr(item, "sku", None):
+            sku_s = str(item.sku).strip()
+            if sku_s not in cand_cods:
+                cand_cods.append(sku_s)
+        if getattr(item, "product_id", None):
+            pid_s = str(item.product_id).strip()
+            if pid_s not in cand_cods:
+                cand_cods.append(pid_s)
+
+        sent_qty = 0
+        for c_code in cand_cods:
+            if c_code in qty_by_cod:
+                sent_qty = qty_by_cod[c_code]
+                break
+        if sent_qty == 0 and isbn_key and isbn_key in qty_by_isbn:
+            sent_qty = qty_by_isbn[isbn_key]
+
+        cart_qty = int(getattr(item, "quantity", 0) or 0)
+        unit_price = float(getattr(item, "unit_price", 0.0) or 0.0)
+        remaining_qty = max(0, cart_qty - sent_qty)
+
+        if sent_qty > 0:
+            already_sent.append({
+                "name": getattr(item, "name", "") or "",
+                "isbn": isbn_key,
+                "sku": cand_cods[0] if cand_cods else "",
+                "qty_in_cart": cart_qty,
+                "qty_already_sent": sent_qty,
+                "qty_remaining": remaining_qty,
+            })
+
+        if remaining_qty > 0:
+            complementary.append({
+                "item": item,
+                "name": getattr(item, "name", "") or "",
+                "isbn": isbn_key,
+                "sku": cand_cods[0] if cand_cods else (getattr(item, "sku", "") or ""),
+                "qty_complementary": remaining_qty,
+                "unit_price": unit_price,
+                "total_price": round(remaining_qty * unit_price, 2),
+            })
+
+    return already_sent, complementary
+
+
+def _normalize_isbn_key(val: Any) -> str:
+    """Normaliza ISBN/EAN para chave de comparação sem espaços e em caixa alta."""
+    if val is None:
+        return ""
+    return str(val).strip().upper()
+
+
+def _parse_horus_stock_qty(val: Any) -> float:
+    """Converte SALDO_DISPONIVEL do Horus (int, float ou string pt-BR) com segurança."""
+    if val is None:
+        return 0.0
+    try:
+        return float(str(val).strip().replace(",", "."))
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _horus_candidate_score(prod: Dict[str, Any], preferred_sku: Optional[str] = None) -> tuple:
+    """
+    Critério determinístico para desempatar ISBN duplicado no Horus ERP:
+      1. Maior SALDO_DISPONIVEL (prioridade máxima — nunca derrubar venda por cadastro duplicado zerado)
+      2. Situação comercial vendável (não ES/FC/FE)
+      3. Possui preço > 0 (VLR_LIQ_CLI ou VLR_CAPA)
+      4. Correspondência com o COD_ITEM/SKU já presente no carrinho
+    """
+    from app.core.utils import parse_horus_price
+
+    saldo = _parse_horus_stock_qty(prod.get("SALDO_DISPONIVEL", 0))
+    situacao = str(
+        prod.get("SITUACAO_ITEM") or prod.get("STA_ITEM") or prod.get("COD_SITUACAO") or ""
+    ).strip().upper()
+    is_sellable_status = 0 if situacao in ("ES", "FC", "FE") else 1
+
+    vlr_liq = parse_horus_price(prod.get("VLR_LIQ_CLI", prod.get("VLR_LIQ_DESCONTO_PDV", "0")))
+    vlr_capa = parse_horus_price(prod.get("VLR_CAPA", "0"))
+    has_price = 1 if (vlr_liq > 0 or vlr_capa > 0) else 0
+
+    cod_item = str(prod.get("COD_ITEM") or "").strip()
+    matches_preferred = 1 if (preferred_sku and cod_item and cod_item == str(preferred_sku).strip()) else 0
+
+    return (saldo, is_sellable_status, has_price, matches_preferred)
+
+
+def _pick_best_horus_items_by_isbn(
+    stock_data: Any,
+    preferred_skus: Optional[Dict[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Resolve ISBNs duplicados no retorno do Horus (`Busca_AcervoB2B`), selecionando
+    SEMPRE o cadastro (COD_ITEM) de maior SALDO_DISPONIVEL para cada ISBN.
+    """
+    best_by_isbn: Dict[str, Dict[str, Any]] = {}
+    if not stock_data or not isinstance(stock_data, list):
+        return best_by_isbn
+
+    pref_map = preferred_skus or {}
+    for prod in stock_data:
+        if not isinstance(prod, dict) or prod.get("Falha"):
+            continue
+        raw_isbn = prod.get("COD_BARRA_ITEM") or prod.get("BARRAS_ISBN") or prod.get("ISBN")
+        isbn_key = _normalize_isbn_key(raw_isbn)
+        if not isbn_key:
+            continue
+
+        saldo = _parse_horus_stock_qty(prod.get("SALDO_DISPONIVEL", 0))
+        situacao = str(
+            prod.get("SITUACAO_ITEM") or prod.get("STA_ITEM") or prod.get("COD_SITUACAO") or ""
+        ).strip().upper()
+        cod_item = str(prod.get("COD_ITEM") or "").strip()
+        score = _horus_candidate_score(prod, preferred_sku=pref_map.get(isbn_key))
+
+        current = best_by_isbn.get(isbn_key)
+        if current is None:
+            best_by_isbn[isbn_key] = {
+                "isbn": isbn_key,
+                "cod_item": cod_item,
+                "saldo": saldo,
+                "situacao": situacao,
+                "score": score,
+                "duplicate_count": 1,
+                "raw": prod,
+            }
+        else:
+            dup_count = current["duplicate_count"] + 1
+            if score > current["score"]:
+                best_by_isbn[isbn_key] = {
+                    "isbn": isbn_key,
+                    "cod_item": cod_item,
+                    "saldo": saldo,
+                    "situacao": situacao,
+                    "score": score,
+                    "duplicate_count": dup_count,
+                    "raw": prod,
+                }
+            else:
+                current["duplicate_count"] = dup_count
+
+    return best_by_isbn
+
+
+def _dedupe_horus_products_by_isbn(horus_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Deduplica resultados de pesquisa/vitrine do Horus quando o mesmo ISBN possui
+    múltiplos COD_ITEM, preservando a ordem relativa e mantendo o de maior saldo.
+    """
+    if not horus_items:
+        return []
+    best_map = _pick_best_horus_items_by_isbn(horus_items)
+    seen_isbns: set[str] = set()
+    deduped: List[Dict[str, Any]] = []
+    for item in horus_items:
+        if not isinstance(item, dict) or item.get("Falha"):
+            continue
+        isbn_key = _normalize_isbn_key(
+            item.get("COD_BARRA_ITEM") or item.get("BARRAS_ISBN") or item.get("ISBN")
+        )
+        if not isbn_key:
+            deduped.append(item)
+            continue
+        if isbn_key in seen_isbns:
+            continue
+        seen_isbns.add(isbn_key)
+        winner = best_map.get(isbn_key)
+        deduped.append(winner["raw"] if winner else item)
+    return deduped
+
+
+def _is_horus_duplicate_origin_error(msg: Any) -> bool:
+    txt = str(msg or "").upper()
+    return (
+        ("COD_PEDIDO_ORIGEM" in txt and ("DUPLIC" in txt or "EXISTE" in txt or "PERMITIDO" in txt))
+        or "NAO E PERMITIDO DUPLICAR COD_PEDIDO_ORIGEM" in txt
+        or "NÃO É PERMITIDO DUPLICAR COD_PEDIDO_ORIGEM" in txt
+        or "PEDIDO ORIGEM JA EXISTE" in txt
+        or "PEDIDO ORIGEM JÁ EXISTE" in txt
+    )
+
+
+def _is_horus_duplicate_isbn_error(msg: Any) -> bool:
+    txt = str(msg or "").upper()
+    return any(
+        needle in txt
+        for needle in (
+            "MORE THAN 1 VALUE",
+            "MAIS DE UM",
+            "DUPLIC",
+            "SUBQUERY",
+            "AMBIGU",
+            "VARIOS ITENS",
+            "VÁRIOS ITENS",
+            "BARRAS_ISBN",
+        )
+    )
+
+
+def _is_horus_item_already_in_order_error(msg: Any) -> bool:
+    txt = str(msg or "").upper()
+    return any(
+        needle in txt
+        for needle in (
+            "JA CADASTRADO NO PEDIDO",
+            "JÁ CADASTRADO NO PEDIDO",
+            "ITEM JA EXISTE",
+            "ITEM JÁ EXISTE",
+            "JA EXISTE NO PEDIDO",
+            "JÁ EXISTE NO PEDIDO",
+            "PRIMARY KEY",
+            "CHAVE PRIMARIA",
+            "CHAVE PRIMÁRIA",
+            "PK_ITENS_PEDIDO",
+            "DUPLICATE KEY",
+        )
+    )
+
+
+def _extract_horus_response_message(res: Any) -> tuple[bool, str]:
+    """
+    Analisa resposta do Horus (lista de dicts ou dict) e retorna (is_success, message).
+    """
+    if not res:
+        return True, ""
+    if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+        first = res[0]
+        msg = str(first.get("Mensagem") or first.get("MENSAGEM") or first.get("error") or "").strip()
+        if first.get("Falha"):
+            return False, msg or "Falha retornada pelo ERP."
+        if msg and msg.upper() != "REGISTRO ENVIADO COM SUCESSO!":
+            return False, msg
+        return True, msg
+    if isinstance(res, dict):
+        msg = str(res.get("Mensagem") or res.get("MENSAGEM") or res.get("error") or "").strip()
+        if res.get("Falha") or res.get("error"):
+            return False, msg or "Falha retornada pelo ERP."
+    return True, ""
+
+
+def _format_clean_checkout_error(raw_msg: Any) -> str:
+    """
+    Regra 12 (AGENTS.md): remove URLs internas, stacktraces FireDAC/SQL Server e
+    jargões técnicos da mensagem exibida ao comprador final no checkout.
+    """
+    txt = str(raw_msg or "").strip()
+    if not txt:
+        return "Não foi possível concluir o envio do seu pedido neste momento. Tente novamente em instantes."
+    upper = txt.upper()
+    if _is_horus_duplicate_origin_error(txt):
+        return (
+            "Este número de referência de pedido já foi utilizado em um pedido anterior. "
+            "Informe outro número em 'Meu Pedido' ou deixe o campo em branco e tente novamente."
+        )
+    if "TIMEOUT" in upper or "TIMED OUT" in upper or "CONNECTERROR" in upper or "CONNECTION REFUSED" in upper:
+        return "O sistema de faturamento demorou para responder. Aguarde alguns segundos e clique em finalizar novamente."
+    # Remove URLs internas e prefixos técnicos FireDAC/ODBC
+    cleaned = re.sub(r"https?://\S+", "", txt)
+    cleaned = re.sub(r"\[FireDAC\].*?\[SQL Server\]", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"Hórus HTTP \d+\s*em\s*\[\s*\]\s*:?", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" :;-")
+    if not cleaned or len(cleaned) > 220 or "{" in cleaned:
+        return "Não foi possível validar todos os itens do seu pedido neste momento. Tente novamente ou contate o atendimento."
+    return cleaned
 
 class PasswordUpdate(BaseModel):
     current_password: str
@@ -478,6 +934,8 @@ async def _fetch_from_horus_storefront(
             return []
             
         horus_items = horus_response if isinstance(horus_response, list) else []
+        # Deduplica ISBNs repetidos no Horus preservando sempre o registro de MAIOR saldo disponível
+        horus_items = _dedupe_horus_products_by_isbn(horus_items)
         
         mapped_items = []
         allow_backorder = settings.allow_backorder if settings else False
@@ -842,21 +1300,15 @@ async def validate_cart_stock(
                 isbns=isbns_to_check
             )
             
-            stock_map = {}
-            if stock_data and isinstance(stock_data, list):
-                for prod in stock_data:
-                    isbn = prod.get("COD_BARRA_ITEM") or prod.get("BARRAS_ISBN") or prod.get("ISBN")
-                    if isbn:
-                        try:
-                            s = float(prod.get("SALDO_DISPONIVEL", 0))
-                        except (ValueError, TypeError):
-                            s = 0.0
-                        
-                        situacao = prod.get("SITUACAO_ITEM", "")
-                        stock_map[isbn] = {"saldo": s, "situacao": situacao}
+            preferred_skus = {
+                _normalize_isbn_key(it.ean_isbn or it.sku): str(it.sku or "").strip()
+                for it in cart.items
+                if (it.ean_isbn or it.sku)
+            }
+            best_by_isbn = _pick_best_horus_items_by_isbn(stock_data, preferred_skus=preferred_skus)
 
             for item in cart.items:
-                key = item.ean_isbn or item.sku
+                key = _normalize_isbn_key(item.ean_isbn or item.sku)
                 local_prod = None
                 if item.product_id:
                     local_prod = db.query(Product).filter(Product.id == item.product_id).first()
@@ -864,9 +1316,13 @@ async def validate_cart_stock(
                 is_oop = local_prod.is_out_of_print if local_prod else False
                 is_pre = local_prod.is_pre_sale if local_prod else False
 
-                horus_node = stock_map.get(key, {"saldo": 0, "situacao": ""})
+                horus_node = best_by_isbn.get(key) or {"saldo": 0.0, "situacao": ""}
                 available = int(horus_node["saldo"])
                 situacao = horus_node["situacao"]
+                if situacao in ("ES", "FC", "FE"):
+                    is_oop = True
+                elif situacao == "IP":
+                    is_pre = True
                 
                 requested = item.quantity
                 allowed = True
@@ -964,50 +1420,82 @@ async def checkout_cart(
             raise HTTPException(status_code=400, detail="Cliente não sincronizado com o Horus.")
             
         horus_client = HorusOrders(db, current_user.company_id)
-        
-        # 0. Validate Stock Before Checkout
+
+        # 0.0 Consolida eventuais linhas duplicadas de mesmo ISBN dentro do próprio carrinho
+        seen_cart_items: Dict[str, OrderItem] = {}
+        duplicate_cart_rows: List[OrderItem] = []
+        for c_item in list(cart.items):
+            c_key = _normalize_isbn_key(c_item.ean_isbn or c_item.sku)
+            if not c_key:
+                continue
+            if c_key in seen_cart_items:
+                primary = seen_cart_items[c_key]
+                primary.quantity = int(primary.quantity or 0) + int(c_item.quantity or 0)
+                primary.quantity_requested = primary.quantity
+                primary.total_price = primary.quantity * (primary.unit_price or 0.0)
+                duplicate_cart_rows.append(c_item)
+            else:
+                seen_cart_items[c_key] = c_item
+        if duplicate_cart_rows:
+            for dup_row in duplicate_cart_rows:
+                db.delete(dup_row)
+            db.commit()
+            db.refresh(cart)
+
+        # 0. Validate Stock Before Checkout (resolvendo ISBN duplicado pelo item de MAIOR SALDO)
         from app.integrators.horus_products import HorusProducts
         horus_products_client = HorusProducts(db, current_user.company_id)
+        best_by_isbn: Dict[str, Dict[str, Any]] = {}
         
         try:
             isbns_to_check = [{"BARRAS_ISBN": item.ean_isbn or item.sku} for item in cart.items]
             if isbns_to_check:
-                print(f"DEBUG CHECKOUT: isbns_to_check = {isbns_to_check}")
+                log.info(f"[StorefrontCheckout] Pedido #{cart.id}: validando {len(isbns_to_check)} ISBN(s) no Horus")
                 stock_data = await horus_products_client.busca_acervo_b2b(
                     id_doc=company.document,
                     id_guid=customer.id_guid,
                     isbns=isbns_to_check
                 )
-                print(f"DEBUG CHECKOUT: stock_data = {stock_data}")
                 
                 if stock_data and isinstance(stock_data, list):
-                    # mapping isbn to stock
-                    stock_map = {}
-                    for prod in stock_data:
-                        isbn = prod.get("COD_BARRA_ITEM") or prod.get("BARRAS_ISBN") or prod.get("ISBN")
-                        saldo_raw = prod.get("SALDO_DISPONIVEL", 0)
-                        if isbn:
-                            try:
-                                stock_map[isbn] = float(saldo_raw)
-                            except (ValueError, TypeError):
-                                stock_map[isbn] = 0.0
+                    preferred_skus = {
+                        _normalize_isbn_key(it.ean_isbn or it.sku): str(it.sku or "").strip()
+                        for it in cart.items
+                        if (it.ean_isbn or it.sku)
+                    }
+                    best_by_isbn = _pick_best_horus_items_by_isbn(stock_data, preferred_skus=preferred_skus)
 
-                    # Validate cart requirements and auto-adjust
+                    for isbn_k, info in best_by_isbn.items():
+                        if info.get("duplicate_count", 1) > 1:
+                            log.info(
+                                f"[StorefrontCheckout] Pedido #{cart.id}: ISBN duplicado {isbn_k} "
+                                f"({info['duplicate_count']} cadastros no Horus) -> selecionado COD_ITEM={info['cod_item']} "
+                                f"com maior saldo={info['saldo']}"
+                            )
+
+                    # Validate cart requirements and auto-adjust respecting company business rules
                     allow_backorder = settings.allow_backorder if settings else False
                     max_backorder_qty = settings.max_backorder_qty if settings else 0
                     
                     items_to_remove = []
                     for item in cart.items:
-                        key = item.ean_isbn or item.sku
+                        key = _normalize_isbn_key(item.ean_isbn or item.sku)
                         local_prod = None
                         if item.product_id:
                             from app.models.product import Product
                             local_prod = db.query(Product).filter(Product.id == item.product_id).first()
                         
-                        is_oop = local_prod.is_out_of_print if local_prod else False
-                        is_pre = local_prod.is_pre_sale if local_prod else False
-                        
-                        available = stock_map.get(key, 0.0)
+                        best_node = best_by_isbn.get(key)
+                        available = float(best_node["saldo"]) if best_node else 0.0
+                        situacao = str(best_node.get("situacao") or "").upper() if best_node else ""
+
+                        # Atualiza o SKU para o COD_ITEM vencedor (maior saldo) quando houver duplicidade no Horus
+                        if best_node and best_node.get("cod_item"):
+                            if best_node.get("duplicate_count", 1) > 1 or not item.sku:
+                                item.sku = best_node["cod_item"]
+
+                        is_oop = (local_prod.is_out_of_print if local_prod else False) or (situacao in ("ES", "FC", "FE"))
+                        is_pre = (local_prod.is_pre_sale if local_prod else False) or (situacao == "IP")
                         
                         # Determine if adjustment is needed based on available
                         allowed = True
@@ -1048,87 +1536,585 @@ async def checkout_cart(
                     # Recalculate totals after adjustments
                     subtotal = sum(i.total_price for i in cart.items)
                     cart.subtotal = subtotal
-                    cart.total = subtotal - cart.discount
+                    cart.total = subtotal - (cart.discount or 0.0)
                     db.commit()
                     db.refresh(cart)
                     
                     if not cart.items:
-                        await horus_products_client.close()
                         raise HTTPException(status_code=400, detail="Todos os itens do seu carrinho estavam sem estoque e não permitiam encomenda. O pedido foi esvaziado automaticamente.")
         except HTTPException:
             raise
         except Exception as e:
-            print(f"Error validating stock: {e}")
+            log.warning(f"[StorefrontCheckout] Aviso ao validar estoque no Horus para pedido #{cart.id}: {e}")
         finally:
             await horus_products_client.close()
         
         try:
-            # 1. Start Order
+            # 1. Start or Recover Order in Horus (Idempotência + Recuperação de COD_PEDIDO_ORIGEM existente)
             cart.type_order = payload.type_order
-            if payload.customer_order_ref:
-                cart.customer_order_ref = payload.customer_order_ref
+            user_provided_ref = bool(payload.customer_order_ref and payload.customer_order_ref.strip())
+            if user_provided_ref:
+                cart.customer_order_ref = payload.customer_order_ref.strip().upper()
             
-            origem = cart.customer_order_ref if cart.customer_order_ref else cart.id
-            obs_text = f"B2B PEDIDO {cart.id} - Meu Pedido: {cart.customer_order_ref}" if cart.customer_order_ref else f"B2B PEDIDO {cart.id}"
+            origem: Any = cart.customer_order_ref if cart.customer_order_ref else cart.id
+            obs_text = (
+                f"B2B PEDIDO {cart.id} - MEU PEDIDO: {cart.customer_order_ref}"
+                if cart.customer_order_ref
+                else f"B2B PEDIDO {cart.id}"
+            )
 
-            # ── GUARDA DE IDEMPOTÊNCIA ──────────────────────────────────────
-            # Se o pedido já possui horus_pedido_venda, foi enviado com sucesso
-            # em uma tentativa anterior. Não enviar novamente ao Horus para
-            # evitar duplicidade. Apenas sincronizar status/itens.
-            if cart.horus_pedido_venda:
-                print(f"INFO CHECKOUT: Pedido {cart.id} já possui horus_pedido_venda={cart.horus_pedido_venda}. Pulando InsPedidoVenda.")
-                horus_ped_venda = cart.horus_pedido_venda
-                order_res = {"error": False, "COD_PED_VENDA": horus_ped_venda}
+            horus_ped_venda: Optional[str] = str(cart.horus_pedido_venda).strip() if cart.horus_pedido_venda else None
+            existing_horus_order: Optional[Dict[str, Any]] = None
+            reconciling_existing_order = False
+            editable_statuses = {"", "NOV", "LAP"}
+
+            if horus_ped_venda:
+                log.info(
+                    f"[StorefrontCheckout] Pedido #{cart.id} já possui horus_pedido_venda={horus_ped_venda}. "
+                    f"Verificando status no Horus para reconciliar itens faltantes."
+                )
+                try:
+                    found = await horus_client.get_order(
+                        id_doc=customer.document,
+                        id_guid=customer.id_guid,
+                        cnpj_destino=company.document,
+                        cod_pedido_origem=origem,
+                        cod_ped_venda=horus_ped_venda,
+                    )
+                    if isinstance(found, dict) and found.get("COD_PED_VENDA"):
+                        existing_horus_order = found
+                        reconciling_existing_order = True
+                except Exception as e_chk:
+                    log.warning(f"[StorefrontCheckout] Erro ao consultar pedido existente #{horus_ped_venda}: {e_chk}")
+                    reconciling_existing_order = True
             else:
-                order_res = await horus_client.send_order(
-                    id_doc=customer.document,
-                    id_guid=customer.id_guid,
-                    cnpj_destino=company.document,
-                    cod_pedido_origem=origem,
-                    type_order=cart.type_order,
-                    obs=obs_text
+                duplicate_origin_detected = False
+                send_err_msg = ""
+                try:
+                    order_res = await horus_client.send_order(
+                        id_doc=customer.document,
+                        id_guid=customer.id_guid,
+                        cnpj_destino=company.document,
+                        cod_pedido_origem=origem,
+                        type_order=cart.type_order,
+                        obs=obs_text,
+                    )
+                    if order_res.get("error"):
+                        send_err_msg = str(order_res.get("msg") or "")
+                        if _is_horus_duplicate_origin_error(send_err_msg):
+                            duplicate_origin_detected = True
+                        else:
+                            log.error(f"[StorefrontCheckout] InsPedidoVenda erro pedido #{cart.id}: {send_err_msg}")
+                            raise HTTPException(status_code=400, detail=_format_clean_checkout_error(send_err_msg))
+                    else:
+                        raw_cod = order_res.get("COD_PED_VENDA")
+                        horus_ped_venda = str(raw_cod).strip() if raw_cod else None
+                        # CHECKPOINT IMEDIATO: grava horus_pedido_venda antes de enviar itens!
+                        if horus_ped_venda:
+                            cart.horus_pedido_venda = horus_ped_venda
+                            db.commit()
+                except HTTPException:
+                    raise
+                except Exception as e_send:
+                    send_err_msg = str(e_send)
+                    if _is_horus_duplicate_origin_error(send_err_msg):
+                        duplicate_origin_detected = True
+                    else:
+                        raise
+
+                # Recuperação automática quando COD_PEDIDO_ORIGEM já existe no Horus
+                if duplicate_origin_detected:
+                    log.warning(
+                        f"[StorefrontCheckout] Pedido #{cart.id}: COD_PEDIDO_ORIGEM={origem} já existe no Horus. "
+                        f"Buscando pedido existente para sincronizar itens faltantes."
+                    )
+                    found = await horus_client.get_order(
+                        id_doc=customer.document,
+                        id_guid=customer.id_guid,
+                        cnpj_destino=company.document,
+                        cod_pedido_origem=origem,
+                    )
+                    found_status = ""
+                    if isinstance(found, dict) and found.get("COD_PED_VENDA"):
+                        found_status = str(found.get("STATUS_PEDIDO_VENDA") or "").strip().upper()
+
+                    if isinstance(found, dict) and found.get("COD_PED_VENDA") and found_status in editable_statuses:
+                        # Pedido ainda em aberto (NOV/LAP): adota o pedido existente e atualiza itens faltantes!
+                        existing_horus_order = found
+                        horus_ped_venda = str(found["COD_PED_VENDA"]).strip()
+                        cart.horus_pedido_venda = horus_ped_venda
+                        db.commit()
+                        reconciling_existing_order = True
+                        log.info(
+                            f"[StorefrontCheckout] Pedido #{cart.id} vinculado ao pedido aberto existente "
+                            f"COD_PED_VENDA={horus_ped_venda} (status={found_status or 'NOV'}). Sincronizando itens."
+                        )
+                    else:
+                        # Pedido encontrado no Horus já está encerrado/em andamento (FAT/LEX/IMP/CON/LFT/CAN).
+                        # Avalia DIA E HORÁRIO para distinguir tentativa recente deste carrinho vs pedido antigo!
+                        is_same_recent, h_order_dt = _is_horus_order_same_recent_attempt(found, cart)
+                        found_cod_ped = str(found.get("COD_PED_VENDA")).strip() if isinstance(found, dict) and found.get("COD_PED_VENDA") else ""
+                        nf_info = found.get("NOTA_FISCAL") if isinstance(found, dict) and isinstance(found.get("NOTA_FISCAL"), dict) else {}
+                        nf_number = str(nf_info.get("NRO_NOTA_FISCAL") or "").strip() or None
+                        date_br_str = h_order_dt.strftime("%d/%m/%Y às %H:%M") if h_order_dt else None
+
+                        if is_same_recent and found_status in ("FAT", "LEX", "IMP", "CON", "LFT"):
+                            # É o MESMO pedido recente que já entrou em faturamento/separação no Horus!
+                            # NUNCA alterar o pedido faturado nem duplicar itens que já foram no 1º pedido!
+                            horus_items_for_diff: Optional[List[Dict[str, Any]]] = None
+                            if found_cod_ped:
+                                try:
+                                    hi_res = await horus_client.get_order_items(found_cod_ped)
+                                    if isinstance(hi_res, list) and len(hi_res) > 0 and isinstance(hi_res[0], dict) and not hi_res[0].get("Falha"):
+                                        horus_items_for_diff = hi_res
+                                except Exception as e_diff_hi:
+                                    log.warning(
+                                        f"[StorefrontCheckout] Busca_ItensPedidosVenda indisponível p/ #{found_cod_ped} "
+                                        f"(usando fallback NOTA_FISCAL.ITENS se disponível): {e_diff_hi}"
+                                    )
+
+                            items_verified, qty_by_cod, qty_by_isbn = _extract_existing_horus_item_quantities(
+                                found, horus_items_for_diff
+                            )
+
+                            status_mapped_local = "INVOICED" if found_status == "FAT" else "DISPATCH"
+                            existing_summary = {
+                                "cod_ped_venda": found_cod_ped,
+                                "status": found_status,
+                                "status_label": _horus_status_label_pt(found_status),
+                                "date_br": date_br_str,
+                                "nf_number": nf_number,
+                            }
+
+                            if not items_verified:
+                                # Pedido recente já está em separação (LEX/LFT/CON/IMP) sem NF ainda e
+                                # não foi possível listar os itens no Horus -> bloqueia duplicidade às cegas!
+                                cart.horus_pedido_venda = found_cod_ped
+                                cart.status = status_mapped_local
+                                cart.confirmed_at = cart.confirmed_at or datetime.utcnow()
+                                db.commit()
+                                return {
+                                    "status": "ALREADY_IN_PROGRESS",
+                                    "message": (
+                                        f"Seu pedido já foi recebido anteriormente"
+                                        f"{f' em {date_br_str}' if date_br_str else ''} "
+                                        f"(Pedido #{found_cod_ped} — {_horus_status_label_pt(found_status)}). "
+                                        f"Para evitar duplicidade, acompanhe-o em 'Meus Pedidos' ou fale com nosso atendimento."
+                                    ),
+                                    "order_id": cart.id,
+                                    "horus_id": found_cod_ped,
+                                    "existing_order": existing_summary,
+                                }
+
+                            already_sent_items, comp_entries = _compute_complementary_split(
+                                list(cart.items), qty_by_cod, qty_by_isbn, best_by_isbn=best_by_isbn
+                            )
+
+                            if len(comp_entries) == 0:
+                                # 100% dos itens do carrinho já foram atendidos/faturados no 1º pedido!
+                                cart.horus_pedido_venda = found_cod_ped
+                                cart.status = status_mapped_local
+                                cart.confirmed_at = cart.confirmed_at or datetime.utcnow()
+                                if nf_info.get("XML_Base64"):
+                                    cart.invoice_xml = nf_info["XML_Base64"]
+                                db.commit()
+                                return {
+                                    "status": "ALREADY_PROCESSED",
+                                    "message": (
+                                        f"Todos os itens deste carrinho já foram processados no Pedido #{found_cod_ped}"
+                                        f"{f' (NF {nf_number})' if nf_number else ''}"
+                                        f"{f' em {date_br_str}' if date_br_str else ''}. "
+                                        f"Nenhum pedido duplicado foi gerado."
+                                    ),
+                                    "order_id": cart.id,
+                                    "horus_id": found_cod_ped,
+                                    "existing_order": existing_summary,
+                                    "already_sent_items": already_sent_items,
+                                }
+
+                            comp_total = round(sum(c["total_price"] for c in comp_entries), 2)
+
+                            # OPÇÃO 1: Pede confirmação explícita do cliente listando o que já foi no 1º pedido
+                            # e estritamente os itens complementares que faltaram!
+                            if not payload.confirm_complementary:
+                                return {
+                                    "status": "NEEDS_COMPLEMENTARY_CONFIRMATION",
+                                    "message": (
+                                        f"Identificamos que parte deste pedido já está em andamento/faturada "
+                                        f"(Pedido #{found_cod_ped}"
+                                        f"{f' • NF {nf_number}' if nf_number else ''}"
+                                        f"{f' • {date_br_str}' if date_br_str else ''}). "
+                                        f"Confirme abaixo para enviar apenas os itens complementares que não entraram no primeiro pedido."
+                                    ),
+                                    "order_id": cart.id,
+                                    "existing_order": existing_summary,
+                                    "already_sent_items": already_sent_items,
+                                    "complementary_items": [
+                                        {
+                                            "name": c["name"],
+                                            "isbn": c["isbn"],
+                                            "sku": c["sku"],
+                                            "qty_complementary": c["qty_complementary"],
+                                            "unit_price": c["unit_price"],
+                                            "total_price": c["total_price"],
+                                        }
+                                        for c in comp_entries
+                                    ],
+                                    "complementary_total": comp_total,
+                                }
+
+                            # Cliente CONFIRMOU envio complementar:
+                            # 1. Fecha o pedido original (#cart.id) espelhando o pedido já faturado/em andamento no Horus
+                            original_cart_id = cart.id
+                            cart.horus_pedido_venda = found_cod_ped
+                            cart.status = status_mapped_local
+                            cart.confirmed_at = cart.confirmed_at or datetime.utcnow()
+                            if nf_info.get("XML_Base64"):
+                                cart.invoice_xml = nf_info["XML_Base64"]
+
+                            # 2. Cria um novo pedido limpo no Cronuz contendo ESTRITAMENTE os itens complementares
+                            comp_order = Order(
+                                company_id=cart.company_id,
+                                customer_id=cart.customer_id,
+                                status="NEW",
+                                origin=cart.origin or "store",
+                                type_order=cart.type_order,
+                                subtotal=comp_total,
+                                discount=0.0,
+                                total=comp_total,
+                            )
+                            db.add(comp_order)
+                            db.flush()
+
+                            for c_entry in comp_entries:
+                                src_it = c_entry["item"]
+                                db.add(OrderItem(
+                                    order_id=comp_order.id,
+                                    product_id=src_it.product_id,
+                                    ean_isbn=src_it.ean_isbn,
+                                    sku=c_entry["sku"] or src_it.sku,
+                                    name=src_it.name,
+                                    brand=src_it.brand,
+                                    quantity=c_entry["qty_complementary"],
+                                    quantity_requested=c_entry["qty_complementary"],
+                                    unit_price=c_entry["unit_price"],
+                                    total_price=c_entry["total_price"],
+                                ))
+                            db.commit()
+                            db.refresh(comp_order)
+
+                            # Troca o alvo do envio para o novo pedido complementar (COD_PEDIDO_ORIGEM = "{orig}-C1")
+                            cart = comp_order
+                            created_comp = False
+                            for rev in range(1, 10):
+                                comp_origem = f"{original_cart_id}-C{rev}"
+                                comp_obs = f"COMPLEMENTO B2B PEDIDO {original_cart_id} (PED. HORUS {found_cod_ped})"
+                                try:
+                                    rev_res = await horus_client.send_order(
+                                        id_doc=customer.document,
+                                        id_guid=customer.id_guid,
+                                        cnpj_destino=company.document,
+                                        cod_pedido_origem=comp_origem,
+                                        type_order=cart.type_order,
+                                        obs=comp_obs,
+                                    )
+                                    if not rev_res.get("error") and rev_res.get("COD_PED_VENDA"):
+                                        origem = comp_origem
+                                        cart.customer_order_ref = comp_origem
+                                        horus_ped_venda = str(rev_res["COD_PED_VENDA"]).strip()
+                                        cart.horus_pedido_venda = horus_ped_venda
+                                        db.commit()
+                                        created_comp = True
+                                        log.info(
+                                            f"[StorefrontCheckout] Pedido complementar #{cart.id} criado p/ pedido original "
+                                            f"#{original_cart_id} (Horus #{found_cod_ped}) -> COD_PEDIDO_ORIGEM={comp_origem}, "
+                                            f"COD_PED_VENDA={horus_ped_venda}, {len(comp_entries)} item(ns) complementares."
+                                        )
+                                        break
+                                    if not _is_horus_duplicate_origin_error(rev_res.get("msg")):
+                                        raise HTTPException(status_code=400, detail=_format_clean_checkout_error(rev_res.get("msg")))
+                                except HTTPException:
+                                    raise
+                                except Exception as e_comp:
+                                    if _is_horus_duplicate_origin_error(str(e_comp)):
+                                        continue
+                                    raise
+
+                            if not created_comp:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="Não foi possível criar a referência do pedido complementar. Tente novamente ou informe um número em 'Meu Pedido'.",
+                                )
+                        else:
+                            # Pedido anterior no Horus é ANTIGO (fora da janela/anterior ao carrinho) OU foi CANCELADO (CAN).
+                            # Não faz sentido misturar como complementar: gera revisão automática ou orienta ref manual.
+                            if user_provided_ref:
+                                date_hint = f" de {date_br_str}" if date_br_str else ""
+                                cod_info = f" (Pedido #{found_cod_ped}{date_hint})" if found_cod_ped else ""
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        f"O número de referência '{origem}' já foi utilizado em um pedido anterior{cod_info}. "
+                                        f"Informe outro número em 'Meu Pedido' ou deixe em branco para finalizar."
+                                    ),
+                                )
+
+                            created_with_revision = False
+                            for rev in range(1, 10):
+                                rev_origem = f"{cart.id}-R{rev}"
+                                rev_obs = f"B2B PEDIDO {cart.id} (REV {rev})"
+                                try:
+                                    rev_res = await horus_client.send_order(
+                                        id_doc=customer.document,
+                                        id_guid=customer.id_guid,
+                                        cnpj_destino=company.document,
+                                        cod_pedido_origem=rev_origem,
+                                        type_order=cart.type_order,
+                                        obs=rev_obs,
+                                    )
+                                    if not rev_res.get("error") and rev_res.get("COD_PED_VENDA"):
+                                        origem = rev_origem
+                                        cart.customer_order_ref = rev_origem
+                                        horus_ped_venda = str(rev_res["COD_PED_VENDA"]).strip()
+                                        cart.horus_pedido_venda = horus_ped_venda
+                                        db.commit()
+                                        created_with_revision = True
+                                        log.info(
+                                            f"[StorefrontCheckout] Pedido #{cart.id}: colisão com pedido antigo/cancelado "
+                                            f"(status={found_status}, data={date_br_str}). Criado com COD_PEDIDO_ORIGEM={rev_origem} -> COD_PED_VENDA={horus_ped_venda}."
+                                        )
+                                        break
+                                    if not _is_horus_duplicate_origin_error(rev_res.get("msg")):
+                                        raise HTTPException(status_code=400, detail=_format_clean_checkout_error(rev_res.get("msg")))
+                                except HTTPException:
+                                    raise
+                                except Exception as e_rev:
+                                    if _is_horus_duplicate_origin_error(str(e_rev)):
+                                        continue
+                                    raise
+
+                            if not created_with_revision:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="Não foi possível gerar uma referência disponível para o pedido. Informe um número em 'Meu Pedido' e tente novamente.",
+                                )
+
+            # Se o pedido já existente vinculado ao carrinho estava fechado no Horus (FAT/LEX/etc.)
+            existing_status = str((existing_horus_order or {}).get("STATUS_PEDIDO_VENDA") or "").strip().upper()
+            if reconciling_existing_order and existing_status and existing_status not in editable_statuses:
+                log.info(
+                    f"[StorefrontCheckout] Pedido #{cart.id} (Horus #{horus_ped_venda}) já está em status={existing_status}. "
+                    f"Finalizando localmente sem alterar itens no ERP."
                 )
-            # ────────────────────────────────────────────────────────────────
-            
-            if order_res.get("error"):
-                raise HTTPException(status_code=400, detail=f"Erro no Horus: {order_res.get('msg')}")
-                
-            horus_ped_venda = order_res.get("COD_PED_VENDA")
-            
-            # 2. Upload Items
-            for item in cart.items:
-                res_item = await horus_client.send_order_item(
-                    id_doc=customer.document,
-                    id_guid=customer.id_guid,
-                    cnpj_destino=company.document,
-                    cod_pedido_origem=origem,
-                    isbn=item.ean_isbn or item.sku,
-                    qty=item.quantity,
-                    price=item.unit_price
-                )
-                
-                if res_item and isinstance(res_item, list) and len(res_item) > 0:
-                    msg = res_item[0].get("Mensagem", "")
-                    if msg != "REGISTRO ENVIADO COM SUCESSO!":
-                        # failure: clear items from horus to rollback the order's items
-                        await horus_client.clear_order_items(
+                items_to_send: List[OrderItem] = []
+            else:
+                # 2. Reconciliação de Itens (envia apenas os faltantes ou sincroniza 100% com o portal)
+                items_to_send = list(cart.items)
+                if reconciling_existing_order and horus_ped_venda:
+                    horus_items_loaded = False
+                    horus_existing_items: List[Dict[str, Any]] = []
+                    try:
+                        h_items_res = await horus_client.get_order_items(horus_ped_venda)
+                        if isinstance(h_items_res, list):
+                            if len(h_items_res) == 0:
+                                horus_items_loaded = True
+                            elif isinstance(h_items_res[0], dict) and not h_items_res[0].get("Falha"):
+                                horus_existing_items = h_items_res
+                                horus_items_loaded = True
+                    except Exception as e_hi:
+                        log.warning(
+                            f"[StorefrontCheckout] Busca_ItensPedidosVenda indisponível p/ pedido Horus #{horus_ped_venda}: {e_hi}"
+                        )
+
+                    if horus_items_loaded:
+                        # Mapeia itens existentes no Horus por ISBN normalizado e por COD_ITEM
+                        horus_by_isbn: Dict[str, int] = {}
+                        horus_by_cod: Dict[str, int] = {}
+                        for hi in horus_existing_items:
+                            h_isbn = _normalize_isbn_key(
+                                hi.get("COD_BARRA_ITEM") or hi.get("COD_BARRA_ITEM_ALT") or hi.get("COD_ISBN_ITEM") or hi.get("BARRAS_ISBN")
+                            )
+                            h_cod = str(hi.get("COD_ITEM") or "").strip()
+                            raw_q = hi.get("QTD_PEDIDA") if hi.get("QTD_PEDIDA") is not None else hi.get("QT_PEDIDA", 0)
+                            try:
+                                h_qty = int(float(str(raw_q).replace(",", ".")))
+                            except (ValueError, TypeError):
+                                h_qty = 0
+                            if h_isbn:
+                                horus_by_isbn[h_isbn] = horus_by_isbn.get(h_isbn, 0) + h_qty
+                            if h_cod:
+                                horus_by_cod[h_cod] = horus_by_cod.get(h_cod, 0) + h_qty
+
+                        # Verifica se o que já está no Horus é subconjunto exato (mesma qtd) do carrinho do portal
+                        cart_keys_qty: Dict[str, int] = {}
+                        cart_cods_qty: Dict[str, int] = {}
+                        for ci in cart.items:
+                            ik = _normalize_isbn_key(ci.ean_isbn or ci.sku)
+                            if ik:
+                                cart_keys_qty[ik] = int(ci.quantity or 0)
+                            if ci.sku:
+                                cart_cods_qty[str(ci.sku).strip()] = int(ci.quantity or 0)
+
+                        needs_full_resync = False
+                        for hi in horus_existing_items:
+                            h_isbn = _normalize_isbn_key(
+                                hi.get("COD_BARRA_ITEM") or hi.get("COD_BARRA_ITEM_ALT") or hi.get("COD_ISBN_ITEM") or hi.get("BARRAS_ISBN")
+                            )
+                            h_cod = str(hi.get("COD_ITEM") or "").strip()
+                            raw_q = hi.get("QTD_PEDIDA") if hi.get("QTD_PEDIDA") is not None else hi.get("QT_PEDIDA", 0)
+                            try:
+                                h_qty = int(float(str(raw_q).replace(",", ".")))
+                            except (ValueError, TypeError):
+                                h_qty = 0
+                            expected_q = cart_keys_qty.get(h_isbn) if h_isbn in cart_keys_qty else cart_cods_qty.get(h_cod)
+                            if expected_q is None or expected_q != h_qty:
+                                needs_full_resync = True
+                                break
+
+                        if needs_full_resync and horus_existing_items:
+                            log.info(
+                                f"[StorefrontCheckout] Pedido Horus #{horus_ped_venda} difere do carrinho local. "
+                                f"Executando LimpaItensPedidoVenda para sincronizar 100% com o portal."
+                            )
+                            try:
+                                await horus_client.clear_order_items(
+                                    id_doc=customer.document,
+                                    id_guid=customer.id_guid,
+                                    cnpj_destino=company.document,
+                                    cod_ped_venda=horus_ped_venda,
+                                )
+                                items_to_send = list(cart.items)
+                            except Exception as e_clr:
+                                log.warning(f"[StorefrontCheckout] LimpaItensPedidoVenda falhou p/ #{horus_ped_venda}: {e_clr}")
+                                items_to_send = [
+                                    ci for ci in cart.items
+                                    if _normalize_isbn_key(ci.ean_isbn or ci.sku) not in horus_by_isbn
+                                    and str(ci.sku or "").strip() not in horus_by_cod
+                                ]
+                        else:
+                            # Apenas os itens faltantes que ainda não constam no pedido do Horus
+                            items_to_send = [
+                                ci for ci in cart.items
+                                if _normalize_isbn_key(ci.ean_isbn or ci.sku) not in horus_by_isbn
+                                and str(ci.sku or "").strip() not in horus_by_cod
+                            ]
+                            log.info(
+                                f"[StorefrontCheckout] Pedido Horus #{horus_ped_venda}: {len(horus_existing_items)} item(ns) já presentes, "
+                                f"{len(items_to_send)} item(ns) faltante(s) para inserir."
+                            )
+                    else:
+                        # Fallback quando o servidor Horus não suporta Busca_ItensPedidosVenda (ex.: erro IECOD_ISSN_ITEM)
+                        existing_qty_total = 0
+                        try:
+                            existing_qty_total = int(float(str((existing_horus_order or {}).get("QTD_ITENS_TOTAL") or 0).replace(",", ".")))
+                        except (ValueError, TypeError):
+                            existing_qty_total = 0
+                        if existing_qty_total > 0 and existing_status in ("", "NOV"):
+                            log.info(
+                                f"[StorefrontCheckout] Busca_ItensPedidosVenda indisponível e pedido #{horus_ped_venda} "
+                                f"tem {existing_qty_total} un. em status NOV -> limpando e reenviando itens do portal."
+                            )
+                            try:
+                                await horus_client.clear_order_items(
+                                    id_doc=customer.document,
+                                    id_guid=customer.id_guid,
+                                    cnpj_destino=company.document,
+                                    cod_ped_venda=horus_ped_venda,
+                                )
+                            except Exception as e_clr2:
+                                log.warning(f"[StorefrontCheckout] Aviso LimpaItensPedidoVenda fallback: {e_clr2}")
+
+            # 2b. Envio dos itens (com fallback automático por COD_ITEM de maior saldo se ISBN for duplicado no Horus)
+            for item in items_to_send:
+                isbn_key = _normalize_isbn_key(item.ean_isbn or item.sku)
+                best_node = best_by_isbn.get(isbn_key)
+                resolved_cod_item = (best_node.get("cod_item") if best_node else None) or (str(item.sku).strip() if item.sku else None)
+                is_dup_isbn = bool(best_node and best_node.get("duplicate_count", 1) > 1)
+
+                # Quando sabemos de antemão que o ISBN está duplicado no Horus, já temos o COD_ITEM de maior saldo pronto p/ fallback
+                send_attempts: List[Optional[str]] = [None]
+                if resolved_cod_item and resolved_cod_item.isdigit():
+                    if is_dup_isbn:
+                        # Tenta primeiro o COD_ITEM de maior saldo; se o Horus B2B exigir BARRAS_ISBN, cai p/ BARRAS_ISBN
+                        send_attempts = [resolved_cod_item, None]
+                    else:
+                        # Tenta BARRAS_ISBN padrão; se o Horus reclamar de ISBN duplicado, cai p/ COD_ITEM de maior saldo
+                        send_attempts = [None, resolved_cod_item]
+
+                item_sent = False
+                last_item_err = ""
+                for attempt_idx, attempt_cod_item in enumerate(send_attempts):
+                    try:
+                        res_item = await horus_client.send_order_item(
                             id_doc=customer.document,
                             id_guid=customer.id_guid,
                             cnpj_destino=company.document,
-                            cod_ped_venda=horus_ped_venda
+                            cod_pedido_origem=origem,
+                            isbn=isbn_key,
+                            qty=item.quantity,
+                            price=item.unit_price,
+                            cod_item=attempt_cod_item,
                         )
-                        raise HTTPException(status_code=400, detail=f"Falha ao integrar itens no Horus: {msg}")
+                        ok_item, msg_item = _extract_horus_response_message(res_item)
+                        if ok_item:
+                            item_sent = True
+                            break
+                        if _is_horus_item_already_in_order_error(msg_item):
+                            log.info(
+                                f"[StorefrontCheckout] Item {isbn_key} já consta no pedido Horus #{horus_ped_venda}. Seguindo."
+                            )
+                            item_sent = True
+                            break
+                        last_item_err = msg_item
+                        has_next_attempt = attempt_idx < len(send_attempts) - 1
+                        if has_next_attempt and (attempt_cod_item is not None or _is_horus_duplicate_isbn_error(msg_item)):
+                            log.warning(
+                                f"[StorefrontCheckout] Tentativa {attempt_idx + 1} p/ item {isbn_key} "
+                                f"(cod_item={attempt_cod_item}) recusada ({msg_item}). Tentando fallback."
+                            )
+                            continue
+                        break
+                    except Exception as e_item:
+                        err_str = str(e_item)
+                        if _is_horus_item_already_in_order_error(err_str):
+                            log.info(
+                                f"[StorefrontCheckout] Item {isbn_key} já consta no pedido Horus #{horus_ped_venda} (via exceção). Seguindo."
+                            )
+                            item_sent = True
+                            break
+                        last_item_err = err_str
+                        has_next_attempt = attempt_idx < len(send_attempts) - 1
+                        if has_next_attempt and (attempt_cod_item is not None or _is_horus_duplicate_isbn_error(err_str)):
+                            log.warning(
+                                f"[StorefrontCheckout] Tentativa {attempt_idx + 1} p/ item {isbn_key} "
+                                f"(cod_item={attempt_cod_item}) erro ({err_str}). Tentando fallback."
+                            )
+                            continue
+                        break
+
+                if not item_sent:
+                    log.error(
+                        f"[StorefrontCheckout] Falha definitiva ao inserir item ISBN={isbn_key} "
+                        f"(COD_ITEM={resolved_cod_item}) no pedido #{cart.id} / Horus #{horus_ped_venda}: {last_item_err}"
+                    )
+                    # IMPORTANTE: mantém cart.horus_pedido_venda salvo no banco (checkpoint) para que a próxima
+                    # tentativa do cliente recupere o pedido existente e insira apenas os itens faltantes!
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Não foi possível integrar o item '{item.name}' (ISBN {isbn_key}): {_format_clean_checkout_error(last_item_err)}",
+                    )
                 
-            # Atualiza status do pedido no Horus
-            try:
-                await horus_client.alt_status_pedido(
-                    id_doc=customer.document,
-                    id_guid=customer.id_guid,
-                    cnpj_destino=company.document,
-                    cod_pedido_origem=origem
-                )
-            except Exception as e:
-                print(f"Error calling AltStatus_Pedido in storefront: {e}")
+            # 3. Atualiza status do pedido no Horus (somente se ainda em NOV / recém-criado)
+            if existing_status in ("", "NOV"):
+                try:
+                    await horus_client.alt_status_pedido(
+                        id_doc=customer.document,
+                        id_guid=customer.id_guid,
+                        cnpj_destino=company.document,
+                        cod_pedido_origem=origem
+                    )
+                except Exception as e:
+                    log.warning(f"[StorefrontCheckout] Aviso ao chamar AltStatus_Pedido pedido #{cart.id}: {e}")
                 
             cart.horus_pedido_venda = str(horus_ped_venda).strip() if horus_ped_venda else None
             cart.status = "SENT_TO_HORUS"
@@ -1151,8 +2137,8 @@ async def checkout_cart(
         except HTTPException as he:
             raise he
         except Exception as e:
-            print(f"Error checking out with Horus: {e}")
-            raise HTTPException(status_code=500, detail=f"Erro de comunicação com o ERP: {str(e)}")
+            log.exception(f"[StorefrontCheckout] Erro ao finalizar pedido #{cart.id} no Horus: {e}")
+            raise HTTPException(status_code=500, detail=_format_clean_checkout_error(str(e)))
         finally:
             await horus_client.close()
             

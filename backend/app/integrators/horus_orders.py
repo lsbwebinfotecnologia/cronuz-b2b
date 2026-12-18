@@ -182,18 +182,34 @@ class HorusOrders(HorusClient):
             "COD_PED_VENDA": response[0].get("COD_PED_VENDA") if response and isinstance(response, list) else None
         }
 
-    async def send_order_item(self, id_doc: str, id_guid: str, cnpj_destino: str, cod_pedido_origem: Union[str, int], isbn: str, qty: int, price: Optional[float] = None) -> Any:
+    async def send_order_item(
+        self,
+        id_doc: str,
+        id_guid: str,
+        cnpj_destino: str,
+        cod_pedido_origem: Union[str, int],
+        isbn: Optional[str],
+        qty: int,
+        price: Optional[float] = None,
+        cod_item: Optional[Union[str, int]] = None,
+    ) -> Any:
         """
-        Translates InsItensPedidoVenda step of sendOrderItems from HsOrders.php
+        Translates InsItensPedidoVenda step of sendOrderItems from HsOrders.php.
+        Quando `cod_item` é informado explicitamente (ex.: fallback para ISBN duplicado
+        no Horus após escolha do item com maior saldo), envia COD_ITEM para desambiguar
+        o cadastro exato no ERP.
         """
-        params = {
+        params: Dict[str, Any] = {
             "ID_DOC": re.sub(r'\D', '', str(id_doc)) if id_doc else None,
             "ID_GUID": str(id_guid).strip().upper() if id_guid else None,
             "CNPJ_DESTINO": re.sub(r'\D', '', str(cnpj_destino)) if cnpj_destino else None,
             "COD_PEDIDO_ORIGEM": str(cod_pedido_origem).strip().upper() if isinstance(cod_pedido_origem, str) else cod_pedido_origem,
-            "BARRAS_ISBN": str(isbn).strip().upper() if isbn else isbn,
             "QTD_PEDIDA": qty,
         }
+        if cod_item is not None and str(cod_item).strip():
+            params["COD_ITEM"] = str(cod_item).strip().upper()
+        else:
+            params["BARRAS_ISBN"] = str(isbn).strip().upper() if isbn else isbn
         
         # Regra de envio do VLR_LIQUIDO:
         # A decisão de "calcular ou não" já foi tomada pelo código chamador (dropship.py):
@@ -211,7 +227,7 @@ class HorusOrders(HorusClient):
         """
         params = {
             "ID_DOC": re.sub(r'\D', '', str(id_doc)) if id_doc else None,
-            "ID_GUID": id_guid,
+            "ID_GUID": str(id_guid).strip().upper() if id_guid else None,
             "CNPJ_DESTINO": re.sub(r'\D', '', str(cnpj_destino)) if cnpj_destino else None,
             "COD_PED_VENDA": cod_ped_venda,
         }
@@ -224,9 +240,9 @@ class HorusOrders(HorusClient):
         """
         params = {
             "ID_DOC": re.sub(r'\D', '', str(id_doc)) if id_doc else None,
-            "ID_GUID": id_guid,
+            "ID_GUID": str(id_guid).strip().upper() if id_guid else None,
             "CNPJ_DESTINO": re.sub(r'\D', '', str(cnpj_destino)) if cnpj_destino else None,
-            "COD_PEDIDO_ORIGEM": cod_pedido_origem,
+            "COD_PEDIDO_ORIGEM": str(cod_pedido_origem).strip().upper() if isinstance(cod_pedido_origem, str) else cod_pedido_origem,
         }
         return await self.get("AltStatus_Pedido", params=params)
 

@@ -12,7 +12,39 @@ export default function CheckoutPage() {
   const router = useRouter();
   const { items, subtotal, clearCart, updateQuantity, removeFromCart, isMounted } = useCart();
   const [placingOrder, setPlacingOrder] = useState(false);
-  const [orderComplete, setOrderComplete] = useState<{order_id: string, horus_id: string} | null>(null);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [orderComplete, setOrderComplete] = useState<{
+    order_id: string;
+    horus_id: string;
+    notice?: string;
+    nf_number?: string | null;
+  } | null>(null);
+  const [complementaryPrompt, setComplementaryPrompt] = useState<{
+    message: string;
+    existing_order: {
+      cod_ped_venda: string;
+      status: string;
+      status_label: string;
+      date_br?: string | null;
+      nf_number?: string | null;
+    };
+    already_sent_items: Array<{
+      name: string;
+      isbn: string;
+      qty_in_cart: number;
+      qty_already_sent: number;
+      qty_remaining: number;
+    }>;
+    complementary_items: Array<{
+      name: string;
+      isbn: string;
+      sku: string;
+      qty_complementary: number;
+      unit_price: number;
+      total_price: number;
+    }>;
+    complementary_total: number;
+  } | null>(null);
   const [customer, setCustomer] = useState<any>(null);
   const [orderType, setOrderType] = useState('V');
   const [customerOrderRef, setCustomerOrderRef] = useState('');
@@ -65,8 +97,10 @@ export default function CheckoutPage() {
   
   const mainAddress = customer?.addresses?.find((a: any) => a.type === 'MAIN') || customer?.addresses?.[0];
 
-  const handlePlaceOrder = async () => {
+  const handlePlaceOrder = async (confirmComplementary = false) => {
+    if (placingOrder) return;
     setPlacingOrder(true);
+    setCheckoutError(null);
     try {
         const token = getToken();
         if (!token) {
@@ -82,26 +116,49 @@ export default function CheckoutPage() {
             },
             body: JSON.stringify({ 
                 type_order: orderType,
-                customer_order_ref: customerOrderRef ? customerOrderRef.trim() : null
+                customer_order_ref: customerOrderRef ? customerOrderRef.trim() : null,
+                confirm_complementary: confirmComplementary
             })
         });
         
         if (res.ok) {
             const data = await res.json();
+            if (data.status === 'NEEDS_COMPLEMENTARY_CONFIRMATION') {
+              setComplementaryPrompt({
+                message: data.message || '',
+                existing_order: data.existing_order,
+                already_sent_items: data.already_sent_items || [],
+                complementary_items: data.complementary_items || [],
+                complementary_total: Number(data.complementary_total || 0),
+              });
+              return;
+            }
+            setComplementaryPrompt(null);
             setOrderComplete({
               order_id: data.order_id,
-              horus_id: data.horus_id || 'N/A'
+              horus_id: data.horus_id || 'N/A',
+              notice:
+                data.status === 'ALREADY_PROCESSED' || data.status === 'ALREADY_IN_PROGRESS'
+                  ? data.message
+                  : undefined,
+              nf_number: data.existing_order?.nf_number || null,
             });
             setTimeout(() => {
               clearCart();
             }, 300);
         } else {
-            const errorData = await res.json();
-            alert(`Erro ao finalizar pedido: ${errorData.detail}`);
+            const errorData = await res.json().catch(() => ({}));
+            setComplementaryPrompt(null);
+            setCheckoutError(
+              typeof errorData?.detail === 'string' && errorData.detail.trim()
+                ? errorData.detail
+                : 'Não foi possível concluir o pedido neste momento. Tente novamente em instantes.'
+            );
         }
     } catch (err) {
         console.error("Error checking out", err);
-        alert("Ocorreu um erro de comunicação com o servidor.");
+        setComplementaryPrompt(null);
+        setCheckoutError("Ocorreu um erro de comunicação com o servidor. Tente novamente.");
     } finally {
         setPlacingOrder(false);
     }
@@ -114,9 +171,11 @@ export default function CheckoutPage() {
                <div className="w-24 h-24 bg-green-100 dark:bg-green-900/40 rounded-full flex items-center justify-center mx-auto mb-6">
                  <CheckCircle className="w-12 h-12 text-green-600 dark:text-green-500" />
                </div>
-               <h2 className="text-3xl font-black text-slate-900 dark:text-white mb-4">Pedido Realizado!</h2>
+               <h2 className="text-3xl font-black text-slate-900 dark:text-white mb-4">
+                 {orderComplete.notice ? 'Pedido já registrado!' : 'Pedido Realizado!'}
+               </h2>
                <p className="text-slate-600 dark:text-slate-400 mb-8 max-w-sm mx-auto">
-                 Sua compra foi concluída com sucesso e enviada para separação.
+                 {orderComplete.notice || 'Sua compra foi concluída com sucesso e enviada para separação.'}
                </p>
                
                <div className="bg-slate-50 dark:bg-slate-800/50 rounded-2xl p-6 mb-8 text-left">
@@ -360,14 +419,21 @@ export default function CheckoutPage() {
                        </div>
                    )}
 
+                   {checkoutError && (
+                       <div className="mb-4 text-sm text-rose-700 dark:text-rose-300 font-semibold px-3.5 py-3 bg-rose-50 dark:bg-rose-500/10 rounded-xl w-full border border-rose-200 dark:border-rose-500/30 flex items-start gap-2.5">
+                           <AlertCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                           <span className="leading-snug">{checkoutError}</span>
+                       </div>
+                   )}
+
                    <button
-                       onClick={handlePlaceOrder}
+                       onClick={() => handlePlaceOrder(false)}
                        disabled={placingOrder || validatingStock || customer?.crm_status === 'BLOCKED'}
                        className="w-full flex items-center justify-center gap-2 bg-[var(--color-primary-base)] hover:bg-[var(--color-primary-hover)] text-white select-none rounded-xl h-16 font-bold text-lg transition-all active:scale-[0.98] disabled:opacity-70 disabled:active:scale-100 shadow-xl shadow-[var(--color-primary-base)]/20"
                    >
                        {placingOrder ? (
                            <>
-                             <Loader2 className="w-6 h-6 animate-spin" /> Processando ERP...
+                             <Loader2 className="w-6 h-6 animate-spin" /> Finalizando Pedido...
                            </>
                        ) : validatingStock ? (
                            <>
@@ -387,6 +453,115 @@ export default function CheckoutPage() {
 
          </div>
       </div>
+
+      {/* Modal de Confirmação de Envio Complementar (Evita Duplicidade com Pedido já Faturado/Em Andamento) */}
+      {complementaryPrompt && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="p-5 sm:p-6 border-b border-slate-200 dark:border-slate-800 bg-amber-50/70 dark:bg-amber-950/20">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-6 h-6 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                    Parte do seu pedido já foi processada
+                  </h3>
+                  <p className="text-[13px] text-slate-700 dark:text-slate-300 leading-relaxed">
+                    Identificamos que o <strong>Pedido #{complementaryPrompt.existing_order.cod_ped_venda}</strong>
+                    {complementaryPrompt.existing_order.nf_number ? (
+                      <> (NF <strong>{complementaryPrompt.existing_order.nf_number}</strong>)</>
+                    ) : null}
+                    {complementaryPrompt.existing_order.date_br ? (
+                      <> realizado em <strong>{complementaryPrompt.existing_order.date_br}</strong></>
+                    ) : null}{' '}
+                    já está com status <strong>{complementaryPrompt.existing_order.status_label}</strong>.
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Para evitar duplicidade, abaixo estão separados os itens que já entraram no primeiro pedido e apenas os itens complementares que faltaram.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1">
+              {complementaryPrompt.already_sent_items.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                    Já incluídos no 1º pedido (não serão enviados novamente)
+                  </h4>
+                  <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 divide-y divide-emerald-100 dark:divide-emerald-900/40">
+                    {complementaryPrompt.already_sent_items.map((it, idx) => (
+                      <div key={`sent-${it.isbn}-${idx}`} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-[13px] font-semibold text-slate-900 dark:text-white truncate">{it.name}</p>
+                          <p className="text-xs text-slate-500 font-mono">ISBN: {it.isbn}</p>
+                        </div>
+                        <span className="shrink-0 text-xs font-bold px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300">
+                          {it.qty_already_sent} un. já enviada(s)
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+                    Itens complementares a enviar agora ({complementaryPrompt.complementary_items.length})
+                  </h4>
+                  <span className="text-sm font-black text-[var(--color-primary-base)]">
+                    Total complementar:{' '}
+                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(
+                      complementaryPrompt.complementary_total || 0
+                    )}
+                  </span>
+                </div>
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                  {complementaryPrompt.complementary_items.map((it, idx) => (
+                    <div key={`comp-${it.isbn}-${idx}`} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-semibold text-slate-900 dark:text-white truncate">{it.name}</p>
+                        <p className="text-xs text-slate-500 font-mono">
+                          ISBN: {it.isbn} • {it.qty_complementary}x{' '}
+                          {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(it.unit_price || 0)}
+                        </p>
+                      </div>
+                      <span className="shrink-0 text-[13px] font-bold text-slate-900 dark:text-white">
+                        {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(it.total_price || 0)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-5 sm:p-6 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/80 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={placingOrder}
+                onClick={() => setComplementaryPrompt(null)}
+                className="px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                Não enviar agora
+              </button>
+              <button
+                type="button"
+                disabled={placingOrder}
+                onClick={() => handlePlaceOrder(true)}
+                className="px-6 py-3 rounded-xl bg-[var(--color-primary-base)] hover:bg-[var(--color-primary-hover)] text-white text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+              >
+                {placingOrder ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" /> Enviando Complemento...
+                  </>
+                ) : (
+                  'Confirmar e Enviar Apenas Complemento'
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

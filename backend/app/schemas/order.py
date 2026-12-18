@@ -97,6 +97,7 @@ class OrderResponse(OrderBase):
 class CheckoutRequest(BaseModel):
     type_order: str = "V"
     customer_order_ref: Optional[str] = None
+    confirm_complementary: bool = False
 
 class PDVOrderItem(BaseModel):
     product_id: Optional[int] = None
