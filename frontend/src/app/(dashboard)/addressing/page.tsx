@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useTransition } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   MapPin,
   Upload,
@@ -15,7 +15,6 @@ import {
   RefreshCw,
   Wifi,
   WifiOff,
-  Filter,
   Layers,
   ArrowRight,
   Database,
@@ -24,9 +23,14 @@ import {
   X,
   Volume2,
   VolumeX,
+  Star,
+  CloudUpload,
+  CloudDownload,
+  Minus,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { getToken, getUser } from '@/lib/auth';
+import { getToken } from '@/lib/auth';
 import {
   addPendingScan,
   getPendingScans,
@@ -43,7 +47,7 @@ interface Branch {
   nome: string;
   cod_empresa: string;
   cod_filial: string;
-  cod_local?: string;
+  cod_local?: string | null;
   cod_local_estoque?: string[] | null;
   active: boolean;
 }
@@ -57,11 +61,25 @@ interface ProductAddressItem {
   horus_cod_item?: string | null;
   title?: string | null;
   address: string;
+  quantity: number;
+  is_default: boolean;
+  horus_synced_at?: string | null;
   notes?: string | null;
   created_at: string;
   updated_at: string;
   branch_name?: string | null;
   creator_name?: string | null;
+  total_isbn_quantity?: number;
+  isbn_address_count?: number;
+}
+
+interface HorusSyncSummary {
+  attempted: boolean;
+  updated: number;
+  inserted: number;
+  not_found: number;
+  not_found_sample: string[];
+  errors: string[];
 }
 
 interface UploadSummary {
@@ -70,12 +88,30 @@ interface UploadSummary {
   updated: number;
   skipped: number;
   errors: string[];
+  horus_sync?: HorusSyncSummary | null;
+}
+
+function getBranchLocals(branch?: Branch): string[] {
+  if (!branch) return [];
+  const list: string[] = [];
+  if (Array.isArray(branch.cod_local_estoque)) {
+    for (const l of branch.cod_local_estoque) {
+      const s = String(l || '').trim();
+      if (s && !list.includes(s)) list.push(s);
+    }
+  }
+  if (branch.cod_local) {
+    const s = String(branch.cod_local).trim();
+    if (s && !list.includes(s)) list.unshift(s);
+  }
+  return list;
 }
 
 export default function AddressingPage() {
   const [activeTab, setActiveTab] = useState<'gestao' | 'planilha' | 'coletor'>('gestao');
   const [branches, setBranches] = useState<Branch[]>([]);
-  const [branchesLoading, setBranchesLoading] = useState(false);
+  const [horusDirectEnabled, setHorusDirectEnabled] = useState(false);
+  const [horusDatabase, setHorusDatabase] = useState<string | null>(null);
 
   // Status de conexão
   const [isOnline, setIsOnline] = useState<boolean>(true);
@@ -86,6 +122,7 @@ export default function AddressingPage() {
   const [search, setSearch] = useState('');
   const [selectedBranchFilter, setSelectedBranchFilter] = useState<string>('');
   const [selectedLocalFilter, setSelectedLocalFilter] = useState<string>('');
+  const [onlyDefaultFilter, setOnlyDefaultFilter] = useState<boolean>(false);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
@@ -103,13 +140,24 @@ export default function AddressingPage() {
   const [modalTitle, setModalTitle] = useState<string>('');
   const [modalCodItem, setModalCodItem] = useState<string>('');
   const [modalAddress, setModalAddress] = useState<string>('');
+  const [modalQuantity, setModalQuantity] = useState<number>(0);
+  const [modalIsDefault, setModalIsDefault] = useState<boolean>(true);
+  const [modalSyncHorus, setModalSyncHorus] = useState<boolean>(true);
   const [modalNotes, setModalNotes] = useState<string>('');
   const [savingAddress, setSavingAddress] = useState(false);
+
+  // Modal Horus Direct (Importar Gavetas / Subir Padrões -> Horus)
+  const [horusActionModal, setHorusActionModal] = useState<'push' | 'import' | null>(null);
+  const [horusActionBranchId, setHorusActionBranchId] = useState<string>('');
+  const [horusActionLocal, setHorusActionLocal] = useState<string>('');
+  const [horusImportOverwrite, setHorusImportOverwrite] = useState<boolean>(false);
+  const [runningHorusAction, setRunningHorusAction] = useState<boolean>(false);
 
   // ─── ABA 2: IMPORTAÇÃO PLANILHA ─────────────────────────────────────────
   const [uploadBranchId, setUploadBranchId] = useState<string>('');
   const [uploadLocalEstoque, setUploadLocalEstoque] = useState<string>('');
   const [uploadMode, setUploadMode] = useState<'append' | 'replace'>('append');
+  const [uploadSyncHorus, setUploadSyncHorus] = useState<boolean>(true);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadSummary, setUploadSummary] = useState<UploadSummary | null>(null);
@@ -119,12 +167,17 @@ export default function AddressingPage() {
   const [collectorLocalEstoque, setCollectorLocalEstoque] = useState<string>('');
   const [collectorBaseAddress, setCollectorBaseAddress] = useState<string>('');
   const [collectorIsbnInput, setCollectorIsbnInput] = useState<string>('');
+  const [collectorQtyInput, setCollectorQtyInput] = useState<number>(1);
+  const [collectorIsDefault, setCollectorIsDefault] = useState<boolean>(false);
+  const [collectorSyncHorus, setCollectorSyncHorus] = useState<boolean>(true);
+  const [collectorInstantOnline, setCollectorInstantOnline] = useState<boolean>(false);
   const [collectorTitleInput, setCollectorTitleInput] = useState<string>('');
   const [collectorNotesInput, setCollectorNotesInput] = useState<string>('');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [pendingScans, setPendingScans] = useState<PendingAddressScanRecord[]>([]);
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [syncingBatch, setSyncingBatch] = useState<boolean>(false);
+  const [lastMobileHorusSync, setLastMobileHorusSync] = useState<HorusSyncSummary | null>(null);
 
   const isbnScanInputRef = useRef<HTMLInputElement>(null);
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || '';
@@ -151,31 +204,60 @@ export default function AddressingPage() {
     };
   }, []);
 
-  // Carrega filiais do seller
+  // Carrega filiais e status Horus Direct
   useEffect(() => {
-    fetchBranches();
+    fetchBranchesAndHorusStatus();
   }, []);
 
-  async function fetchBranches() {
-    setBranchesLoading(true);
+  async function fetchBranchesAndHorusStatus() {
     try {
       const token = getToken();
-      const res = await fetch(`${apiUrl}/logistics/branches`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data: Branch[] = await res.json();
-        const activeOnly = data.filter((b) => b.active);
-        setBranches(activeOnly);
-        if (activeOnly.length > 0) {
-          if (!uploadBranchId) setUploadBranchId(String(activeOnly[0].id));
-          if (!collectorBranchId) setCollectorBranchId(String(activeOnly[0].id));
+      const [brRes, horusRes] = await Promise.all([
+        fetch(`${apiUrl}/logistics/branches`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch(`${apiUrl}/addressing/horus-status`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+
+      let activeOnly: Branch[] = [];
+      if (horusRes.ok) {
+        const hData = await horusRes.json();
+        const enabled = Boolean(hData.horus_sql_enabled);
+        setHorusDirectEnabled(enabled);
+        setHorusDatabase(hData.horus_sql_database || null);
+        setUploadSyncHorus(enabled);
+        setCollectorSyncHorus(enabled);
+        setModalSyncHorus(enabled);
+        if (Array.isArray(hData.branches) && hData.branches.length > 0) {
+          activeOnly = hData.branches;
+        }
+      }
+      if (activeOnly.length === 0 && brRes.ok) {
+        const data: Branch[] = await brRes.json();
+        activeOnly = data.filter((b) => b.active);
+      }
+
+      setBranches(activeOnly);
+      if (activeOnly.length > 0) {
+        const firstId = String(activeOnly[0].id);
+        const firstLoc = getBranchLocals(activeOnly[0])[0] || '';
+        if (!uploadBranchId) {
+          setUploadBranchId(firstId);
+          setUploadLocalEstoque(firstLoc);
+        }
+        if (!collectorBranchId) {
+          setCollectorBranchId(firstId);
+          setCollectorLocalEstoque(firstLoc);
+        }
+        if (!horusActionBranchId) {
+          setHorusActionBranchId(firstId);
+          setHorusActionLocal(firstLoc);
         }
       }
     } catch {
       toast.error('Não foi possível carregar as filiais.');
-    } finally {
-      setBranchesLoading(false);
     }
   }
 
@@ -184,7 +266,7 @@ export default function AddressingPage() {
     if (activeTab === 'gestao') {
       fetchAddresses();
     }
-  }, [activeTab, page, selectedBranchFilter, selectedLocalFilter]);
+  }, [activeTab, page, selectedBranchFilter, selectedLocalFilter, onlyDefaultFilter]);
 
   async function fetchAddresses() {
     setLoadingAddresses(true);
@@ -196,6 +278,7 @@ export default function AddressingPage() {
       });
       if (selectedBranchFilter) params.append('branch_id', selectedBranchFilter);
       if (selectedLocalFilter) params.append('cod_local_estoque', selectedLocalFilter);
+      if (onlyDefaultFilter) params.append('only_default', 'true');
       if (search.trim()) params.append('search', search.trim());
 
       const res = await fetch(`${apiUrl}/addressing?${params.toString()}`, {
@@ -245,12 +328,16 @@ export default function AddressingPage() {
 
   function handleOpenCreateModal() {
     setEditingItem(null);
-    setModalBranchId(branches.length > 0 ? String(branches[0].id) : '');
-    setModalLocalEstoque('');
+    const defaultBr = branches[0];
+    setModalBranchId(defaultBr ? String(defaultBr.id) : '');
+    setModalLocalEstoque(getBranchLocals(defaultBr)[0] || '');
     setModalIsbn('');
     setModalTitle('');
     setModalCodItem('');
     setModalAddress('');
+    setModalQuantity(1);
+    setModalIsDefault(true);
+    setModalSyncHorus(horusDirectEnabled);
     setModalNotes('');
     setIsModalOpen(true);
   }
@@ -263,6 +350,9 @@ export default function AddressingPage() {
     setModalTitle(item.title || '');
     setModalCodItem(item.horus_cod_item || '');
     setModalAddress(item.address);
+    setModalQuantity(item.quantity ?? 0);
+    setModalIsDefault(Boolean(item.is_default));
+    setModalSyncHorus(horusDirectEnabled && Boolean(item.is_default));
     setModalNotes(item.notes || '');
     setIsModalOpen(true);
   }
@@ -277,63 +367,136 @@ export default function AddressingPage() {
     setSavingAddress(true);
     try {
       const token = getToken();
-      if (editingItem) {
-        // Atualizar
-        const res = await fetch(`${apiUrl}/addressing/${editingItem.id}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            branch_id: Number(modalBranchId),
-            cod_local_estoque: modalLocalEstoque.trim() || null,
-            isbn: modalIsbn.trim(),
-            title: modalTitle.trim() || null,
-            horus_cod_item: modalCodItem.trim() || null,
-            address: modalAddress.trim().toUpperCase(),
-            notes: modalNotes.trim() || null,
-          }),
-        });
-        if (res.ok) {
-          toast.success('Endereço atualizado com sucesso.');
-          setIsModalOpen(false);
-          fetchAddresses();
+      const payload = {
+        branch_id: Number(modalBranchId),
+        cod_local_estoque: modalLocalEstoque.trim() || null,
+        isbn: modalIsbn.trim(),
+        title: modalTitle.trim() || null,
+        horus_cod_item: modalCodItem.trim() || null,
+        address: modalAddress.trim().toUpperCase(),
+        quantity: Math.max(0, Number(modalQuantity) || 0),
+        is_default: modalIsDefault,
+        notes: modalNotes.trim() || null,
+        sync_horus: horusDirectEnabled && modalSyncHorus,
+      };
+
+      const url = editingItem ? `${apiUrl}/addressing/${editingItem.id}` : `${apiUrl}/addressing`;
+      const method = editingItem ? 'PUT' : 'POST';
+
+      const res = await fetch(url, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (res.ok) {
+        const result = await res.json();
+        const hs: HorusSyncSummary | null = result.horus_sync;
+        if (hs?.attempted) {
+          if (hs.updated > 0 || hs.inserted > 0) {
+            toast.success('Endereço salvo no Cronuz e gaveta atualizada direto no Horus!');
+          } else if (hs.not_found > 0) {
+            toast.warning('Salvo no Cronuz, porém o ISBN não foi localizado no Horus para atualizar a gaveta.');
+          } else {
+            toast.success(result.message || 'Endereço salvo.');
+          }
         } else {
-          const err = await res.json();
-          toast.error(err.detail || 'Erro ao atualizar endereço.');
+          toast.success(result.message || 'Endereço salvo com sucesso.');
         }
+        setIsModalOpen(false);
+        fetchAddresses();
       } else {
-        // Criar
-        const res = await fetch(`${apiUrl}/addressing`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            branch_id: Number(modalBranchId),
-            cod_local_estoque: modalLocalEstoque.trim() || null,
-            isbn: modalIsbn.trim(),
-            title: modalTitle.trim() || null,
-            horus_cod_item: modalCodItem.trim() || null,
-            address: modalAddress.trim().toUpperCase(),
-            notes: modalNotes.trim() || null,
-          }),
-        });
-        if (res.ok) {
-          toast.success('Endereço cadastrado com sucesso.');
-          setIsModalOpen(false);
-          fetchAddresses();
-        } else {
-          const err = await res.json();
-          toast.error(err.detail || 'Erro ao cadastrar endereço.');
-        }
+        const err = await res.json();
+        toast.error(err.detail || 'Erro ao salvar endereço.');
       }
     } catch {
       toast.error('Falha de conexão.');
     } finally {
       setSavingAddress(false);
+    }
+  }
+
+  async function handleSetDefault(item: ProductAddressItem) {
+    try {
+      const token = getToken();
+      const res = await fetch(`${apiUrl}/addressing/${item.id}/set-default`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ sync_horus: horusDirectEnabled }),
+      });
+      if (res.ok) {
+        const result = await res.json();
+        const hs: HorusSyncSummary | null = result.horus_sync;
+        if (hs?.attempted && (hs.updated > 0 || hs.inserted > 0)) {
+          toast.success(`"${item.address}" definido como Padrão e atualizado na gaveta do Horus!`);
+        } else {
+          toast.success(result.message || 'Endereço padrão atualizado.');
+        }
+        fetchAddresses();
+      } else {
+        const err = await res.json();
+        toast.error(err.detail || 'Erro ao definir endereço padrão.');
+      }
+    } catch {
+      toast.error('Falha de conexão ao definir endereço padrão.');
+    }
+  }
+
+  async function handleHorusBatchAction(e: React.FormEvent) {
+    e.preventDefault();
+    if (!horusActionModal || !horusActionBranchId || !horusActionLocal.trim()) {
+      toast.error('Selecione a Filial e o Local de Estoque.');
+      return;
+    }
+
+    setRunningHorusAction(true);
+    try {
+      const token = getToken();
+      const endpoint =
+        horusActionModal === 'push'
+          ? `${apiUrl}/addressing/sync-horus`
+          : `${apiUrl}/addressing/import-from-horus`;
+
+      const body =
+        horusActionModal === 'push'
+          ? {
+              branch_id: Number(horusActionBranchId),
+              cod_local_estoque: horusActionLocal.trim(),
+              only_unsynced: false,
+            }
+          : {
+              branch_id: Number(horusActionBranchId),
+              cod_local_estoque: horusActionLocal.trim(),
+              overwrite_existing: horusImportOverwrite,
+            };
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || 'Erro na operação Horus Direct.');
+      }
+
+      toast.success(data.message || 'Operação concluída com sucesso!');
+      setHorusActionModal(null);
+      fetchAddresses();
+    } catch (err: any) {
+      toast.error(err.message || 'Falha na comunicação com o Horus Direct.');
+    } finally {
+      setRunningHorusAction(false);
     }
   }
 
@@ -402,8 +565,7 @@ export default function AddressingPage() {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // Validação rígida de 10 MB no cliente (Mobile First & Proteção de Memória)
-    const MAX_SIZE = 10 * 1024 * 1024; // 10 MB
+    const MAX_SIZE = 10 * 1024 * 1024;
     if (file.size > MAX_SIZE) {
       toast.error(
         `O arquivo excede o limite máximo permitido de 10 MB (${(file.size / (1024 * 1024)).toFixed(1)} MB).`
@@ -468,6 +630,7 @@ export default function AddressingPage() {
       formData.append('branch_id', uploadBranchId);
       if (uploadLocalEstoque) formData.append('cod_local_estoque', uploadLocalEstoque);
       formData.append('mode', uploadMode);
+      formData.append('sync_horus', String(horusDirectEnabled && uploadSyncHorus));
 
       const res = await fetch(`${apiUrl}/addressing/upload`, {
         method: 'POST',
@@ -478,11 +641,13 @@ export default function AddressingPage() {
       if (res.ok) {
         const summary: UploadSummary = await res.json();
         setUploadSummary(summary);
+        const hsMsg = summary.horus_sync?.attempted
+          ? ` | Horus: ${summary.horus_sync.updated} atualizados, ${summary.horus_sync.inserted} criados`
+          : '';
         toast.success(
-          `Importação finalizada! ${summary.inserted} inseridos, ${summary.updated} atualizados.`
+          `Importação finalizada! ${summary.inserted} inseridos, ${summary.updated} atualizados.${hsMsg}`
         );
         setSelectedFile(null);
-        // Atualiza a lista na aba de gestão caso o usuário alterne
         fetchAddresses();
       } else {
         const err = await res.json();
@@ -495,11 +660,12 @@ export default function AddressingPage() {
     }
   }
 
-  // ─── Ações da Aba Coletor Mobile (Bipagem Offline) ───────────────────────
+  // ─── Ações da Aba Coletor Mobile (Bipagem Offline + Envio Direto Horus) ──
   async function handleCollectorScanSubmit(e: React.FormEvent) {
     e.preventDefault();
     const cleanIsbn = collectorIsbnInput.trim();
     const cleanAddr = collectorBaseAddress.trim().toUpperCase();
+    const qty = Math.max(1, Number(collectorQtyInput) || 1);
 
     if (!collectorBranchId) {
       toast.error('Selecione uma filial antes de bipar.');
@@ -520,6 +686,61 @@ export default function AddressingPage() {
 
     const currentBranch = branches.find((b) => b.id === Number(collectorBranchId));
 
+    // Modo Envio Imediato Online (grava direto no Cronuz + Horus Direct se marcado)
+    if (collectorInstantOnline && isOnline) {
+      setSyncingBatch(true);
+      try {
+        const token = getToken();
+        const res = await fetch(`${apiUrl}/addressing/sync-batch`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            items: [
+              {
+                branch_id: Number(collectorBranchId),
+                cod_local_estoque: collectorLocalEstoque.trim() || null,
+                isbn: cleanIsbn,
+                title: collectorTitleInput.trim() || null,
+                address: cleanAddr,
+                quantity: qty,
+                is_default: collectorIsDefault,
+                notes: collectorNotesInput.trim() || null,
+                scanned_at: new Date().toISOString(),
+              },
+            ],
+            mode: 'append',
+            sync_horus: horusDirectEnabled && collectorSyncHorus,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json();
+          throw new Error(err.detail || 'Falha ao gravar online.');
+        }
+        const result = await res.json();
+        if (result.horus_sync) setLastMobileHorusSync(result.horus_sync);
+        if (soundEnabled) playSuccessBeep();
+        const horusTag =
+          result.horus_sync?.attempted && (result.horus_sync.updated > 0 || result.horus_sync.inserted > 0)
+            ? ' · Gaveta atualizada no Horus!'
+            : '';
+        toast.success(`Gravado: ${cleanIsbn} (${qty} un.) → ${cleanAddr}${horusTag}`);
+        setCollectorIsbnInput('');
+        setCollectorTitleInput('');
+        setCollectorQtyInput(1);
+        isbnScanInputRef.current?.focus();
+        return;
+      } catch (err: any) {
+        if (soundEnabled) playWarningBeep();
+        toast.error(err.message || 'Erro no envio imediato. Salvando na fila local...');
+      } finally {
+        setSyncingBatch(false);
+      }
+    }
+
+    // Modo Padrão (Offline-First / Fila IndexedDB)
     try {
       await addPendingScan({
         branch_id: Number(collectorBranchId),
@@ -527,19 +748,20 @@ export default function AddressingPage() {
         cod_local_estoque: collectorLocalEstoque.trim() || undefined,
         address: cleanAddr,
         isbn: cleanIsbn,
+        quantity: qty,
+        is_default: collectorIsDefault,
         title: collectorTitleInput.trim() || undefined,
         notes: collectorNotesInput.trim() || undefined,
       });
 
       if (soundEnabled) playSuccessBeep();
-      toast.success(`Bipado: ${cleanIsbn} → ${cleanAddr}`);
+      toast.success(`Bipado: ${cleanIsbn} (${qty} un.) → ${cleanAddr}`);
 
-      // Reseta campo de ISBN e mantém foco e seleção
       setCollectorIsbnInput('');
       setCollectorTitleInput('');
+      setCollectorQtyInput(1);
       isbnScanInputRef.current?.focus();
 
-      // Recarrega fila
       refreshPendingQueue();
     } catch (err) {
       console.error(err);
@@ -560,6 +782,7 @@ export default function AddressingPage() {
     }
 
     setSyncingBatch(true);
+    setLastMobileHorusSync(null);
     try {
       const token = getToken();
       const itemsToSync = pendingScans.map((s) => ({
@@ -569,6 +792,8 @@ export default function AddressingPage() {
         horus_cod_item: s.horus_cod_item,
         title: s.title,
         address: s.address,
+        quantity: s.quantity ?? 1,
+        is_default: Boolean(s.is_default),
         notes: s.notes,
         scanned_at: s.scanned_at,
       }));
@@ -582,15 +807,19 @@ export default function AddressingPage() {
         body: JSON.stringify({
           items: itemsToSync,
           mode: 'append',
+          sync_horus: horusDirectEnabled && collectorSyncHorus,
         }),
       });
 
       if (res.ok) {
         const result = await res.json();
+        if (result.horus_sync) setLastMobileHorusSync(result.horus_sync);
+        const hsMsg = result.horus_sync?.attempted
+          ? ` | Horus: ${result.horus_sync.updated} atualizados, ${result.horus_sync.inserted} criados`
+          : '';
         toast.success(
-          `Sincronizado com sucesso! ${result.inserted_count} novos, ${result.updated_count} atualizados.`
+          `Sincronizado! ${result.inserted_count} novos, ${result.updated_count} atualizados.${hsMsg}`
         );
-        // Limpa registros do IndexedDB
         await clearPendingScans();
         await refreshPendingQueue();
         fetchAddresses();
@@ -626,32 +855,43 @@ export default function AddressingPage() {
     }
   }
 
-  // Filiais selecionadas atuais para locais de estoque
   const selectedUploadBranch = branches.find((b) => b.id === Number(uploadBranchId));
   const selectedCollectorBranch = branches.find((b) => b.id === Number(collectorBranchId));
   const selectedFilterBranch = branches.find((b) => b.id === Number(selectedBranchFilter));
   const selectedModalBranch = branches.find((b) => b.id === Number(modalBranchId));
+  const selectedHorusActionBranch = branches.find((b) => b.id === Number(horusActionBranchId));
+
+  const uploadLocals = getBranchLocals(selectedUploadBranch);
+  const collectorLocals = getBranchLocals(selectedCollectorBranch);
+  const filterLocals = getBranchLocals(selectedFilterBranch);
+  const modalLocals = getBranchLocals(selectedModalBranch);
+  const horusActionLocals = getBranchLocals(selectedHorusActionBranch);
 
   return (
     <div className="space-y-6 pb-20">
-      {/* ─── HEADER PRINCIPAL COM STATUS ONLINE/OFFLINE ─── */}
+      {/* ─── HEADER PRINCIPAL COM STATUS ONLINE/OFFLINE & HORUS DIRECT ─── */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
         <div className="flex items-center gap-3">
           <div className="w-12 h-12 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0 shadow-xs">
             <MapPin className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+            <h1 className="text-xl font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2 flex-wrap">
               Endereçamento de Produtos
+              {horusDirectEnabled && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                  <Database className="w-3.5 h-3.5" />
+                  Horus Direct Conectado
+                </span>
+              )}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Localização física multi-endereço integrada ao estoque das filiais
+              Multi-endereço com saldo distribuído no Cronuz e sincronização do endereço padrão para gavetas (<code>ITENS_LOCAL</code>) no Horus
             </p>
           </div>
         </div>
 
-        {/* Status de Conexão e Fila Offline */}
-        <div className="flex items-center gap-3 self-start sm:self-center">
+        <div className="flex items-center gap-2.5 self-start sm:self-center">
           <div
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold ${
               isOnline
@@ -676,7 +916,7 @@ export default function AddressingPage() {
       <div className="flex overflow-x-auto gap-2 p-1.5 bg-slate-100 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-800">
         <button
           onClick={() => setActiveTab('gestao')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-xs sm:text-sm whitespace-nowrap transition-all flex-1 justify-center ${
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-[13px] sm:text-sm whitespace-nowrap transition-all flex-1 justify-center ${
             activeTab === 'gestao'
               ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs font-bold'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -688,7 +928,7 @@ export default function AddressingPage() {
 
         <button
           onClick={() => setActiveTab('planilha')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-xs sm:text-sm whitespace-nowrap transition-all flex-1 justify-center ${
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-[13px] sm:text-sm whitespace-nowrap transition-all flex-1 justify-center ${
             activeTab === 'planilha'
               ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs font-bold'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -700,7 +940,7 @@ export default function AddressingPage() {
 
         <button
           onClick={() => setActiveTab('coletor')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-xs sm:text-sm whitespace-nowrap transition-all flex-1 justify-center relative ${
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-[13px] sm:text-sm whitespace-nowrap transition-all flex-1 justify-center relative ${
             activeTab === 'coletor'
               ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs font-bold'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -719,12 +959,10 @@ export default function AddressingPage() {
       {/* ─────────────────────────────────────────────────────────────────── */}
       {activeTab === 'gestao' && (
         <div className="space-y-4">
-          {/* Barra de Filtros e Ações */}
           <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
             <form onSubmit={handleSearchSubmit} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {/* Filtro Filial */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
                   Filial
                 </label>
                 <select
@@ -734,7 +972,7 @@ export default function AddressingPage() {
                     setSelectedLocalFilter('');
                     setPage(1);
                   }}
-                  className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                  className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                 >
                   <option value="">Todas as Filiais</option>
                   {branches.map((b) => (
@@ -745,9 +983,8 @@ export default function AddressingPage() {
                 </select>
               </div>
 
-              {/* Filtro Local Estoque */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
                   Local de Estoque
                 </label>
                 <select
@@ -756,21 +993,20 @@ export default function AddressingPage() {
                     setSelectedLocalFilter(e.target.value);
                     setPage(1);
                   }}
-                  disabled={!selectedBranchFilter || !selectedFilterBranch?.cod_local_estoque?.length}
-                  className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+                  disabled={!selectedBranchFilter || filterLocals.length === 0}
+                  className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
                 >
                   <option value="">Todos os Locais</option>
-                  {selectedFilterBranch?.cod_local_estoque?.map((loc, idx) => (
-                    <option key={idx} value={loc}>
+                  {filterLocals.map((loc) => (
+                    <option key={loc} value={loc}>
                       Local {loc}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {/* Busca por ISBN / Endereço / Título */}
               <div className="sm:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
                   Buscar ISBN, Título ou Endereço
                 </label>
                 <div className="flex gap-2">
@@ -781,12 +1017,12 @@ export default function AddressingPage() {
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
                       placeholder="Ex: 97885..., RUA-A, O Alquimista..."
-                      className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 pl-9 pr-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 pl-9 pr-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
                   <button
                     type="submit"
-                    className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors shrink-0"
+                    className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[13px] font-bold transition-colors shrink-0"
                   >
                     Filtrar
                   </button>
@@ -796,7 +1032,7 @@ export default function AddressingPage() {
 
             {/* Linha de Botões de Ação */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-3">
                 {selectedIds.length > 0 && (
                   <button
                     onClick={handleBatchDelete}
@@ -807,12 +1043,64 @@ export default function AddressingPage() {
                     <span>Excluir Selecionados ({selectedIds.length})</span>
                   </button>
                 )}
+
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyDefaultFilter}
+                    onChange={(e) => {
+                      setOnlyDefaultFilter(e.target.checked);
+                      setPage(1);
+                    }}
+                    className="rounded border-slate-300 text-amber-500 focus:ring-amber-500"
+                  />
+                  <span>Apenas Endereço Padrão (Horus)</span>
+                </label>
+
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  Total: <strong>{totalCount}</strong> item(ns)
+                  Total: <strong>{totalCount}</strong> registro(s)
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {horusDirectEnabled && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedBranchFilter) {
+                          setHorusActionBranchId(selectedBranchFilter);
+                          const br = branches.find((b) => String(b.id) === selectedBranchFilter);
+                          setHorusActionLocal(selectedLocalFilter || getBranchLocals(br)[0] || '');
+                        }
+                        setHorusActionModal('import');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors"
+                      title="Puxar gavetas preenchidas do Horus (ITENS_LOCAL.NOM_GAVETA) para o Cronuz"
+                    >
+                      <CloudDownload className="w-4 h-4 text-teal-600" />
+                      <span>Importar Gavetas Horus</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedBranchFilter) {
+                          setHorusActionBranchId(selectedBranchFilter);
+                          const br = branches.find((b) => String(b.id) === selectedBranchFilter);
+                          setHorusActionLocal(selectedLocalFilter || getBranchLocals(br)[0] || '');
+                        }
+                        setHorusActionModal('push');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold transition-colors"
+                      title="Enviar todos os Endereços Padrão (is_default=true) para ITENS_LOCAL.NOM_GAVETA no Horus"
+                    >
+                      <CloudUpload className="w-4 h-4" />
+                      <span>Subir Padrões → Horus</span>
+                    </button>
+                  </>
+                )}
+
                 <button
                   onClick={fetchAddresses}
                   disabled={loadingAddresses}
@@ -823,7 +1111,7 @@ export default function AddressingPage() {
                 </button>
                 <button
                   onClick={handleOpenCreateModal}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[13px] font-bold shadow-xs transition-colors"
                 >
                   <Plus className="w-4 h-4" />
                   <span>Novo Endereço</span>
@@ -832,12 +1120,12 @@ export default function AddressingPage() {
             </div>
           </div>
 
-          {/* Tabela de Dados (Mobile First com overflow-x-auto e visual responsivo) */}
+          {/* Tabela de Dados */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                  <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                     <th className="py-3 px-4 w-10 text-center">
                       <input
                         type="checkbox"
@@ -848,15 +1136,16 @@ export default function AddressingPage() {
                     </th>
                     <th className="py-3 px-4">Produto (ISBN / Título)</th>
                     <th className="py-3 px-4">Filial / Local</th>
-                    <th className="py-3 px-4 text-center">Endereço Físico</th>
+                    <th className="py-3 px-4 text-center">Endereço / Gaveta</th>
+                    <th className="py-3 px-4 text-center">Qtd / Saldo Dividido</th>
                     <th className="py-3 px-4">Observações</th>
                     <th className="py-3 px-4 text-right">Ações</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
                   {loadingAddresses && (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-slate-400 text-xs">
+                      <td colSpan={7} className="py-12 text-center text-slate-400 text-xs">
                         <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-indigo-500" />
                         Carregando endereçamentos...
                       </td>
@@ -865,7 +1154,7 @@ export default function AddressingPage() {
 
                   {!loadingAddresses && addresses.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-slate-400 text-xs">
+                      <td colSpan={7} className="py-12 text-center text-slate-400 text-xs">
                         <MapPin className="w-8 h-8 opacity-30 mx-auto mb-2" />
                         Nenhum produto endereçado encontrado para os filtros selecionados.
                       </td>
@@ -875,6 +1164,7 @@ export default function AddressingPage() {
                   {!loadingAddresses &&
                     addresses.map((item) => {
                       const isSelected = selectedIds.includes(item.id);
+                      const multiCount = item.isbn_address_count || 1;
                       return (
                         <tr
                           key={item.id}
@@ -891,42 +1181,89 @@ export default function AddressingPage() {
                             />
                           </td>
                           <td className="py-3 px-4">
-                            <div className="font-semibold text-slate-800 dark:text-slate-100 text-xs">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100">
                               {item.title || 'Produto sem título'}
                             </div>
-                            <div className="flex items-center gap-2 mt-0.5">
-                              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                                ISBN: {item.isbn}
+                            <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                                {item.isbn}
                               </span>
                               {item.horus_cod_item && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
+                                <span className="text-xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 font-mono">
                                   Cód: {item.horus_cod_item}
                                 </span>
                               )}
                             </div>
                           </td>
                           <td className="py-3 px-4">
-                            <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                            <div className="text-[13px] font-medium text-slate-700 dark:text-slate-300">
                               {item.branch_name || `Filial #${item.branch_id}`}
                             </div>
                             {item.cod_local_estoque && (
-                              <span className="text-[10px] text-slate-400 font-mono">
-                                Local: {item.cod_local_estoque}
+                              <span className="text-xs text-slate-400 font-mono">
+                                Local {item.cod_local_estoque}
                               </span>
                             )}
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-mono text-xs font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shadow-2xs">
-                              <MapPin className="w-3 h-3 shrink-0 opacity-70" />
-                              {item.address}
-                            </span>
+                            <div className="inline-flex flex-col items-center gap-1">
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-mono text-xs font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                <MapPin className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                                {item.address}
+                              </span>
+                              <div className="flex items-center gap-1 flex-wrap justify-center">
+                                {item.is_default && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                                    title="Endereço padrão adotado como Gaveta (NOM_GAVETA) no Horus"
+                                  >
+                                    <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
+                                    Padrão Horus
+                                  </span>
+                                )}
+                                {item.horus_synced_at && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                                    title={`Sincronizado no Horus em ${new Date(item.horus_synced_at).toLocaleString('pt-BR')}`}
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    Horus OK
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <div className="font-mono font-bold text-slate-800 dark:text-slate-100">
+                              {item.quantity} un.
+                            </div>
+                            {multiCount > 1 && (
+                              <div className="text-xs text-indigo-600 dark:text-indigo-400 font-medium mt-0.5">
+                                {multiCount} endereços · Total: {item.total_isbn_quantity ?? item.quantity} un.
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-xs text-slate-500 dark:text-slate-400 max-w-xs truncate">
                             {item.notes || '—'}
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="flex items-center justify-end gap-1">
+                              {!item.is_default && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetDefault(item)}
+                                  className="p-1.5 text-slate-400 hover:text-amber-500 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors"
+                                  title={
+                                    horusDirectEnabled
+                                      ? 'Definir como Endereço Padrão e atualizar Gaveta no Horus'
+                                      : 'Definir como Endereço Padrão'
+                                  }
+                                >
+                                  <Star className="w-4 h-4" />
+                                </button>
+                              )}
                               <button
+                                type="button"
                                 onClick={() => handleOpenEditModal(item)}
                                 className="p-1.5 text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                                 title="Editar"
@@ -934,6 +1271,7 @@ export default function AddressingPage() {
                                 <Edit className="w-4 h-4" />
                               </button>
                               <button
+                                type="button"
                                 onClick={() => handleDeleteSingle(item.id)}
                                 className="p-1.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                                 title="Excluir"
@@ -949,7 +1287,6 @@ export default function AddressingPage() {
               </table>
             </div>
 
-            {/* Paginação */}
             {totalPages > 1 && (
               <div className="p-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
                 <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -982,7 +1319,6 @@ export default function AddressingPage() {
       {/* ─────────────────────────────────────────────────────────────────── */}
       {activeTab === 'planilha' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Card de Configuração e Envio */}
           <div className="lg:col-span-2 bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-6">
             <div>
               <h2 className="text-base font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -990,62 +1326,68 @@ export default function AddressingPage() {
                 Upload de Planilha de Endereçamento
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Importe planilhas Excel (.xlsx) ou CSV para atualizar a localização física em lote.
+                Importe planilhas Excel (.xlsx) ou CSV para atualizar endereços multi-posição e gavetas em lote.
               </p>
             </div>
 
             <form onSubmit={handleUploadSubmit} className="space-y-4">
-              {/* Seleção de Filial */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Filial de Destino <span className="text-red-500">*</span>
-                </label>
-                <select
-                  value={uploadBranchId}
-                  onChange={(e) => {
-                    setUploadBranchId(e.target.value);
-                    setUploadLocalEstoque('');
-                  }}
-                  required
-                  className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="">Selecione a Filial...</option>
-                  {branches.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Seleção de Local de Estoque da Filial (se houver configurado) */}
-              {selectedUploadBranch?.cod_local_estoque && selectedUploadBranch.cod_local_estoque.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Local de Estoque Padrão (Opcional)
+                    Filial de Destino <span className="text-red-500">*</span>
                   </label>
                   <select
-                    value={uploadLocalEstoque}
-                    onChange={(e) => setUploadLocalEstoque(e.target.value)}
-                    className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    value={uploadBranchId}
+                    onChange={(e) => {
+                      setUploadBranchId(e.target.value);
+                      const br = branches.find((b) => String(b.id) === e.target.value);
+                      setUploadLocalEstoque(getBranchLocals(br)[0] || '');
+                    }}
+                    required
+                    className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                   >
-                    <option value="">Nenhum (usar coluna da planilha ou sem local específico)</option>
-                    {selectedUploadBranch.cod_local_estoque.map((loc, idx) => (
-                      <option key={idx} value={loc}>
-                        Local {loc}
+                    <option value="">Selecione a Filial...</option>
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
                       </option>
                     ))}
                   </select>
-                  <p className="text-[11px] text-slate-400 mt-1">
-                    Se preenchido, os registros da planilha sem coluna de local assumirão este valor.
-                  </p>
                 </div>
-              )}
 
-              {/* Modo de Importação: Append vs Overwrite */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Local de Estoque Padrão {horusDirectEnabled && uploadSyncHorus ? <span className="text-red-500">*</span> : '(Opcional)'}
+                  </label>
+                  {uploadLocals.length > 0 ? (
+                    <select
+                      value={uploadLocalEstoque}
+                      onChange={(e) => setUploadLocalEstoque(e.target.value)}
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="">Usar coluna da planilha</option>
+                      {uploadLocals.map((loc) => (
+                        <option key={loc} value={loc}>
+                          Local {loc}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={uploadLocalEstoque}
+                      onChange={(e) => setUploadLocalEstoque(e.target.value)}
+                      placeholder="Ex: 1"
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Modo de Importação */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Modo de Importação
+                  Modo de Importação no Cronuz
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label
@@ -1064,9 +1406,9 @@ export default function AddressingPage() {
                       className="mt-0.5 text-indigo-600 focus:ring-indigo-500"
                     />
                     <div>
-                      <div className="text-xs font-bold">Acrescentar / Atualizar (Append)</div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        Mantém os endereços existentes e adiciona os novos (ou atualiza notas/título).
+                      <div className="text-[13px] font-bold">Acrescentar / Atualizar (Append)</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Mantém endereços existentes e adiciona/atualiza os da planilha.
                       </div>
                     </div>
                   </label>
@@ -1087,18 +1429,39 @@ export default function AddressingPage() {
                       className="mt-0.5 text-amber-600 focus:ring-amber-500"
                     />
                     <div>
-                      <div className="text-xs font-bold text-amber-600 dark:text-amber-400">
+                      <div className="text-[13px] font-bold text-amber-600 dark:text-amber-400">
                         Substituir Todos (Overwrite)
                       </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        Apaga os endereços desta filial antes de inserir a nova carga da planilha.
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Apaga os endereços desta filial/local antes de gravar a planilha.
                       </div>
                     </div>
                   </label>
                 </div>
               </div>
 
-              {/* Upload Dropzone / Seletor de Arquivo */}
+              {/* Opção Horus Direct */}
+              {horusDirectEnabled && (
+                <label className="flex items-start gap-3 p-4 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={uploadSyncHorus}
+                    onChange={(e) => setUploadSyncHorus(e.target.checked)}
+                    className="mt-0.5 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                  />
+                  <div className="text-xs">
+                    <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5 text-[13px]">
+                      <Database className="w-4 h-4" />
+                      Atualizar Gavetas (ITENS_LOCAL.NOM_GAVETA) direto no Horus Direct
+                    </div>
+                    <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
+                      Após importar no Cronuz, envia automaticamente o <strong>Endereço Padrão</strong> (coluna <code>PADRAO=SIM</code> ou maior quantidade) de cada ISBN direto para as gavetas no Horus ({horusDatabase}).
+                    </p>
+                  </div>
+                </label>
+              )}
+
+              {/* Upload Dropzone */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                   Arquivo da Planilha (.xlsx ou .csv) <span className="text-red-500">*</span>
@@ -1113,10 +1476,10 @@ export default function AddressingPage() {
                   />
                   <label htmlFor="sheetFileInput" className="cursor-pointer block space-y-2">
                     <FileSpreadsheet className="w-10 h-10 mx-auto text-indigo-500 opacity-80" />
-                    <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    <div className="text-[13px] font-bold text-slate-700 dark:text-slate-200">
                       {selectedFile ? selectedFile.name : 'Clique para selecionar a planilha'}
                     </div>
-                    <div className="text-[11px] text-slate-400">
+                    <div className="text-xs text-slate-400">
                       {selectedFile
                         ? `${(selectedFile.size / 1024).toFixed(1)} KB selecionado`
                         : 'Formatos aceitos: .xlsx, .csv · Limite máximo: 10 MB'}
@@ -1125,12 +1488,11 @@ export default function AddressingPage() {
                 </div>
               </div>
 
-              {/* Botão de Envio */}
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="submit"
                   disabled={uploading || !selectedFile || !uploadBranchId}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition-colors"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-[13px] font-bold shadow-xs transition-colors"
                 >
                   {uploading ? (
                     <>
@@ -1140,14 +1502,13 @@ export default function AddressingPage() {
                   ) : (
                     <>
                       <Upload className="w-4 h-4" />
-                      <span>Iniciar Importação</span>
+                      <span>{horusDirectEnabled && uploadSyncHorus ? 'Importar e Atualizar Horus' : 'Iniciar Importação'}</span>
                     </>
                   )}
                 </button>
               </div>
             </form>
 
-            {/* Relatório / Resumo da Importação */}
             {uploadSummary && (
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
                 <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
@@ -1156,44 +1517,44 @@ export default function AddressingPage() {
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                   <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                    <div className="text-slate-400 text-[10px] uppercase font-bold">Total Linhas</div>
-                    <div className="text-base font-bold text-slate-800 dark:text-slate-100">
-                      {uploadSummary.total_rows}
-                    </div>
+                    <div className="text-slate-400 text-xs font-bold">Total Linhas</div>
+                    <div className="text-base font-bold text-slate-800 dark:text-slate-100">{uploadSummary.total_rows}</div>
                   </div>
                   <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800">
-                    <div className="text-emerald-700 dark:text-emerald-400 text-[10px] uppercase font-bold">
-                      Inseridos
-                    </div>
-                    <div className="text-base font-bold text-emerald-800 dark:text-emerald-300">
-                      {uploadSummary.inserted}
-                    </div>
+                    <div className="text-emerald-700 dark:text-emerald-400 text-xs font-bold">Inseridos</div>
+                    <div className="text-base font-bold text-emerald-800 dark:text-emerald-300">{uploadSummary.inserted}</div>
                   </div>
                   <div className="p-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800">
-                    <div className="text-blue-700 dark:text-blue-400 text-[10px] uppercase font-bold">
-                      Atualizados
-                    </div>
-                    <div className="text-base font-bold text-blue-800 dark:text-blue-300">
-                      {uploadSummary.updated}
-                    </div>
+                    <div className="text-blue-700 dark:text-blue-400 text-xs font-bold">Atualizados</div>
+                    <div className="text-base font-bold text-blue-800 dark:text-blue-300">{uploadSummary.updated}</div>
                   </div>
                   <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800">
-                    <div className="text-amber-700 dark:text-amber-400 text-[10px] uppercase font-bold">
-                      Ignorados
-                    </div>
-                    <div className="text-base font-bold text-amber-800 dark:text-amber-300">
-                      {uploadSummary.skipped}
-                    </div>
+                    <div className="text-amber-700 dark:text-amber-400 text-xs font-bold">Ignorados</div>
+                    <div className="text-base font-bold text-amber-800 dark:text-amber-300">{uploadSummary.skipped}</div>
                   </div>
                 </div>
 
+                {uploadSummary.horus_sync?.attempted && (
+                  <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-900 dark:text-indigo-200 space-y-1">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5" />
+                      Atualização Direta de Gavetas no Horus (ITENS_LOCAL)
+                    </div>
+                    <p>
+                      • Atualizadas: <strong>{uploadSummary.horus_sync.updated}</strong> · Criadas:{' '}
+                      <strong>{uploadSummary.horus_sync.inserted}</strong> · Não encontradas no Horus:{' '}
+                      <strong>{uploadSummary.horus_sync.not_found}</strong>
+                    </p>
+                  </div>
+                )}
+
                 {uploadSummary.errors && uploadSummary.errors.length > 0 && (
                   <div className="mt-3 space-y-1">
-                    <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                    <div className="text-xs font-bold text-amber-700 dark:text-amber-400 flex items-center gap-1">
                       <AlertCircle className="w-3.5 h-3.5" />
                       <span>Avisos / Inconsistências na leitura:</span>
                     </div>
-                    <ul className="text-[11px] text-slate-600 dark:text-slate-400 max-h-32 overflow-y-auto space-y-0.5 pl-4 list-disc font-mono">
+                    <ul className="text-xs text-slate-600 dark:text-slate-400 max-h-32 overflow-y-auto space-y-0.5 pl-4 list-disc font-mono">
                       {uploadSummary.errors.map((err, i) => (
                         <li key={i}>{err}</li>
                       ))}
@@ -1212,51 +1573,46 @@ export default function AddressingPage() {
                 Modelo da Planilha
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Baixe o modelo com cabeçalhos pré-formatados e exemplos prontos.
+                Baixe o modelo com cabeçalhos atualizados (incluindo Quantidade dividida e Padrão Horus).
               </p>
             </div>
 
             <button
               onClick={handleDownloadTemplate}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors border border-slate-200 dark:border-slate-700"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-[13px] font-bold transition-colors border border-slate-200 dark:border-slate-700"
             >
               <Download className="w-4 h-4" />
               <span>Baixar Planilha Modelo (.xlsx)</span>
             </button>
 
             <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-3">
-              <h4 className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                Colunas Reconhecidas:
-              </h4>
+              <h4 className="text-xs font-bold text-slate-700 dark:text-slate-300">Colunas Reconhecidas:</h4>
               <ul className="text-xs text-slate-600 dark:text-slate-400 space-y-1.5 list-disc pl-4">
                 <li>
                   <strong className="text-slate-800 dark:text-slate-200 font-mono">ISBN</strong> ou{' '}
                   <span className="font-mono">CODIGO DE BARRAS</span> (Obrigatório)
                 </li>
                 <li>
-                  <strong className="text-slate-800 dark:text-slate-200 font-mono">ENDERECO</strong> (Obrigatório, ex:
-                  RUA-A-01, P-02)
+                  <strong className="text-slate-800 dark:text-slate-200 font-mono">ENDERECO</strong> /{' '}
+                  <span className="font-mono">GAVETA</span> (Obrigatório, ex: ESTANTE-B-05)
                 </li>
                 <li>
-                  <span className="font-mono">TITULO</span> (Opcional)
+                  <strong className="text-slate-800 dark:text-slate-200 font-mono">QUANTIDADE</strong> (Opcional, ex: 1 na Vitrine, 5 na Estante)
                 </li>
                 <li>
-                  <span className="font-mono">COD_ITEM</span> (Código interno no Horus, opcional)
+                  <strong className="text-slate-800 dark:text-slate-200 font-mono">PADRAO</strong> (Opcional: <code>SIM</code>/<code>NAO</code> — define qual gaveta vai para o Horus)
                 </li>
                 <li>
-                  <span className="font-mono">COD_LOCAL_ESTOQUE</span> (Opcional, ex: 001)
-                </li>
-                <li>
-                  <span className="font-mono">OBSERVACOES</span> (Opcional)
+                  <span className="font-mono">TITULO</span>, <span className="font-mono">COD_ITEM</span>,{' '}
+                  <span className="font-mono">COD_LOCAL_ESTOQUE</span>, <span className="font-mono">OBSERVACOES</span>
                 </li>
               </ul>
             </div>
 
-            <div className="p-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/40 text-[11px] text-indigo-900 dark:text-indigo-300 space-y-1">
-              <p className="font-bold">Dica de Multi-endereço:</p>
+            <div className="p-3.5 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/40 text-xs text-indigo-900 dark:text-indigo-300 space-y-1">
+              <p className="font-bold">Multi-endereço Cronuz ↔ Horus:</p>
               <p>
-                O mesmo ISBN pode estar em mais de uma linha com endereços diferentes (ex: Rua A e Vitrine). O sistema
-                salva e exibe todas as posições físicas do produto.
+                Um mesmo ISBN pode ter várias linhas com quantidades divididas (ex: 1 na Vitrine + 5 na Estante). O Cronuz guarda todos os endereços e adota 1 como <strong>Padrão</strong> para atualizar a gaveta no Horus.
               </p>
             </div>
           </div>
@@ -1264,16 +1620,15 @@ export default function AddressingPage() {
       )}
 
       {/* ─────────────────────────────────────────────────────────────────── */}
-      {/* ─── ABA 3: COLETOR MOBILE (BIPAGEM OFFLINE) ────────────────────── */}
+      {/* ─── ABA 3: COLETOR MOBILE (BIPAGEM OFFLINE + DIRETO HORUS) ────── */}
       {/* ─────────────────────────────────────────────────────────────────── */}
       {activeTab === 'coletor' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Painel de Bipagem Mobile-First */}
           <div className="lg:col-span-2 space-y-4">
-            {/* Bloco de Configuração da Posição / Prateleira Atual */}
+            {/* Bloco 1: Ponto Físico */}
             <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
                   1. Configuração do Ponto Físico
                 </span>
                 <button
@@ -1296,18 +1651,16 @@ export default function AddressingPage() {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {/* Filial */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                    Filial
-                  </label>
+                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">Filial</label>
                   <select
                     value={collectorBranchId}
                     onChange={(e) => {
                       setCollectorBranchId(e.target.value);
-                      setCollectorLocalEstoque('');
+                      const br = branches.find((b) => String(b.id) === e.target.value);
+                      setCollectorLocalEstoque(getBranchLocals(br)[0] || '');
                     }}
-                    className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 font-semibold focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 font-semibold focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                   >
                     {branches.map((b) => (
                       <option key={b.id} value={b.id}>
@@ -1317,51 +1670,139 @@ export default function AddressingPage() {
                   </select>
                 </div>
 
-                {/* Local de Estoque */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">
                     Local de Estoque
                   </label>
-                  <select
-                    value={collectorLocalEstoque}
-                    onChange={(e) => setCollectorLocalEstoque(e.target.value)}
-                    disabled={!selectedCollectorBranch?.cod_local_estoque?.length}
-                    className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 font-semibold focus:outline-hidden focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
-                  >
-                    <option value="">Geral / Sem Local</option>
-                    {selectedCollectorBranch?.cod_local_estoque?.map((loc, idx) => (
-                      <option key={idx} value={loc}>
-                        Local {loc}
-                      </option>
-                    ))}
-                  </select>
+                  {collectorLocals.length > 0 ? (
+                    <select
+                      value={collectorLocalEstoque}
+                      onChange={(e) => setCollectorLocalEstoque(e.target.value)}
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 font-semibold focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="">Geral / Sem Local</option>
+                      {collectorLocals.map((loc) => (
+                        <option key={loc} value={loc}>
+                          Local {loc}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={collectorLocalEstoque}
+                      onChange={(e) => setCollectorLocalEstoque(e.target.value)}
+                      placeholder="Ex: 1"
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 font-semibold"
+                    />
+                  )}
                 </div>
 
-                {/* Endereço Base / Prateleira */}
                 <div>
-                  <label className="block text-[11px] font-bold text-indigo-600 dark:text-indigo-400 mb-1">
-                    Endereço / Prateleira Atual <span className="text-red-500">*</span>
+                  <label className="block text-xs font-bold text-indigo-600 dark:text-indigo-400 mb-1">
+                    Endereço / Gaveta Atual <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="text"
                     value={collectorBaseAddress}
                     onChange={(e) => setCollectorBaseAddress(e.target.value.toUpperCase())}
                     placeholder="Ex: RUA-A-01, EST-02"
-                    className="w-full text-xs font-mono font-bold uppercase rounded-xl border-2 border-indigo-400 dark:border-indigo-600 bg-indigo-50/40 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    className="w-full text-[13px] font-mono font-bold uppercase rounded-xl border-2 border-indigo-400 dark:border-indigo-600 bg-indigo-50/40 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
               </div>
+
+              {/* Opções Mobile: Quantidade + Padrão + Direto no Horus */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <span className="text-xs font-bold text-slate-600 dark:text-slate-300">Qtd neste Endereço:</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setCollectorQtyInput((q) => Math.max(1, q - 1))}
+                      className="w-8 h-8 rounded-lg border border-slate-300 dark:border-slate-600 flex items-center justify-center bg-white dark:bg-slate-900 hover:bg-slate-100"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      value={collectorQtyInput}
+                      onChange={(e) => setCollectorQtyInput(Math.max(1, parseInt(e.target.value) || 1))}
+                      className="w-16 text-center text-sm font-mono font-bold rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 py-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCollectorQtyInput((q) => q + 1)}
+                      className="w-8 h-8 rounded-lg border border-slate-300 dark:border-slate-600 flex items-center justify-center bg-white dark:bg-slate-900 hover:bg-slate-100"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={collectorIsDefault}
+                    onChange={(e) => setCollectorIsDefault(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-500 focus:ring-amber-500 h-4 w-4"
+                  />
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                    <Star className="w-3.5 h-3.5 text-amber-500" />
+                    Definir como Padrão (Gaveta Horus)
+                  </span>
+                </label>
+              </div>
+
+              {/* Toggles Horus Direct & Online Instantâneo */}
+              <div className="flex flex-wrap gap-3">
+                {horusDirectEnabled && (
+                  <label className="flex-1 min-w-[220px] flex items-center gap-2.5 p-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={collectorSyncHorus}
+                      onChange={(e) => setCollectorSyncHorus(e.target.checked)}
+                      className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                    />
+                    <span className="text-xs font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 shrink-0" />
+                      Atualizar Gaveta direto no Horus Direct
+                    </span>
+                  </label>
+                )}
+
+                <label className="flex-1 min-w-[220px] flex items-center gap-2.5 p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={collectorInstantOnline}
+                    onChange={(e) => setCollectorInstantOnline(e.target.checked)}
+                    disabled={!isOnline}
+                    className="rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500 h-4 w-4"
+                  />
+                  <span className="text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 shrink-0" />
+                    Envio imediato ao bipar (Online)
+                  </span>
+                </label>
+              </div>
             </div>
 
-            {/* Bloco de Bipagem Rápida */}
+            {/* Bloco 2: Bipagem Rápida */}
             <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border-2 border-indigo-500/40 dark:border-indigo-500/30 shadow-md space-y-4">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
                   <Barcode className="w-4 h-4" />
                   2. Bipagem Consecutiva (Leitor / Teclado)
                 </span>
-                <span className="text-[11px] text-slate-400">
-                  {isOnline ? 'Online / Gravação Imediata' : 'Modo Offline Ativo'}
+                <span className="text-xs text-slate-400">
+                  {collectorInstantOnline && isOnline
+                    ? horusDirectEnabled && collectorSyncHorus
+                      ? 'Online · Grava Cronuz + Horus na hora'
+                      : 'Online · Gravação Imediata'
+                    : isOnline
+                    ? 'Fila Local + Sincronização em Lote'
+                    : 'Modo Offline Ativo'}
                 </span>
               </div>
 
@@ -1374,11 +1815,12 @@ export default function AddressingPage() {
                     onChange={(e) => setCollectorIsbnInput(e.target.value)}
                     placeholder="Bipe o código de barras ou digite o ISBN..."
                     autoFocus
-                    className="w-full text-base sm:text-lg font-mono font-bold rounded-2xl border-2 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white px-4 py-3.5 focus:outline-hidden focus:ring-4 focus:ring-indigo-500/30 focus:border-indigo-600"
+                    className="w-full text-base sm:text-lg font-mono font-bold rounded-2xl border-2 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white px-4 py-3.5 pr-28 focus:outline-hidden focus:ring-4 focus:ring-indigo-500/30 focus:border-indigo-600"
                   />
                   <button
                     type="submit"
-                    className="absolute right-2 top-2 bottom-2 px-5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1"
+                    disabled={syncingBatch}
+                    className="absolute right-2 top-2 bottom-2 px-5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1"
                   >
                     <span>Gravar</span>
                     <ArrowRight className="w-4 h-4" />
@@ -1391,21 +1833,20 @@ export default function AddressingPage() {
                     value={collectorTitleInput}
                     onChange={(e) => setCollectorTitleInput(e.target.value)}
                     placeholder="Título do produto (opcional)"
-                    className="text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
+                    className="text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
                   />
                   <input
                     type="text"
                     value={collectorNotesInput}
                     onChange={(e) => setCollectorNotesInput(e.target.value)}
                     placeholder="Observação rápida (opcional)"
-                    className="text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
+                    className="text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
                   />
                 </div>
               </form>
 
-              <p className="text-[11px] text-slate-400">
-                Pressione <strong>Enter</strong> ou acione o gatilho da pistola de código de barras. O sistema limpa o
-                campo e emite um bipe sonoro de confirmação.
+              <p className="text-xs text-slate-400">
+                Pressione <strong>Enter</strong> ou acione o gatilho da pistola de código de barras. Bips repetidos do mesmo ISBN no mesmo endereço somam automaticamente a quantidade.
               </p>
             </div>
           </div>
@@ -1424,42 +1865,48 @@ export default function AddressingPage() {
               </div>
 
               {pendingScans.length > 0 && (
-                <button
-                  onClick={handleClearAllLocal}
-                  className="text-[11px] text-red-500 hover:text-red-700 font-semibold"
-                >
+                <button onClick={handleClearAllLocal} className="text-xs text-red-500 hover:text-red-700 font-semibold">
                   Limpar
                 </button>
               )}
             </div>
 
-            {/* Botão Principal de Sincronização */}
             <button
               onClick={handleSyncBatch}
               disabled={syncingBatch || pendingScans.length === 0 || !isOnline}
-              className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl font-bold text-xs sm:text-sm text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 transition-all shadow-md"
+              className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl font-bold text-[13px] text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 transition-all shadow-md"
             >
               {syncingBatch ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Sincronizando com o Servidor...</span>
+                  <span>Sincronizando...</span>
                 </>
               ) : (
                 <>
                   <Upload className="w-4 h-4" />
-                  <span>Sincronizar com o Servidor ({pendingScans.length})</span>
+                  <span>
+                    {horusDirectEnabled && collectorSyncHorus
+                      ? `Sincronizar Cronuz + Horus (${pendingScans.length})`
+                      : `Sincronizar com o Servidor (${pendingScans.length})`}
+                  </span>
                 </>
               )}
             </button>
 
+            {lastMobileHorusSync?.attempted && (
+              <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-900 dark:text-indigo-200">
+                <strong>Último Sync Horus:</strong> {lastMobileHorusSync.updated} atualizados,{' '}
+                {lastMobileHorusSync.inserted} criados, {lastMobileHorusSync.not_found} não encontrados.
+              </div>
+            )}
+
             {!isOnline && (
-              <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-[11px] text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800 flex items-center gap-2">
+              <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800 flex items-center gap-2">
                 <WifiOff className="w-4 h-4 shrink-0" />
                 <span>Sem internet. Continue bipando normalmente; sincronize quando reconectar.</span>
               </div>
             )}
 
-            {/* Listagem da Fila */}
             <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
               {pendingScans.length === 0 ? (
                 <div className="py-8 text-center text-slate-400 text-xs">
@@ -1473,19 +1920,20 @@ export default function AddressingPage() {
                     className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700/60 flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-mono text-xs font-bold text-slate-800 dark:text-slate-100">
                           {s.isbn}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
+                        <span className="px-1.5 py-0.5 rounded text-xs font-mono font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
                           {s.address}
                         </span>
+                        <span className="px-1.5 py-0.5 rounded text-xs font-mono font-bold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
+                          {s.quantity ?? 1} un.
+                        </span>
+                        {s.is_default && <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />}
                       </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                        {s.title || s.branch_name || 'Sem título'}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {new Date(s.scanned_at).toLocaleTimeString('pt-BR')}
+                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                        {s.title || s.branch_name || 'Sem título'} · {new Date(s.scanned_at).toLocaleTimeString('pt-BR')}
                       </div>
                     </div>
 
@@ -1509,7 +1957,7 @@ export default function AddressingPage() {
       {/* ─────────────────────────────────────────────────────────────────── */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between p-4 border-b border-slate-100 dark:border-slate-800">
               <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                 <MapPin className="w-4 h-4 text-indigo-500" />
@@ -1524,69 +1972,91 @@ export default function AddressingPage() {
             </div>
 
             <form onSubmit={handleSaveModal} className="p-4 space-y-3.5">
-              {/* Filial */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Filial <span className="text-red-500">*</span>
-                </label>
-                <select
-                  value={modalBranchId}
-                  onChange={(e) => {
-                    setModalBranchId(e.target.value);
-                    setModalLocalEstoque('');
-                  }}
-                  required
-                  className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="">Selecione...</option>
-                  {branches.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Local de Estoque */}
-              {selectedModalBranch?.cod_local_estoque && selectedModalBranch.cod_local_estoque.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Local de Estoque
+                    Filial <span className="text-red-500">*</span>
                   </label>
                   <select
-                    value={modalLocalEstoque}
-                    onChange={(e) => setModalLocalEstoque(e.target.value)}
-                    className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    value={modalBranchId}
+                    onChange={(e) => {
+                      setModalBranchId(e.target.value);
+                      const br = branches.find((b) => String(b.id) === e.target.value);
+                      setModalLocalEstoque(getBranchLocals(br)[0] || '');
+                    }}
+                    required
+                    className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                   >
-                    <option value="">Sem local específico</option>
-                    {selectedModalBranch.cod_local_estoque.map((loc, idx) => (
-                      <option key={idx} value={loc}>
-                        Local {loc}
+                    <option value="">Selecione...</option>
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
                       </option>
                     ))}
                   </select>
                 </div>
-              )}
 
-              {/* ISBN */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  ISBN / Cód. Barras <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={modalIsbn}
-                  onChange={(e) => setModalIsbn(e.target.value)}
-                  placeholder="Ex: 9786555640123"
-                  required
-                  className="w-full text-xs font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                />
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Local de Estoque
+                  </label>
+                  {modalLocals.length > 0 ? (
+                    <select
+                      value={modalLocalEstoque}
+                      onChange={(e) => setModalLocalEstoque(e.target.value)}
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="">Sem local</option>
+                      {modalLocals.map((loc) => (
+                        <option key={loc} value={loc}>
+                          Local {loc}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={modalLocalEstoque}
+                      onChange={(e) => setModalLocalEstoque(e.target.value)}
+                      placeholder="Ex: 1"
+                      className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
+                    />
+                  )}
+                </div>
               </div>
 
-              {/* Endereço */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    ISBN / Cód. Barras <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={modalIsbn}
+                    onChange={(e) => setModalIsbn(e.target.value)}
+                    placeholder="Ex: 9786555640123"
+                    required
+                    className="w-full text-[13px] font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Quantidade
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={modalQuantity}
+                    onChange={(e) => setModalQuantity(Math.max(0, parseInt(e.target.value) || 0))}
+                    className="w-full text-[13px] font-mono font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Endereço Físico <span className="text-red-500">*</span>
+                  Endereço / Gaveta <span className="text-red-500">*</span>
                 </label>
                 <input
                   type="text"
@@ -1594,11 +2064,37 @@ export default function AddressingPage() {
                   onChange={(e) => setModalAddress(e.target.value.toUpperCase())}
                   placeholder="Ex: RUA-A-01, EST-02, VITRINE"
                   required
-                  className="w-full text-xs font-mono uppercase font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                  maxLength={50}
+                  className="w-full text-[13px] font-mono uppercase font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 
-              {/* Título (opcional) */}
+              <div className="space-y-2 pt-1">
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={modalIsDefault}
+                    onChange={(e) => setModalIsDefault(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-500 focus:ring-amber-500 h-4 w-4"
+                  />
+                  <Star className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Definir como Endereço Padrão (Gaveta adotada no Horus)</span>
+                </label>
+
+                {horusDirectEnabled && (
+                  <label className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={modalSyncHorus}
+                      onChange={(e) => setModalSyncHorus(e.target.checked)}
+                      className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                    />
+                    <Database className="w-3.5 h-3.5" />
+                    <span>Atualizar Gaveta (ITENS_LOCAL.NOM_GAVETA) direto no Horus</span>
+                  </label>
+                )}
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                   Título do Produto (Opcional)
@@ -1608,36 +2104,35 @@ export default function AddressingPage() {
                   value={modalTitle}
                   onChange={(e) => setModalTitle(e.target.value)}
                   placeholder="Ex: O Senhor dos Anéis"
-                  className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                  className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
                 />
               </div>
 
-              {/* Código Item Horus (opcional) */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Código Item Horus (Opcional)
-                </label>
-                <input
-                  type="text"
-                  value={modalCodItem}
-                  onChange={(e) => setModalCodItem(e.target.value)}
-                  placeholder="Ex: 55001"
-                  className="w-full text-xs font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-
-              {/* Observações */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Observações (Opcional)
-                </label>
-                <input
-                  type="text"
-                  value={modalNotes}
-                  onChange={(e) => setModalNotes(e.target.value)}
-                  placeholder="Ex: Prateleira superior, fundo..."
-                  className="w-full text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Cód. Item Horus (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={modalCodItem}
+                    onChange={(e) => setModalCodItem(e.target.value)}
+                    placeholder="Ex: 55001"
+                    className="w-full text-[13px] font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Observações (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={modalNotes}
+                    onChange={(e) => setModalNotes(e.target.value)}
+                    placeholder="Ex: Prateleira superior..."
+                    className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2"
+                  />
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -1654,6 +2149,132 @@ export default function AddressingPage() {
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition-colors"
                 >
                   {savingAddress ? 'Salvando...' : 'Salvar Endereço'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ─────────────────────────────────────────────────────────────────── */}
+      {/* ─── MODAL HORUS DIRECT: SUBIR PADRÕES OU IMPORTAR GAVETAS ─────── */}
+      {/* ─────────────────────────────────────────────────────────────────── */}
+      {horusActionModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between p-4 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                {horusActionModal === 'push' ? (
+                  <CloudUpload className="w-4 h-4 text-indigo-600" />
+                ) : (
+                  <CloudDownload className="w-4 h-4 text-teal-600" />
+                )}
+                {horusActionModal === 'push'
+                  ? 'Subir Endereços Padrão → Horus Direct'
+                  : 'Importar Gavetas do Horus Direct'}
+              </h3>
+              <button
+                onClick={() => setHorusActionModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleHorusBatchAction} className="p-4 space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {horusActionModal === 'push'
+                  ? 'Envia todos os endereços marcados como Padrão Horus (★) da filial e local selecionados diretamente para o campo NOM_GAVETA da tabela ITENS_LOCAL no Horus.'
+                  : 'Consulta todas as gavetas já preenchidas em ITENS_LOCAL.NOM_GAVETA no Horus (junto ao saldo do local) e importa para o Endereçamento do Cronuz.'}
+              </p>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Filial <span className="text-red-500">*</span>
+                </label>
+                <select
+                  value={horusActionBranchId}
+                  onChange={(e) => {
+                    setHorusActionBranchId(e.target.value);
+                    const br = branches.find((b) => String(b.id) === e.target.value);
+                    setHorusActionLocal(getBranchLocals(br)[0] || '');
+                  }}
+                  required
+                  className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5"
+                >
+                  <option value="">Selecione a Filial...</option>
+                  {branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Local de Estoque (Horus) <span className="text-red-500">*</span>
+                </label>
+                {horusActionLocals.length > 0 ? (
+                  <select
+                    value={horusActionLocal}
+                    onChange={(e) => setHorusActionLocal(e.target.value)}
+                    required
+                    className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5"
+                  >
+                    <option value="">Selecione o Local...</option>
+                    {horusActionLocals.map((loc) => (
+                      <option key={loc} value={loc}>
+                        Local {loc}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    required
+                    value={horusActionLocal}
+                    onChange={(e) => setHorusActionLocal(e.target.value)}
+                    placeholder="Ex: 1"
+                    className="w-full text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 px-3 py-2.5"
+                  />
+                )}
+              </div>
+
+              {horusActionModal === 'import' && (
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={horusImportOverwrite}
+                    onChange={(e) => setHorusImportOverwrite(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-600"
+                  />
+                  <span>Substituir endereços atuais desta filial/local no Cronuz antes de importar</span>
+                </label>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setHorusActionModal(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={runningHorusAction || !horusActionBranchId || !horusActionLocal.trim()}
+                  className={`px-5 py-2 rounded-xl text-xs font-bold text-white shadow-xs disabled:opacity-50 ${
+                    horusActionModal === 'push'
+                      ? 'bg-indigo-600 hover:bg-indigo-700'
+                      : 'bg-teal-600 hover:bg-teal-700'
+                  }`}
+                >
+                  {runningHorusAction
+                    ? 'Processando...'
+                    : horusActionModal === 'push'
+                    ? 'Enviar Gavetas ao Horus'
+                    : 'Importar do Horus'}
                 </button>
               </div>
             </form>

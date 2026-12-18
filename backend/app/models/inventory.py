@@ -35,6 +35,8 @@ class Inventory(Base):
     is_public_access_enabled = Column(Boolean, default=True, nullable=False)
     supervisor_pin = Column(String(50), default="1234", nullable=True)
     require_third_count = Column(Boolean, default=False, nullable=False)
+    branch_id = Column(Integer, ForeignKey("cmp_seller_branch.id", ondelete="SET NULL"), nullable=True, index=True)
+    cod_local_estoque = Column(String(50), nullable=True)
     
     created_by_user_id = Column(Integer, ForeignKey("usr_user.id"), nullable=True)
     finalized_by_user_id = Column(Integer, ForeignKey("usr_user.id"), nullable=True)
@@ -45,6 +47,7 @@ class Inventory(Base):
 
     # Relationships with explicit foreign_keys
     company = relationship("Company", foreign_keys=[company_id])
+    branch = relationship("SellerBranch", foreign_keys=[branch_id])
     created_by = relationship("User", foreign_keys=[created_by_user_id])
     finalized_by = relationship("User", foreign_keys=[finalized_by_user_id])
     
@@ -65,6 +68,7 @@ class InventoryItem(Base):
     company_id = Column(Integer, ForeignKey("cmp_company.id", ondelete="CASCADE"), nullable=False)
     
     isbn = Column(String(50), nullable=False, index=True)
+    horus_cod_item = Column(String(50), nullable=True, index=True)
     title = Column(String(255), nullable=False)
     publisher = Column(String(255), nullable=True)
     category = Column(String(100), nullable=True)

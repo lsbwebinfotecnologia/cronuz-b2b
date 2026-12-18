@@ -36,7 +36,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  Trash2
+  Trash2,
+  Database,
+  Building2
 } from 'lucide-react';
 import { getToken, getUser } from '@/lib/auth';
 import { toast } from 'sonner';
@@ -56,8 +58,21 @@ interface InventoryDetail {
   access_token?: string;
   is_public_access_enabled?: boolean;
   require_third_count?: boolean;
+  branch_id?: number | null;
+  cod_local_estoque?: string | null;
+  branch_name?: string | null;
   created_at: string;
   finalized_at?: string;
+}
+
+interface SellerBranchOption {
+  id: number;
+  nome: string;
+  cod_empresa: string;
+  cod_filial: string;
+  cod_local?: string | null;
+  cod_local_estoque: string[];
+  active: boolean;
 }
 
 interface SessionItem {
@@ -222,6 +237,25 @@ export default function InventoryDetailPage() {
   // Upload adicional
   const [extraFile, setExtraFile] = useState<File | null>(null);
   const [uploadingExtra, setUploadingExtra] = useState(false);
+
+  // Horus Direct (Carga de Catálogo + Sincronização de Gavetas Pós-Inventário)
+  const [horusDirectEnabled, setHorusDirectEnabled] = useState(false);
+  const [horusDatabase, setHorusDatabase] = useState<string | null>(null);
+  const [branches, setBranches] = useState<SellerBranchOption[]>([]);
+  const [horusImportBranchId, setHorusImportBranchId] = useState<string>('');
+  const [horusImportLocal, setHorusImportLocal] = useState<string>('');
+  const [horusImportOnlyStock, setHorusImportOnlyStock] = useState<boolean>(true);
+  const [importingHorusCatalog, setImportingHorusCatalog] = useState<boolean>(false);
+
+  // Modal de Sincronização Pós-Inventário (Endereçamento Cronuz + Gavetas Horus)
+  const [showSyncAddressesModal, setShowSyncAddressesModal] = useState(false);
+  const [syncBranchId, setSyncBranchId] = useState<string>('');
+  const [syncLocal, setSyncLocal] = useState<string>('');
+  const [syncCronuzFlag, setSyncCronuzFlag] = useState<boolean>(true);
+  const [syncHorusFlag, setSyncHorusFlag] = useState<boolean>(true);
+  const [syncCronuzMode, setSyncCronuzMode] = useState<'replace_counted' | 'append'>('replace_counted');
+  const [syncingAddresses, setSyncingAddresses] = useState<boolean>(false);
+  const [syncAddressesResult, setSyncAddressesResult] = useState<any | null>(null);
 
   // Filtros & Paginação High Performance
   const [searchQuery, setSearchQuery] = useState('');
@@ -532,17 +566,49 @@ export default function InventoryDetailPage() {
       const headers = { Authorization: `Bearer ${token}` };
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
-      const [invRes, sessRes, divRes, skuRes] = await Promise.all([
+      const [invRes, sessRes, divRes, skuRes, horusRes] = await Promise.all([
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sessions-list`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/discrepancies`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sku-summary`, { headers }),
+        fetch(`${baseUrl}/companies/${companyId}/inventory/horus-direct/status`, { headers }),
       ]);
 
-      if (invRes.ok) setInventory(await invRes.json());
+      let loadedInv: InventoryDetail | null = null;
+      if (invRes.ok) {
+        loadedInv = await invRes.json();
+        setInventory(loadedInv);
+      }
       if (sessRes.ok) setSessions(await sessRes.json());
       if (divRes.ok) setDiscrepancies(await divRes.json());
       if (skuRes.ok) setSkuSummaries(await skuRes.json());
+
+      if (horusRes.ok) {
+        const hData = await horusRes.json();
+        const enabled = Boolean(hData.horus_sql_enabled);
+        setHorusDirectEnabled(enabled);
+        setHorusDatabase(hData.horus_sql_database || null);
+        setSyncHorusFlag(enabled);
+        const brList: SellerBranchOption[] = hData.branches || [];
+        setBranches(brList);
+
+        const defaultBranchId = loadedInv?.branch_id
+          ? String(loadedInv.branch_id)
+          : brList.length > 0
+          ? String(brList[0].id)
+          : '';
+        const matchedBranch = brList.find((b) => String(b.id) === defaultBranchId) || brList[0];
+        const defaultLoc =
+          loadedInv?.cod_local_estoque ||
+          matchedBranch?.cod_local_estoque?.[0] ||
+          matchedBranch?.cod_local ||
+          '';
+
+        if (!horusImportBranchId && defaultBranchId) setHorusImportBranchId(defaultBranchId);
+        if (!horusImportLocal && defaultLoc) setHorusImportLocal(defaultLoc);
+        if (!syncBranchId && defaultBranchId) setSyncBranchId(defaultBranchId);
+        if (!syncLocal && defaultLoc) setSyncLocal(defaultLoc);
+      }
     } catch (err) {
       toast.error('Erro ao carregar dados do inventário.');
     } finally {
@@ -593,6 +659,97 @@ export default function InventoryDetailPage() {
       toast.error(err.message || 'Falha ao alterar status.');
     } finally {
       setSubmittingStatusChange(false);
+    }
+  }
+
+  async function handleImportHorusCatalog(e: React.FormEvent) {
+    e.preventDefault();
+    if (!companyId || !inventoryId) return;
+    if (!horusImportBranchId) {
+      toast.error('Selecione a Filial para importar do Horus Direct.');
+      return;
+    }
+    if (!horusImportLocal.trim()) {
+      toast.error('Informe o Local de Estoque da filial.');
+      return;
+    }
+    setImportingHorusCatalog(true);
+    try {
+      const token = getToken();
+      const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      toast.info('Carregando catálogo e gavetas do Horus Direct...');
+      const res = await fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/import-horus-direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          branch_id: Number(horusImportBranchId),
+          cod_local_estoque: horusImportLocal.trim(),
+          only_with_stock: horusImportOnlyStock,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.detail || 'Erro ao importar catálogo do Horus Direct.');
+      }
+      const data = await res.json();
+      toast.success(data.message || 'Catálogo Horus Direct importado com sucesso!');
+      loadData();
+    } catch (err: any) {
+      toast.error(err.message || 'Falha ao importar do Horus Direct.');
+    } finally {
+      setImportingHorusCatalog(false);
+    }
+  }
+
+  async function handleSyncInventoryAddresses(e: React.FormEvent) {
+    e.preventDefault();
+    if (!companyId || !inventoryId) return;
+    if (!syncBranchId) {
+      toast.error('Selecione a Filial de destino.');
+      return;
+    }
+    if (!syncCronuzFlag && !syncHorusFlag) {
+      toast.error('Selecione ao menos um destino (Cronuz e/ou Horus Direct).');
+      return;
+    }
+    if (syncHorusFlag && !syncLocal.trim()) {
+      toast.error('Selecione ou informe o Local de Estoque para atualizar as gavetas no Horus.');
+      return;
+    }
+    setSyncingAddresses(true);
+    setSyncAddressesResult(null);
+    try {
+      const token = getToken();
+      const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const res = await fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sync-addresses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          branch_id: Number(syncBranchId),
+          cod_local_estoque: syncLocal.trim() || null,
+          sync_cronuz: syncCronuzFlag,
+          sync_horus: syncHorusFlag && horusDirectEnabled,
+          cronuz_mode: syncCronuzMode,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.detail || 'Erro ao sincronizar prateleiras e gavetas.');
+      }
+      const data = await res.json();
+      setSyncAddressesResult(data);
+      toast.success(data.message || 'Prateleiras e gavetas atualizadas com sucesso!');
+      loadData();
+    } catch (err: any) {
+      toast.error(err.message || 'Falha ao sincronizar prateleiras/gavetas.');
+    } finally {
+      setSyncingAddresses(false);
     }
   }
 
@@ -920,6 +1077,13 @@ export default function InventoryDetailPage() {
                 <Pencil className="h-3 w-3" />
               </button>
             </span>
+            {inventory.branch_name && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20">
+                <Building2 className="h-3.5 w-3.5" />
+                {inventory.branch_name}
+                {inventory.cod_local_estoque ? ` · Local ${inventory.cod_local_estoque}` : ''}
+              </span>
+            )}
           </div>
 
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white mt-1">
@@ -990,9 +1154,25 @@ export default function InventoryDetailPage() {
               </Link>
             </>
           ) : (
-            <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-semibold border border-slate-200 dark:border-slate-700">
-              <Lock className="h-3.5 w-3.5" />
-              Contagem Bloqueada ({inventory.status})
+            <div className="flex flex-wrap items-center gap-2">
+              {inventory.status === 'FINALIZADO' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSyncAddressesResult(null);
+                    setShowSyncAddressesModal(true);
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-sm transition-colors"
+                  title="Atualizar Endereçamento Cronuz e subir Gavetas (ITENS_LOCAL) ao Horus Direct"
+                >
+                  <MapPin className="h-4 w-4" />
+                  {horusDirectEnabled ? 'Atualizar Endereços & Gavetas Horus' : 'Atualizar Endereçamento'}
+                </button>
+              )}
+              <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-semibold border border-slate-200 dark:border-slate-700">
+                <Lock className="h-3.5 w-3.5" />
+                Contagem Bloqueada ({inventory.status})
+              </div>
             </div>
           )}
         </div>
@@ -2258,35 +2438,337 @@ export default function InventoryDetailPage() {
         </div>
       )}
 
-      {/* Conteúdo da Tab 3: Upload Extra */}
+      {/* Conteúdo da Tab 3: Carga de Produtos (Planilha + Horus Direct) */}
       {activeTab === 'upload' && isEmAndamento && (
-        <form onSubmit={handleUploadExtra} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-sm space-y-4 max-w-2xl">
-          <h3 className="font-bold text-slate-800 dark:text-slate-200 text-sm">
-            Importar Mais Itens para este Inventário
-          </h3>
-          <p className="text-xs text-slate-500">
-            Você pode importar planilhas complementares para adicionar ou atualizar endereços padrão dos itens esperados.
-          </p>
+        <div className={`grid grid-cols-1 ${horusDirectEnabled ? 'lg:grid-cols-2' : ''} gap-6`}>
+          {horusDirectEnabled && (() => {
+            const importBranch = branches.find((b) => String(b.id) === horusImportBranchId);
+            return (
+              <form
+                onSubmit={handleImportHorusCatalog}
+                className="rounded-2xl border border-indigo-200 dark:border-indigo-800/60 bg-white dark:bg-slate-900 p-6 shadow-sm space-y-4"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="p-2.5 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 shrink-0">
+                    <Database className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-800 dark:text-slate-100 text-sm">
+                      Carga Direta via Horus Direct
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Importa ISBN, Título, Editora, Categoria e Gaveta (<code>ITENS_LOCAL.NOM_GAVETA</code>) diretamente do SQL Horus ({horusDatabase}).
+                    </p>
+                  </div>
+                </div>
 
-          <input
-            type="file"
-            accept=".xlsx,.csv"
-            onChange={(e) => {
-              if (e.target.files && e.target.files[0]) setExtraFile(e.target.files[0]);
-            }}
-            className="block w-full text-xs text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-teal-50 file:text-teal-700 hover:file:bg-teal-100"
-          />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Filial (Logística &gt; Filiais) <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={horusImportBranchId}
+                      onChange={(e) => {
+                        setHorusImportBranchId(e.target.value);
+                        const br = branches.find((b) => String(b.id) === e.target.value);
+                        setHorusImportLocal(br?.cod_local_estoque?.[0] || br?.cod_local || '');
+                      }}
+                      required
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="">Selecione a Filial...</option>
+                      {branches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-          <button
-            type="submit"
-            disabled={!extraFile || uploadingExtra}
-            className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
-          >
-            {uploadingExtra ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-            Carregar Planilha Adicional
-          </button>
-        </form>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Local de Estoque <span className="text-rose-500">*</span>
+                    </label>
+                    {importBranch && importBranch.cod_local_estoque.length > 0 ? (
+                      <select
+                        value={horusImportLocal}
+                        onChange={(e) => setHorusImportLocal(e.target.value)}
+                        required
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="">Selecione o Local...</option>
+                        {importBranch.cod_local_estoque.map((loc) => (
+                          <option key={loc} value={loc}>
+                            Local {loc}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        required
+                        placeholder="Ex: 1"
+                        value={horusImportLocal}
+                        onChange={(e) => setHorusImportLocal(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={horusImportOnlyStock}
+                    onChange={(e) => setHorusImportOnlyStock(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                  />
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Carregar apenas produtos com saldo &gt; 0 neste local de estoque
+                  </span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={importingHorusCatalog || !horusImportBranchId}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
+                >
+                  {importingHorusCatalog ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />}
+                  {importingHorusCatalog ? 'Importando do Horus Direct...' : 'Importar Catálogo do Horus Direct'}
+                </button>
+              </form>
+            );
+          })()}
+
+          <form onSubmit={handleUploadExtra} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-sm space-y-4">
+            <h3 className="font-bold text-slate-800 dark:text-slate-200 text-sm">
+              Importar Planilha (.xlsx / .csv)
+            </h3>
+            <p className="text-xs text-slate-500">
+              Você pode importar planilhas complementares (ISBN, Título, Editora, Categoria, Endereço) para adicionar ou atualizar os itens esperados.
+            </p>
+
+            <input
+              type="file"
+              accept=".xlsx,.csv"
+              onChange={(e) => {
+                if (e.target.files && e.target.files[0]) setExtraFile(e.target.files[0]);
+              }}
+              className="block w-full text-xs text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-teal-50 file:text-teal-700 hover:file:bg-teal-100"
+            />
+
+            <button
+              type="submit"
+              disabled={!extraFile || uploadingExtra}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
+            >
+              {uploadingExtra ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              Carregar Planilha Adicional
+            </button>
+          </form>
+        </div>
       )}
+
+      {/* Modal de Sincronização Pós-Inventário: Prateleiras -> Endereçamento Cronuz & Gavetas Horus Direct */}
+      {showSyncAddressesModal && (() => {
+        const selectedSyncBranch = branches.find((b) => String(b.id) === syncBranchId);
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl max-w-lg w-full p-6 space-y-5 max-h-[90vh] overflow-y-auto"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="p-3 rounded-2xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+                    <MapPin className="h-6 w-6" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-900 dark:text-white text-base">
+                      Atualizar Endereçamento &amp; Gavetas Horus
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Grava as prateleiras contadas no Endereçamento e envia a gaveta padrão ao Horus Direct
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSyncAddressesModal(false)}
+                  className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <form onSubmit={handleSyncInventoryAddresses} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Filial de Destino <span className="text-rose-500">*</span>
+                    </label>
+                    <select
+                      value={syncBranchId}
+                      onChange={(e) => {
+                        setSyncBranchId(e.target.value);
+                        const br = branches.find((b) => String(b.id) === e.target.value);
+                        setSyncLocal(br?.cod_local_estoque?.[0] || br?.cod_local || '');
+                      }}
+                      required
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="">Selecione a Filial...</option>
+                      {branches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Local de Estoque {syncHorusFlag && horusDirectEnabled ? <span className="text-rose-500">*</span> : '(Opcional)'}
+                    </label>
+                    {selectedSyncBranch && selectedSyncBranch.cod_local_estoque.length > 0 ? (
+                      <select
+                        value={syncLocal}
+                        onChange={(e) => setSyncLocal(e.target.value)}
+                        required={syncHorusFlag && horusDirectEnabled}
+                        className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="">Selecione o Local...</option>
+                        {selectedSyncBranch.cod_local_estoque.map((loc) => (
+                          <option key={loc} value={loc}>
+                            Local {loc}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        placeholder="Ex: 1"
+                        required={syncHorusFlag && horusDirectEnabled}
+                        value={syncLocal}
+                        onChange={(e) => setSyncLocal(e.target.value)}
+                        className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {/* Destino 1: Cronuz Multi-endereço */}
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncCronuzFlag}
+                      onChange={(e) => setSyncCronuzFlag(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                    />
+                    <div className="text-xs">
+                      <span className="font-bold text-slate-800 dark:text-slate-100">
+                        Atualizar Endereçamento no Cronuz (Multi-Endereço + Saldo Dividido)
+                      </span>
+                      <p className="text-slate-500 dark:text-slate-400 mt-0.5">
+                        Salva todas as prateleiras onde cada livro foi contado com sua respectiva quantidade (ex.: 1 un. na Vitrine e 5 un. na Estante A).
+                      </p>
+                    </div>
+                  </label>
+
+                  {syncCronuzFlag && (
+                    <div className="pl-6 flex flex-wrap gap-3 pt-1">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="syncCronuzMode"
+                          checked={syncCronuzMode === 'replace_counted'}
+                          onChange={() => setSyncCronuzMode('replace_counted')}
+                          className="text-indigo-600"
+                        />
+                        Substituir endereços dos itens contados
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="syncCronuzMode"
+                          checked={syncCronuzMode === 'append'}
+                          onChange={() => setSyncCronuzMode('append')}
+                          className="text-indigo-600"
+                        />
+                        Acrescentar aos existentes
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Destino 2: Horus Direct ITENS_LOCAL.NOM_GAVETA */}
+                {horusDirectEnabled && (
+                  <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 space-y-2">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={syncHorusFlag}
+                        onChange={(e) => setSyncHorusFlag(e.target.checked)}
+                        className="mt-0.5 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                      />
+                      <div className="text-xs">
+                        <span className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                          <Database className="h-3.5 w-3.5" />
+                          Subir Gavetas (ITENS_LOCAL.NOM_GAVETA) direto para o Horus Direct
+                        </span>
+                        <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
+                          Como o Horus aceita 1 gaveta por local, o sistema adota automaticamente a prateleira com <strong>maior quantidade contada</strong> como Endereço Padrão e grava direto no Horus ({horusDatabase}).
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+                )}
+
+                {syncAddressesResult && (
+                  <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs space-y-1.5">
+                    <div className="font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="h-4 w-4" />
+                      Sincronização Concluída
+                    </div>
+                    <p className="text-emerald-900/90 dark:text-emerald-200">
+                      • SKUs contados: <strong>{syncAddressesResult.total_skus_counted}</strong> ({syncAddressesResult.total_shelf_entries} posições físicas)
+                    </p>
+                    <p className="text-emerald-900/90 dark:text-emerald-200">
+                      • Cronuz Endereçamento: <strong>{syncAddressesResult.cronuz_inserted}</strong> inserido(s), <strong>{syncAddressesResult.cronuz_updated}</strong> atualizado(s)
+                    </p>
+                    {syncAddressesResult.horus_sync?.attempted && (
+                      <p className="text-emerald-900/90 dark:text-emerald-200">
+                        • Horus Direct (<code>ITENS_LOCAL</code>): <strong>{syncAddressesResult.horus_sync.updated}</strong> atualizado(s), <strong>{syncAddressesResult.horus_sync.inserted}</strong> criado(s), <strong>{syncAddressesResult.horus_sync.not_found}</strong> não encontrado(s) no Horus
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowSyncAddressesModal(false)}
+                    className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Fechar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={syncingAddresses || !syncBranchId}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
+                  >
+                    {syncingAddresses ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />}
+                    {syncingAddresses ? 'Sincronizando...' : 'Confirmar Atualização'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        );
+      })()}
 
       {/* Modal de Finalização / Trava Geral */}
       {showFinalizeModal && (

@@ -552,7 +552,12 @@ async def get_stock_by_branch(
         match_conds.append(ProductAddress.isbn == isbn.strip())
     address_filters.append(or_(*match_conds))
 
-    addresses_db = db.query(ProductAddress).filter(*address_filters).all()
+    addresses_db = (
+        db.query(ProductAddress)
+        .filter(*address_filters)
+        .order_by(ProductAddress.is_default.desc(), ProductAddress.quantity.desc(), ProductAddress.address.asc())
+        .all()
+    )
 
     # Mapeia endereços por branch_id
     branch_map = {f"{b.cod_empresa}_{b.cod_filial}": b.id for b in branches_db}
@@ -562,6 +567,9 @@ async def get_stock_by_branch(
             "id": a.id,
             "address": a.address,
             "cod_local_estoque": a.cod_local_estoque,
+            "quantity": int(getattr(a, "quantity", 0) or 0),
+            "is_default": bool(getattr(a, "is_default", False)),
+            "horus_synced_at": a.horus_synced_at.isoformat() if getattr(a, "horus_synced_at", None) else None,
             "notes": a.notes
         })
 

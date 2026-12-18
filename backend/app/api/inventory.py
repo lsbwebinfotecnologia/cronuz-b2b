@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, 
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, text, desc, case, or_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 import openpyxl
 
 from app.db.session import get_db
@@ -15,6 +16,8 @@ from app.core import dependencies, security
 from app.core.upload_security import validate_file_size_and_extension, read_file_safely
 from app.models import user as user_models
 from app.models.company import Company
+from app.models.seller_branch import SellerBranch
+from app.models.product_address import ProductAddress
 from app.models.inventory import (
     Inventory,
     InventoryItem,
@@ -25,6 +28,15 @@ from app.models.inventory import (
     SessionType,
 )
 from app.schemas import inventory as inv_schemas
+from app.services.horus_gavetas_service import (
+    ensure_default_address_invariant,
+    get_horus_direct_status,
+    normalize_gaveta,
+    normalize_isbn,
+    push_gavetas_to_horus,
+    resolve_branch_and_local,
+    stream_horus_catalog_items,
+)
 
 router = APIRouter(prefix="/companies/{company_id}/inventory", tags=["inventory"])
 public_router = APIRouter(prefix="/inventory/public", tags=["inventory-public"])
@@ -101,6 +113,11 @@ def list_inventories(
             inv.access_token = secrets.token_urlsafe(32)
             db.commit()
 
+        branch_name = None
+        if getattr(inv, "branch_id", None):
+            br = db.query(SellerBranch.nome).filter(SellerBranch.id == inv.branch_id).first()
+            branch_name = br[0] if br else None
+
         inv_dict = {
             "id": inv.id,
             "company_id": inv.company_id,
@@ -116,6 +133,9 @@ def list_inventories(
             "is_public_access_enabled": inv.is_public_access_enabled,
             "supervisor_pin": inv.supervisor_pin or "1234",
             "require_third_count": getattr(inv, "require_third_count", False),
+            "branch_id": getattr(inv, "branch_id", None),
+            "cod_local_estoque": getattr(inv, "cod_local_estoque", None),
+            "branch_name": branch_name,
             "created_by_user_id": inv.created_by_user_id,
             "finalized_by_user_id": inv.finalized_by_user_id,
             "finalized_at": inv.finalized_at,
@@ -125,6 +145,17 @@ def list_inventories(
         result.append(inv_schemas.InventoryResponse(**inv_dict))
         
     return result
+
+
+@router.get("/horus-direct/status")
+def get_inventory_horus_direct_status(
+    company_id: int,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """Retorna se o seller tem Horus Direct ativo e as filiais/locais configurados."""
+    _assert_inventory_access(current_user, company_id, db)
+    return get_horus_direct_status(db, company_id)
 
 
 @router.post("", response_model=inv_schemas.InventoryResponse)
@@ -149,6 +180,16 @@ def create_inventory(
     
     access_token = secrets.token_urlsafe(32)
 
+    branch_name = None
+    if payload.branch_id:
+        br = db.query(SellerBranch).filter(
+            SellerBranch.id == payload.branch_id,
+            SellerBranch.company_id == company_id,
+        ).first()
+        if not br:
+            raise HTTPException(status_code=404, detail="Filial selecionada não encontrada.")
+        branch_name = br.nome
+
     new_inv = Inventory(
         company_id=company_id,
         code=code.strip(),
@@ -159,6 +200,8 @@ def create_inventory(
         access_token=access_token,
         is_public_access_enabled=True,
         supervisor_pin=payload.supervisor_pin.strip() if payload.supervisor_pin else "1234",
+        branch_id=payload.branch_id,
+        cod_local_estoque=payload.cod_local_estoque.strip() if payload.cod_local_estoque else None,
         created_by_user_id=current_user.id,
     )
     db.add(new_inv)
@@ -180,6 +223,9 @@ def create_inventory(
         is_public_access_enabled=new_inv.is_public_access_enabled,
         supervisor_pin=new_inv.supervisor_pin or "1234",
         require_third_count=getattr(new_inv, "require_third_count", False),
+        branch_id=new_inv.branch_id,
+        cod_local_estoque=new_inv.cod_local_estoque,
+        branch_name=branch_name,
         created_by_user_id=new_inv.created_by_user_id,
         finalized_by_user_id=None,
         finalized_at=None,
@@ -220,6 +266,11 @@ def get_inventory(
         .filter(InventorySession.inventory_id == inv.id, InventorySession.status == SessionStatus.ABERTA.value)
         .scalar()
     )
+
+    branch_name = None
+    if getattr(inv, "branch_id", None):
+        br = db.query(SellerBranch.nome).filter(SellerBranch.id == inv.branch_id).first()
+        branch_name = br[0] if br else None
     
     return inv_schemas.InventoryResponse(
         id=inv.id,
@@ -236,12 +287,440 @@ def get_inventory(
         is_public_access_enabled=inv.is_public_access_enabled,
         supervisor_pin=inv.supervisor_pin or "1234",
         require_third_count=getattr(inv, "require_third_count", False),
+        branch_id=getattr(inv, "branch_id", None),
+        cod_local_estoque=getattr(inv, "cod_local_estoque", None),
+        branch_name=branch_name,
         created_by_user_id=inv.created_by_user_id,
         finalized_by_user_id=inv.finalized_by_user_id,
         finalized_at=inv.finalized_at,
         created_at=inv.created_at,
         updated_at=inv.updated_at,
     )
+
+
+@router.post("/{inventory_id}/import-horus-direct")
+def import_inventory_catalog_from_horus_direct(
+    company_id: int,
+    inventory_id: int,
+    payload: inv_schemas.InventoryHorusImportRequest,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """
+    Carga de Produtos do Inventário diretamente via Horus SQL Direct:
+      - ISBN, Título, Editora, Categoria e Endereço (Gaveta ITENS_LOCAL.NOM_GAVETA)
+      - Usa o Local de Estoque configurado nas Filiais (/logistics/branches)
+      - Alta performance com streaming (5.000 linhas/lote) + UPSERT em lote PostgreSQL.
+    """
+    _assert_inventory_access(current_user, company_id, db)
+
+    inv = db.query(Inventory).filter(Inventory.id == inventory_id, Inventory.company_id == company_id).first()
+    if not inv:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventário não encontrado.")
+
+    if inv.status != InventoryStatus.EM_ANDAMENTO.value:
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail=f"Operação bloqueada. O inventário não está em andamento (Status atual: '{inv.status}').",
+        )
+
+    branch, cod_emp, cod_fil, cod_loc = resolve_branch_and_local(
+        db, company_id, payload.branch_id, payload.cod_local_estoque, require_local=True
+    )
+    clean_local_str = str(cod_loc)
+
+    # Mapeia endereços já existentes no Cronuz (padrão primeiro) para enriquecer itens sem gaveta no Horus
+    cronuz_addr_rows = (
+        db.query(ProductAddress.isbn, ProductAddress.address, ProductAddress.is_default)
+        .filter(
+            ProductAddress.company_id == company_id,
+            ProductAddress.branch_id == branch.id,
+            func.coalesce(ProductAddress.cod_local_estoque, "") == clean_local_str,
+        )
+        .order_by(ProductAddress.is_default.desc(), ProductAddress.quantity.desc(), ProductAddress.id.asc())
+        .all()
+    )
+    cronuz_default_by_isbn: Dict[str, str] = {}
+    for c_isbn, c_addr, _ in cronuz_addr_rows:
+        norm_i = normalize_isbn(c_isbn)
+        if norm_i and norm_i not in cronuz_default_by_isbn and c_addr:
+            cronuz_default_by_isbn[norm_i] = c_addr
+
+    total_processed = 0
+    with_gaveta_count = 0
+    seen_isbns = set()
+
+    for chunk in stream_horus_catalog_items(
+        db=db,
+        company_id=company_id,
+        branch_id=branch.id,
+        cod_local_estoque=clean_local_str,
+        only_with_stock=payload.only_with_stock,
+        chunk_size=5000,
+    ):
+        batch_records = []
+        for item in chunk:
+            isbn = item["isbn"]
+            if isbn in seen_isbns:
+                continue
+            seen_isbns.add(isbn)
+
+            loc_val = item["default_location"] or cronuz_default_by_isbn.get(isbn)
+            if loc_val:
+                with_gaveta_count += 1
+
+            batch_records.append({
+                "inventory_id": inventory_id,
+                "company_id": company_id,
+                "isbn": isbn,
+                "horus_cod_item": item["horus_cod_item"],
+                "title": item["title"],
+                "publisher": item["publisher"],
+                "category": item["category"],
+                "default_location": loc_val[:100] if loc_val else None,
+                "is_unregistered": False,
+            })
+
+        if batch_records:
+            # Upsert em sub-lotes de 2000 para máxima performance e estabilidade de memória
+            for idx in range(0, len(batch_records), 2000):
+                sub = batch_records[idx:idx + 2000]
+                stmt = pg_insert(InventoryItem).values(sub)
+                stmt = stmt.on_conflict_do_update(
+                    constraint="uq_inv_item_inventory_isbn",
+                    set_={
+                        "horus_cod_item": stmt.excluded.horus_cod_item,
+                        "title": stmt.excluded.title,
+                        "publisher": stmt.excluded.publisher,
+                        "category": stmt.excluded.category,
+                        "default_location": func.coalesce(
+                            stmt.excluded.default_location,
+                            InventoryItem.default_location,
+                        ),
+                        "is_unregistered": False,
+                    },
+                )
+                db.execute(stmt)
+            db.commit()
+            total_processed += len(batch_records)
+
+    # Atualiza vínculo do inventário com a filial/local e total esperado
+    inv.branch_id = branch.id
+    inv.cod_local_estoque = clean_local_str
+    total_skus = (
+        db.query(func.count(InventoryItem.id))
+        .filter(InventoryItem.inventory_id == inventory_id)
+        .scalar()
+        or 0
+    )
+    inv.total_expected_skus = int(total_skus)
+    db.commit()
+
+    return {
+        "message": (
+            f"Carga Horus Direct concluída! {total_processed} produto(s) sincronizado(s) da filial "
+            f"'{branch.nome}' (Emp {cod_emp} / Fil {cod_fil} / Local {cod_loc}), "
+            f"sendo {with_gaveta_count} com gaveta/endereço."
+        ),
+        "processed_count": total_processed,
+        "with_gaveta_count": with_gaveta_count,
+        "total_expected_skus": inv.total_expected_skus,
+        "branch_id": branch.id,
+        "cod_local_estoque": clean_local_str,
+    }
+
+
+@router.post("/{inventory_id}/sync-addresses")
+def sync_inventory_shelves_to_addresses_and_horus(
+    company_id: int,
+    inventory_id: int,
+    payload: inv_schemas.InventorySyncAddressesRequest,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """
+    Pós-Inventário:
+    1. Apura todas as prateleiras contadas com saldo validado > 0 (respeitando 1ª/2ª/3ª contagem).
+    2. No Cronuz (prd_product_address): grava TODOS os endereços (multi-endereço) com a quantidade
+       exata contada em cada prateleira (ex.: 1 na Vitrine + 5 na Estante A) e elege como
+       Endereço Padrão (is_default=True) a prateleira com MAIOR quantidade contada.
+    3. No Horus Direct (opcional, sync_horus=True): atualiza ITENS_LOCAL.NOM_GAVETA com o
+       Endereço Padrão de cada ISBN para (Empresa, Filial, Local) configurados na Filial.
+    """
+    _assert_inventory_access(current_user, company_id, db)
+
+    inv = db.query(Inventory).filter(Inventory.id == inventory_id, Inventory.company_id == company_id).first()
+    if not inv:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventário não encontrado.")
+
+    if inv.status != InventoryStatus.FINALIZADO.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Para atualizar o Endereçamento e subir as gavetas ao Horus, finalize primeiro o inventário "
+                f"(Status atual: '{inv.status}')."
+            ),
+        )
+
+    if not payload.sync_cronuz and not payload.sync_horus:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Marque ao menos um destino (Endereçamento Cronuz e/ou Gavetas no Horus Direct).",
+        )
+
+    branch, cod_emp, cod_fil, cod_loc = resolve_branch_and_local(
+        db,
+        company_id,
+        payload.branch_id,
+        payload.cod_local_estoque,
+        require_local=bool(payload.sync_horus),
+    )
+    clean_local_str = str(cod_loc) if cod_loc is not None else (
+        payload.cod_local_estoque.strip() if payload.cod_local_estoque else None
+    )
+
+    # Apura contagens por (prateleira, isbn) respeitando rodadas 1/2/3 e ignorando sessões CANCELADAS
+    query_loc_scans = text("""
+        SELECT
+            s.location,
+            sc.isbn,
+            SUM(CASE WHEN s.round_number = 1 THEN sc.quantity ELSE 0 END) AS c1,
+            SUM(CASE WHEN s.round_number = 2 THEN sc.quantity ELSE 0 END) AS c2,
+            SUM(CASE WHEN s.round_number >= 3 THEN sc.quantity ELSE 0 END) AS c3,
+            MAX(CASE WHEN s.round_number >= 3 THEN 1 ELSE 0 END) AS has_c3,
+            MAX(it.title) AS item_title,
+            MAX(it.horus_cod_item) AS item_horus_cod
+        FROM inv_inventory_scan sc
+        JOIN inv_inventory_session s ON sc.session_id = s.id
+        LEFT JOIN inv_inventory_item it ON (it.inventory_id = sc.inventory_id AND it.isbn = sc.isbn)
+        WHERE sc.inventory_id = :inv_id
+          AND s.status != 'CANCELADA'
+        GROUP BY s.location, sc.isbn
+    """)
+    rows = db.execute(query_loc_scans, {"inv_id": inventory_id}).fetchall()
+
+    # Agrupa por ISBN -> lista de (prateleira, qty_validada)
+    by_isbn: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        loc_raw, isbn_raw, c1, c2, c3, has_c3, item_title, item_horus_cod = (
+            r[0], r[1], int(r[2] or 0), int(r[3] or 0), int(r[4] or 0), int(r[5] or 0), r[6], r[7]
+        )
+        val_qty = c3 if (c3 > 0 or has_c3 == 1) else (c2 if c2 > 0 else c1)
+        if val_qty <= 0:
+            continue
+        clean_isbn = normalize_isbn(isbn_raw)
+        clean_loc = normalize_gaveta(loc_raw)
+        if not clean_isbn or not clean_loc:
+            continue
+
+        entry = by_isbn.setdefault(clean_isbn, {
+            "isbn": clean_isbn,
+            "title": (item_title or "").strip()[:255] or None,
+            "horus_cod_item": (str(item_horus_cod).strip() if item_horus_cod else None),
+            "shelves": {},
+        })
+        entry["shelves"][clean_loc] = entry["shelves"].get(clean_loc, 0) + val_qty
+        if item_title and not entry["title"]:
+            entry["title"] = item_title.strip()[:255]
+        if item_horus_cod and not entry["horus_cod_item"]:
+            entry["horus_cod_item"] = str(item_horus_cod).strip()
+
+    if not by_isbn:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Nenhum item com quantidade validada > 0 foi encontrado neste inventário para sincronização.",
+        )
+
+    # Para cada ISBN, elege a prateleira padrão (maior quantidade; desempate alfabético)
+    default_for_horus: List[Dict[str, Any]] = []
+    total_shelf_entries = 0
+    for isbn_k, info in by_isbn.items():
+        sorted_shelves = sorted(info["shelves"].items(), key=lambda kv: (-kv[1], kv[0]))
+        info["sorted_shelves"] = sorted_shelves
+        info["default_shelf"] = sorted_shelves[0][0]
+        total_shelf_entries += len(sorted_shelves)
+        default_for_horus.append({
+            "isbn": isbn_k,
+            "horus_cod_item": info["horus_cod_item"],
+            "address": info["default_shelf"],
+        })
+
+    # 1. Push para o Horus Direct (se solicitado) — feito antes ou integrado para gravar horus_synced_at e horus_cod_item
+    horus_result = {
+        "attempted": False,
+        "updated": 0,
+        "inserted": 0,
+        "not_found": 0,
+        "not_found_sample": [],
+        "errors": [],
+    }
+    synced_isbns_set = set()
+    resolved_cod_map: Dict[str, str] = {}
+
+    if payload.sync_horus:
+        op_user = (getattr(current_user, "name", None) or "CRONUZ").split()[0].upper()[:20]
+        raw_horus = push_gavetas_to_horus(
+            db=db,
+            company_id=company_id,
+            branch_id=branch.id,
+            cod_local_estoque=clean_local_str,
+            items=default_for_horus,
+            operator_user=op_user,
+        )
+        synced_isbns_set = set(raw_horus.get("synced_isbns", []))
+        resolved_cod_map = raw_horus.get("cod_item_by_isbn", {})
+        horus_result = {
+            "attempted": True,
+            "updated": raw_horus["updated"],
+            "inserted": raw_horus["inserted"],
+            "not_found": raw_horus["not_found"],
+            "not_found_sample": raw_horus["not_found_sample"],
+            "errors": raw_horus["errors"],
+        }
+
+    # 2. Atualiza Endereçamento no Cronuz (multi-endereço com quantidade dividida + is_default)
+    cronuz_inserted = 0
+    cronuz_updated = 0
+    now = datetime.utcnow()
+
+    if payload.sync_cronuz:
+        counted_isbns = list(by_isbn.keys())
+        local_match = clean_local_str or ""
+
+        if payload.cronuz_mode == "replace_counted":
+            # Remove endereços antigos apenas dos ISBNs contados nesta filial/local para refletir exatamente o inventário
+            for idx in range(0, len(counted_isbns), 1000):
+                chunk_isbns = counted_isbns[idx:idx + 1000]
+                (
+                    db.query(ProductAddress)
+                    .filter(
+                        ProductAddress.company_id == company_id,
+                        ProductAddress.branch_id == branch.id,
+                        func.coalesce(ProductAddress.cod_local_estoque, "") == local_match,
+                        ProductAddress.isbn.in_(chunk_isbns),
+                    )
+                    .delete(synchronize_session=False)
+                )
+            db.flush()
+
+            new_rows = []
+            for isbn_k, info in by_isbn.items():
+                cod_resolved = resolved_cod_map.get(isbn_k) or info["horus_cod_item"]
+                for shelf_name, qty in info["sorted_shelves"]:
+                    is_def = (shelf_name == info["default_shelf"])
+                    synced_ts = now if (is_def and isbn_k in synced_isbns_set) else None
+                    new_rows.append(
+                        ProductAddress(
+                            company_id=company_id,
+                            branch_id=branch.id,
+                            cod_local_estoque=clean_local_str,
+                            isbn=isbn_k[:32],
+                            horus_cod_item=cod_resolved,
+                            title=info["title"],
+                            address=shelf_name[:100],
+                            quantity=int(qty),
+                            is_default=is_def,
+                            horus_synced_at=synced_ts,
+                            notes=f"Inventário {inv.code}",
+                            created_by_user_id=current_user.id,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+            for idx in range(0, len(new_rows), 2000):
+                db.bulk_save_objects(new_rows[idx:idx + 2000])
+            cronuz_inserted = len(new_rows)
+        else:
+            # Modo append: mantém endereços anteriores e acrescenta/atualiza os contados
+            existing_map: Dict[tuple, ProductAddress] = {}
+            for idx in range(0, len(counted_isbns), 1000):
+                chunk_isbns = counted_isbns[idx:idx + 1000]
+                ex_rows = (
+                    db.query(ProductAddress)
+                    .filter(
+                        ProductAddress.company_id == company_id,
+                        ProductAddress.branch_id == branch.id,
+                        func.coalesce(ProductAddress.cod_local_estoque, "") == local_match,
+                        ProductAddress.isbn.in_(chunk_isbns),
+                    )
+                    .all()
+                )
+                for ex in ex_rows:
+                    existing_map[(ex.isbn, ex.address)] = ex
+
+            for isbn_k, info in by_isbn.items():
+                cod_resolved = resolved_cod_map.get(isbn_k) or info["horus_cod_item"]
+                preferred_id = None
+                for shelf_name, qty in info["sorted_shelves"]:
+                    is_def = (shelf_name == info["default_shelf"])
+                    synced_ts = now if (is_def and isbn_k in synced_isbns_set) else None
+                    key = (isbn_k[:32], shelf_name[:100])
+                    ex = existing_map.get(key)
+                    if ex:
+                        ex.quantity = int(qty)
+                        if info["title"] and not ex.title:
+                            ex.title = info["title"]
+                        if cod_resolved:
+                            ex.horus_cod_item = cod_resolved
+                        if is_def:
+                            ex.is_default = True
+                            preferred_id = ex.id
+                        if synced_ts:
+                            ex.horus_synced_at = synced_ts
+                        ex.notes = f"Inventário {inv.code}"
+                        ex.updated_at = now
+                        cronuz_updated += 1
+                    else:
+                        rec = ProductAddress(
+                            company_id=company_id,
+                            branch_id=branch.id,
+                            cod_local_estoque=clean_local_str,
+                            isbn=isbn_k[:32],
+                            horus_cod_item=cod_resolved,
+                            title=info["title"],
+                            address=shelf_name[:100],
+                            quantity=int(qty),
+                            is_default=is_def,
+                            horus_synced_at=synced_ts,
+                            notes=f"Inventário {inv.code}",
+                            created_by_user_id=current_user.id,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        db.add(rec)
+                        db.flush()
+                        if is_def:
+                            preferred_id = rec.id
+                        cronuz_inserted += 1
+
+                if preferred_id is not None:
+                    ensure_default_address_invariant(
+                        db, company_id, branch.id, clean_local_str, isbn_k[:32], preferred_id=preferred_id
+                    )
+
+        # Atualiza vínculo do inventário com filial/local
+        inv.branch_id = branch.id
+        if clean_local_str:
+            inv.cod_local_estoque = clean_local_str
+        db.commit()
+
+    parts = []
+    if payload.sync_cronuz:
+        parts.append(f"Cronuz: {cronuz_inserted} inserido(s), {cronuz_updated} atualizado(s)")
+    if payload.sync_horus:
+        parts.append(
+            f"Horus Direct (ITENS_LOCAL): {horus_result['updated']} atualizado(s), "
+            f"{horus_result['inserted']} criado(s), {horus_result['not_found']} não encontrado(s) no Horus"
+        )
+
+    return {
+        "message": "Sincronização pós-inventário concluída! " + " | ".join(parts),
+        "total_skus_counted": len(by_isbn),
+        "total_shelf_entries": total_shelf_entries,
+        "cronuz_inserted": cronuz_inserted,
+        "cronuz_updated": cronuz_updated,
+        "horus_sync": horus_result,
+    }
 
 
 @router.post("/{inventory_id}/regenerate-token")

@@ -15,6 +15,8 @@ export interface PendingAddressScanRecord {
   isbn: string;
   title?: string;
   horus_cod_item?: string;
+  quantity?: number;
+  is_default?: boolean;
   notes?: string;
   scanned_at: string;
   status: 'pending' | 'synced';

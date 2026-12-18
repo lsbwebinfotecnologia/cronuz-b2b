@@ -23,6 +23,8 @@ class InventoryBase(BaseModel):
     name: str
     description: Optional[str] = None
     code: Optional[str] = None
+    branch_id: Optional[int] = None
+    cod_local_estoque: Optional[str] = None
 
 class InventoryCreate(InventoryBase):
     supervisor_pin: Optional[str] = "1234"
@@ -40,6 +42,7 @@ class InventoryResponse(InventoryBase):
     is_public_access_enabled: Optional[bool] = True
     supervisor_pin: Optional[str] = "1234"
     require_third_count: Optional[bool] = False
+    branch_name: Optional[str] = None
     created_by_user_id: Optional[int] = None
     finalized_by_user_id: Optional[int] = None
     finalized_at: Optional[datetime] = None
@@ -48,6 +51,18 @@ class InventoryResponse(InventoryBase):
 
     class Config:
         from_attributes = True
+
+class InventoryHorusImportRequest(BaseModel):
+    branch_id: int
+    cod_local_estoque: Optional[str] = None
+    only_with_stock: bool = False
+
+class InventorySyncAddressesRequest(BaseModel):
+    branch_id: int
+    cod_local_estoque: Optional[str] = None
+    sync_cronuz: bool = True
+    sync_horus: bool = False
+    cronuz_mode: str = "replace_counted"  # "replace_counted" ou "append"
 
 class PinVerifyRequest(BaseModel):
     pin: str
