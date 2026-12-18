@@ -114,7 +114,11 @@ class CoraProvider(PaymentProvider):
         try:
             return fn(*args, **kwargs)
         except (CoraAPIError, CoraConfigError) as e:
-            raise PaymentProviderError(f"Cora: {e}", status_code=getattr(e, "status_code", None))
+            raise PaymentProviderError(
+                f"Cora: {e}",
+                status_code=getattr(e, "status_code", None),
+                is_outage=bool(getattr(e, "is_outage", False)),
+            )
 
     # ── payload ──────────────────────────────────────────────────────────────
     def validate(self, method, amount, due_date, payer) -> None:

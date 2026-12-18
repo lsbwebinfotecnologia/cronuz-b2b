@@ -13,9 +13,10 @@ from typing import Any, Dict, List, Optional
 class PaymentProviderError(Exception):
     """Erro de negócio/comunicação com o intermediador (mensagem pronta para o usuário)."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None):
+    def __init__(self, message: str, status_code: Optional[int] = None, is_outage: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.is_outage = is_outage
 
 
 @dataclass

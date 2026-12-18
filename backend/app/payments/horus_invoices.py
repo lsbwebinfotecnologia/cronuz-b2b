@@ -1710,7 +1710,10 @@ def build_merged_pdf_for_charges(
             with get_provider(db, company_id, provider_code) as shared_prov:
                 for c in needs_sync:
                     try:
-                        service.sync_charge(db, c, provider=shared_prov, source="USER")
+                        service.sync_charge(db, c, provider=shared_prov, source="USER", raise_on_outage=True)
+                    except PaymentProviderError as pe:
+                        if getattr(pe, "is_outage", False):
+                            break
                     except Exception:
                         pass
         except Exception as e:
@@ -1743,7 +1746,10 @@ def build_merged_pdf_for_charges(
             with get_provider(db, company_id, provider_code) as shared_prov:
                 for c in missing_charges:
                     try:
-                        service.sync_charge(db, c, provider=shared_prov, source="USER")
+                        service.sync_charge(db, c, provider=shared_prov, source="USER", raise_on_outage=True)
+                    except PaymentProviderError as pe:
+                        if getattr(pe, "is_outage", False):
+                            break
                     except Exception:
                         pass
             retry_map = _run_async(_download_all(missing_charges))

@@ -855,15 +855,18 @@ def run_payments_monitor_sync(
 
     checked = 0
     changed = 0
+    outage_warning = None
     for env, items in by_env.items():
         try:
             with get_provider(db, company_id, code, environment=env) as prov:
                 for c in items:
                     checked += 1
-                    if service.sync_charge(db, c, provider=prov, source="USER"):
+                    if service.sync_charge(db, c, provider=prov, source="USER", raise_on_outage=True):
                         changed += 1
         except PaymentProviderError as e:
             logger.warning("[Monitor Sync] company=%s %s/%s: %s", company_id, code, env, e)
+            if getattr(e, "is_outage", False):
+                outage_warning = str(e)
 
     # Reprocessa baixas pendentes em boletos já pagos
     settled_subq = db.query(PayChargeEvent.charge_id).filter(
@@ -887,11 +890,16 @@ def run_payments_monitor_sync(
         handle_charge_status_change(db, pc, "OPEN", "PAID")
         reprocessed += 1
 
+    msg = f"Varredura concluída: {checked} boleto(s) aberto(s) verificado(s), {changed} atualizado(s) e {reprocessed} baixa(s) processada(s)."
+    if outage_warning:
+        msg = f"{outage_warning} ({checked} verificado(s) antes de pausar a varredura)."
+
     return {
         "checked_open": checked,
         "status_changed": changed,
         "settlement_triggered": reprocessed,
-        "message": f"Varredura concluída: {checked} boleto(s) aberto(s) verificado(s), {changed} atualizado(s) e {reprocessed} baixa(s) processada(s).",
+        "outage_warning": outage_warning,
+        "message": msg,
     }
 
 

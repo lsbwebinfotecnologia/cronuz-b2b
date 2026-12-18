@@ -59,7 +59,7 @@ def run_payments_sync_job():
                 try:
                     with get_provider(db, company_id, provider_code, environment=env) as provider:
                         for c in items:
-                            if service.sync_charge(db, c, provider=provider, source="JOB"):
+                            if service.sync_charge(db, c, provider=provider, source="JOB", raise_on_outage=True):
                                 changed += 1
                 except PaymentProviderError as e:
                     logger.warning("[PaymentsSyncJob] company=%s %s/%s: %s", company_id, provider_code, env, e)

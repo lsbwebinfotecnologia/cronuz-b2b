@@ -231,7 +231,8 @@ def create_charge(
 # ── Sincronização / cancelamento / reemissão ─────────────────────────────────
 
 def sync_charge(db: Session, charge: PayCharge, provider: Optional[PaymentProvider] = None,
-                source: str = "SYNC", external_id: Optional[str] = None, commit: bool = True) -> bool:
+                source: str = "SYNC", external_id: Optional[str] = None, commit: bool = True,
+                raise_on_outage: bool = False) -> bool:
     """Retorna True se o status mudou."""
     if not charge.provider_charge_id:
         return False
@@ -245,6 +246,8 @@ def sync_charge(db: Session, charge: PayCharge, provider: Optional[PaymentProvid
         charge.last_synced_at = datetime.now(timezone.utc)
         if commit:
             db.commit()
+        if raise_on_outage and getattr(e, "is_outage", False):
+            raise
         return False
     finally:
         if own:

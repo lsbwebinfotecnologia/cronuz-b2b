@@ -35,8 +35,15 @@ CORA_BASE_URL_STAGE = "https://matls-clients.api.stage.cora.com.br"
 CORA_BASE_URL_PROD = "https://matls-clients.api.cora.com.br"
 
 _TOKEN_CACHE: Dict[Tuple[str, bool], Tuple[str, float]] = {}
+_TOKEN_RATE_LIMIT_UNTIL: Dict[Tuple[str, bool], float] = {}
 _TOKEN_LOCK = threading.Lock()
 _TOKEN_SAFETY_MARGIN = 60  # segundos
+_TOKEN_RATE_LIMIT_COOLDOWN = 60  # segundos após HTTP 429 no /token
+
+
+def _is_gateway_introspect_outage(text: str) -> bool:
+    low = (text or "").lower()
+    return "resteasy003210" in low or ("could not find resource" in low and "introspect" in low)
 
 
 class CoraConfigError(Exception):
@@ -46,10 +53,17 @@ class CoraConfigError(Exception):
 class CoraAPIError(Exception):
     """Erro retornado pela API do Cora."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None, payload: Any = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        payload: Any = None,
+        is_outage: bool = False,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.payload = payload
+        self.is_outage = is_outage
 
 
 def _extract_error_message(resp: requests.Response) -> str:
@@ -157,11 +171,19 @@ class CoraClient:
     def get_token(self, force: bool = False) -> str:
         key = self._cache_key()
         now = time.time()
-        if not force:
-            with _TOKEN_LOCK:
+        with _TOKEN_LOCK:
+            if not force:
                 cached = _TOKEN_CACHE.get(key)
                 if cached and cached[1] - _TOKEN_SAFETY_MARGIN > now:
                     return cached[0]
+            rl_until = _TOKEN_RATE_LIMIT_UNTIL.get(key, 0.0)
+            if rl_until > now:
+                wait_s = max(1, int(rl_until - now))
+                raise CoraAPIError(
+                    f"Banco Cora limitou temporariamente as requisições de autenticação (HTTP 429). Aguarde {wait_s}s e tente novamente.",
+                    status_code=429,
+                    is_outage=True,
+                )
 
         session = self._require_session()
         try:
@@ -174,12 +196,31 @@ class CoraClient:
         except requests.exceptions.SSLError as e:
             raise CoraAPIError(f"Falha mTLS com o Cora (certificado/chave inválidos ou de outro ambiente): {e}")
         except requests.RequestException as e:
-            raise CoraAPIError(f"Falha de comunicação com o Cora ao obter token: {e}")
+            raise CoraAPIError(f"Falha de comunicação com o Cora ao obter token: {e}", is_outage=True)
+
+        if resp.status_code == 429:
+            retry_after = 0
+            try:
+                retry_after = int(resp.headers.get("Retry-After") or 0)
+            except ValueError:
+                retry_after = 0
+            cooldown = max(_TOKEN_RATE_LIMIT_COOLDOWN, min(retry_after, 300))
+            with _TOKEN_LOCK:
+                _TOKEN_RATE_LIMIT_UNTIL[key] = time.time() + cooldown
+            raise CoraAPIError(
+                f"Banco Cora limitou temporariamente as requisições de autenticação (HTTP 429). Aguarde {cooldown}s e tente novamente.",
+                status_code=429,
+                payload=(resp.text or "")[:500],
+                is_outage=True,
+            )
 
         if resp.status_code != 200:
+            is_outage = resp.status_code >= 500 or _is_gateway_introspect_outage(resp.text or "")
             raise CoraAPIError(
                 f"Cora recusou a autenticação: {_extract_error_message(resp)}",
                 status_code=resp.status_code,
+                payload=(resp.text or "")[:500],
+                is_outage=is_outage,
             )
         data = resp.json()
         token = data.get("access_token")
@@ -188,6 +229,7 @@ class CoraClient:
         expires_in = int(data.get("expires_in") or 3600)
         with _TOKEN_LOCK:
             _TOKEN_CACHE[key] = (token, now + expires_in)
+            _TOKEN_RATE_LIMIT_UNTIL.pop(key, None)
         return token
 
     def invalidate_token(self):
@@ -217,18 +259,39 @@ class CoraClient:
                 headers=headers, timeout=self.timeout,
             )
         except requests.RequestException as e:
-            raise CoraAPIError(f"Falha de comunicação com o Cora ({method} {path}): {e}")
+            raise CoraAPIError(f"Falha de comunicação com o Cora ({method} {path}): {e}", is_outage=True)
 
-        if resp.status_code == 401 and _retry:
-            # Token expirado/revogado: renova uma única vez
-            self.invalidate_token()
-            return self._request(method, path, json_body, idempotency_key, params, _retry=False)
+        if resp.status_code == 401:
+            raw_body = resp.text or ""
+            if _is_gateway_introspect_outage(raw_body):
+                # Erro interno no servidor de autenticação do Banco Cora (Keycloak/RESTEasy):
+                # NÃO invalidar o token em cache nem refazer POST /token (evita estourar rate limit 429).
+                raise CoraAPIError(
+                    "Instabilidade temporária no servidor de autenticação do Banco Cora "
+                    "(erro interno RESTEASY003210 / introspect). Aguarde alguns minutos e tente novamente.",
+                    status_code=503,
+                    payload=raw_body[:2000],
+                    is_outage=True,
+                )
+            if _retry:
+                # Token expirado/revogado: renova uma única vez
+                self.invalidate_token()
+                return self._request(method, path, json_body, idempotency_key, params, _retry=False)
+
+        if resp.status_code == 429:
+            raise CoraAPIError(
+                "Banco Cora limitou temporariamente as requisições (HTTP 429). Aguarde alguns instantes e tente novamente.",
+                status_code=429,
+                payload=(resp.text or "")[:2000],
+                is_outage=True,
+            )
 
         if resp.status_code >= 400:
             raise CoraAPIError(
                 _extract_error_message(resp),
                 status_code=resp.status_code,
                 payload=(resp.text or "")[:2000],
+                is_outage=(resp.status_code >= 500),
             )
         if resp.status_code == 204 or not resp.content:
             return {}
