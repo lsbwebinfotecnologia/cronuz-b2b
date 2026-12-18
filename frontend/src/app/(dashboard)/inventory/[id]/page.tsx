@@ -238,14 +238,31 @@ export default function InventoryDetailPage() {
   const [extraFile, setExtraFile] = useState<File | null>(null);
   const [uploadingExtra, setUploadingExtra] = useState(false);
 
-  // Horus Direct (Carga de Catálogo + Sincronização de Gavetas Pós-Inventário)
+  // Horus Direct (Carga de Catálogo em Lotes + Sincronização de Gavetas Pós-Inventário)
   const [horusDirectEnabled, setHorusDirectEnabled] = useState(false);
-  const [horusDatabase, setHorusDatabase] = useState<string | null>(null);
   const [branches, setBranches] = useState<SellerBranchOption[]>([]);
   const [horusImportBranchId, setHorusImportBranchId] = useState<string>('');
   const [horusImportLocal, setHorusImportLocal] = useState<string>('');
   const [horusImportOnlyStock, setHorusImportOnlyStock] = useState<boolean>(true);
   const [importingHorusCatalog, setImportingHorusCatalog] = useState<boolean>(false);
+  const [horusImportProgress, setHorusImportProgress] = useState<{
+    status: 'idle' | 'running' | 'completed' | 'error' | 'cancelled';
+    phase: string;
+    total_items: number;
+    processed_items: number;
+    with_gaveta_count: number;
+    total_expected_skus: number;
+    current_batch: number;
+    total_batches: number;
+    percent: number;
+    completed_safely: boolean;
+    cancel_requested?: boolean;
+    message?: string;
+    error_detail?: string | null;
+    branch_name?: string;
+    cod_local_estoque?: string;
+  } | null>(null);
+  const [dismissedImportBanner, setDismissedImportBanner] = useState(false);
 
   // Modal de Sincronização Pós-Inventário (Endereçamento Cronuz + Gavetas Horus)
   const [showSyncAddressesModal, setShowSyncAddressesModal] = useState(false);
@@ -566,12 +583,13 @@ export default function InventoryDetailPage() {
       const headers = { Authorization: `Bearer ${token}` };
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
-      const [invRes, sessRes, divRes, skuRes, horusRes] = await Promise.all([
+      const [invRes, sessRes, divRes, skuRes, horusRes, importProgRes] = await Promise.all([
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sessions-list`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/discrepancies`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sku-summary`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/horus-direct/status`, { headers }),
+        fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/import-horus-direct/status`, { headers }),
       ]);
 
       let loadedInv: InventoryDetail | null = null;
@@ -583,11 +601,20 @@ export default function InventoryDetailPage() {
       if (divRes.ok) setDiscrepancies(await divRes.json());
       if (skuRes.ok) setSkuSummaries(await skuRes.json());
 
+      if (importProgRes.ok) {
+        const progData = await importProgRes.json();
+        if (progData && progData.status && progData.status !== 'idle') {
+          setHorusImportProgress(progData);
+          if (progData.status === 'running') {
+            setDismissedImportBanner(false);
+          }
+        }
+      }
+
       if (horusRes.ok) {
         const hData = await horusRes.json();
         const enabled = Boolean(hData.horus_sql_enabled);
         setHorusDirectEnabled(enabled);
-        setHorusDatabase(hData.horus_sql_database || null);
         setSyncHorusFlag(enabled);
         const brList: SellerBranchOption[] = hData.branches || [];
         setBranches(brList);
@@ -619,6 +646,46 @@ export default function InventoryDetailPage() {
   useEffect(() => {
     loadData();
   }, [companyId, inventoryId]);
+
+  // Polling em tempo real da barra de carregamento da carga em lotes Horus Direct
+  useEffect(() => {
+    if (!companyId || !inventoryId) return;
+    if (!horusImportProgress || horusImportProgress.status !== 'running') return;
+
+    let cancelled = false;
+    const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+
+    const timer = setInterval(async () => {
+      try {
+        const token = getToken();
+        const res = await fetch(
+          `${baseUrl}/companies/${companyId}/inventory/${inventoryId}/import-horus-direct/status`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok || cancelled) return;
+        const prog = await res.json();
+        setHorusImportProgress(prog);
+
+        if (prog.status === 'completed') {
+          toast.success(prog.message || 'Carga concluída com 100% de segurança!');
+          loadData();
+        } else if (prog.status === 'error') {
+          toast.error(prog.error_detail || prog.message || 'Erro durante a carga em lotes.');
+          loadData();
+        } else if (prog.status === 'cancelled') {
+          toast.info(prog.message || 'Carga interrompida com segurança.');
+          loadData();
+        }
+      } catch {
+        // Mantém polling ativo em caso de oscilação momentânea de rede
+      }
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [companyId, inventoryId, horusImportProgress?.status]);
 
   async function handleUpdateStatus(e: React.FormEvent) {
     e.preventDefault();
@@ -666,7 +733,7 @@ export default function InventoryDetailPage() {
     e.preventDefault();
     if (!companyId || !inventoryId) return;
     if (!horusImportBranchId) {
-      toast.error('Selecione a Filial para importar do Horus Direct.');
+      toast.error('Selecione a Filial para iniciar a carga.');
       return;
     }
     if (!horusImportLocal.trim()) {
@@ -674,10 +741,10 @@ export default function InventoryDetailPage() {
       return;
     }
     setImportingHorusCatalog(true);
+    setDismissedImportBanner(false);
     try {
       const token = getToken();
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
-      toast.info('Carregando catálogo e gavetas do Horus Direct...');
       const res = await fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/import-horus-direct`, {
         method: 'POST',
         headers: {
@@ -692,15 +759,39 @@ export default function InventoryDetailPage() {
       });
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.detail || 'Erro ao importar catálogo do Horus Direct.');
+        throw new Error(err.detail || 'Erro ao iniciar carga de produtos.');
       }
       const data = await res.json();
-      toast.success(data.message || 'Catálogo Horus Direct importado com sucesso!');
-      loadData();
+      if (data.progress) {
+        setHorusImportProgress(data.progress);
+      }
+      toast.info(data.message || 'Carga segura em lotes iniciada!');
     } catch (err: any) {
-      toast.error(err.message || 'Falha ao importar do Horus Direct.');
+      toast.error(err.message || 'Falha ao iniciar carga.');
     } finally {
       setImportingHorusCatalog(false);
+    }
+  }
+
+  async function handleCancelHorusImport() {
+    if (!companyId || !inventoryId) return;
+    try {
+      const token = getToken();
+      const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const res = await fetch(
+        `${baseUrl}/companies/${companyId}/inventory/${inventoryId}/import-horus-direct/cancel`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data.progress) setHorusImportProgress(data.progress);
+        toast.info('Interrupção segura solicitada. Aguardando fechamento do lote atual...');
+      }
+    } catch {
+      toast.error('Não foi possível solicitar o cancelamento.');
     }
   }
 
@@ -1145,13 +1236,25 @@ export default function InventoryDetailPage() {
                 </button>
               )}
 
-              <Link
-                href={`/inventory/${inventory.id}/count`}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-bold shadow-sm transition-colors"
-              >
-                <ScanBarcode className="h-4 w-4" />
-                Iniciar Bipagem / Contagem
-              </Link>
+              {horusImportProgress?.status === 'running' ? (
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-sm font-bold cursor-not-allowed"
+                  title="Aguarde a conclusão 100% segura da carga de produtos antes de iniciar a contagem"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Aguardando Carga ({horusImportProgress.percent.toFixed(0)}%)
+                </button>
+              ) : (
+                <Link
+                  href={`/inventory/${inventory.id}/count`}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-bold shadow-sm transition-colors"
+                >
+                  <ScanBarcode className="h-4 w-4" />
+                  Iniciar Bipagem / Contagem
+                </Link>
+              )}
             </>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
@@ -1163,7 +1266,7 @@ export default function InventoryDetailPage() {
                     setShowSyncAddressesModal(true);
                   }}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-sm transition-colors"
-                  title="Atualizar Endereçamento Cronuz e subir Gavetas (ITENS_LOCAL) ao Horus Direct"
+                  title="Atualizar Endereçamento Cronuz e subir Gavetas ao Horus"
                 >
                   <MapPin className="h-4 w-4" />
                   {horusDirectEnabled ? 'Atualizar Endereços & Gavetas Horus' : 'Atualizar Endereçamento'}
@@ -1177,6 +1280,127 @@ export default function InventoryDetailPage() {
           )}
         </div>
       </div>
+
+      {/* Barra de Progresso & Fechamento Seguro da Carga em Lotes */}
+      {horusImportProgress &&
+        horusImportProgress.status !== 'idle' &&
+        (horusImportProgress.status === 'running' || !dismissedImportBanner) && (
+          <div
+            className={`rounded-2xl border p-4 sm:p-5 shadow-sm space-y-3 ${
+              horusImportProgress.status === 'running'
+                ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/60 dark:bg-indigo-950/30'
+                : horusImportProgress.status === 'completed' && horusImportProgress.completed_safely
+                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/30'
+                : horusImportProgress.status === 'cancelled'
+                ? 'border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30'
+                : 'border-rose-300 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                {horusImportProgress.status === 'running' ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-indigo-600 dark:text-indigo-400 shrink-0" />
+                ) : horusImportProgress.status === 'completed' && horusImportProgress.completed_safely ? (
+                  <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                )}
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {horusImportProgress.status === 'running'
+                      ? 'Carga de Produtos em Andamento (Em Lotes Seguros)'
+                      : horusImportProgress.status === 'completed' && horusImportProgress.completed_safely
+                      ? 'Carga Concluída com 100% de Segurança'
+                      : horusImportProgress.status === 'cancelled'
+                      ? 'Carga Interrompida com Segurança'
+                      : 'Falha na Carga de Produtos'}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                    {horusImportProgress.message ||
+                      (horusImportProgress.status === 'running'
+                        ? 'Processando lotes de produtos...'
+                        : '')}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-sm font-bold text-slate-900 dark:text-white">
+                  {Number(horusImportProgress.percent || 0).toFixed(1)}%
+                </span>
+                {horusImportProgress.status === 'running' ? (
+                  <button
+                    type="button"
+                    onClick={handleCancelHorusImport}
+                    disabled={horusImportProgress.cancel_requested}
+                    className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-50 disabled:opacity-50"
+                  >
+                    {horusImportProgress.cancel_requested ? 'Interrompendo...' : 'Interromper'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setDismissedImportBanner(true)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                    title="Fechar aviso"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Barra de Progresso Real */}
+            <div className="w-full h-3 rounded-full bg-slate-200/90 dark:bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  horusImportProgress.status === 'completed' && horusImportProgress.completed_safely
+                    ? 'bg-emerald-500'
+                    : horusImportProgress.status === 'error'
+                    ? 'bg-rose-500'
+                    : horusImportProgress.status === 'cancelled'
+                    ? 'bg-amber-500'
+                    : 'bg-indigo-600'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(2, Number(horusImportProgress.percent || 0)))}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-3">
+                <span>
+                  Lote:{' '}
+                  <strong>
+                    {horusImportProgress.current_batch} / {horusImportProgress.total_batches}
+                  </strong>
+                </span>
+                <span>
+                  Produtos lidos:{' '}
+                  <strong>
+                    {(horusImportProgress.processed_items || 0).toLocaleString('pt-BR')} /{' '}
+                    {(horusImportProgress.total_items || 0).toLocaleString('pt-BR')}
+                  </strong>
+                </span>
+                <span>
+                  Com gaveta:{' '}
+                  <strong>{(horusImportProgress.with_gaveta_count || 0).toLocaleString('pt-BR')}</strong>
+                </span>
+              </div>
+
+              {horusImportProgress.status === 'running' && (
+                <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                  Aguarde o fechamento em 100% antes de iniciar a contagem
+                </span>
+              )}
+            </div>
+
+            {horusImportProgress.error_detail && (
+              <div className="p-2.5 rounded-xl bg-rose-100/80 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 font-mono">
+                {horusImportProgress.error_detail}
+              </div>
+            )}
+          </div>
+        )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -2454,10 +2678,10 @@ export default function InventoryDetailPage() {
                   </div>
                   <div>
                     <h3 className="font-bold text-slate-800 dark:text-slate-100 text-sm">
-                      Carga Direta via Horus Direct
+                      Horus Direct
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Importa ISBN, Título, Editora, Categoria e Gaveta (<code>ITENS_LOCAL.NOM_GAVETA</code>) diretamente do SQL Horus ({horusDatabase}).
+                      Importa ISBN, Título, Editora, Categoria e Gavetas.
                     </p>
                   </div>
                 </div>
@@ -2531,11 +2755,23 @@ export default function InventoryDetailPage() {
 
                 <button
                   type="submit"
-                  disabled={importingHorusCatalog || !horusImportBranchId}
+                  disabled={
+                    importingHorusCatalog ||
+                    horusImportProgress?.status === 'running' ||
+                    !horusImportBranchId
+                  }
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
                 >
-                  {importingHorusCatalog ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />}
-                  {importingHorusCatalog ? 'Importando do Horus Direct...' : 'Importar Catálogo do Horus Direct'}
+                  {importingHorusCatalog || horusImportProgress?.status === 'running' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Database className="h-4 w-4" />
+                  )}
+                  {horusImportProgress?.status === 'running'
+                    ? `Carregando em lotes (${horusImportProgress.percent.toFixed(0)}%)...`
+                    : importingHorusCatalog
+                    ? 'Iniciando carga segura...'
+                    : 'Importar Produtos'}
                 </button>
               </form>
             );
@@ -2717,10 +2953,10 @@ export default function InventoryDetailPage() {
                       <div className="text-xs">
                         <span className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
                           <Database className="h-3.5 w-3.5" />
-                          Subir Gavetas (ITENS_LOCAL.NOM_GAVETA) direto para o Horus Direct
+                          Atualizar Gavetas no Horus Direct
                         </span>
                         <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
-                          Como o Horus aceita 1 gaveta por local, o sistema adota automaticamente a prateleira com <strong>maior quantidade contada</strong> como Endereço Padrão e grava direto no Horus ({horusDatabase}).
+                          Como o Horus aceita 1 gaveta por local, o sistema adota automaticamente a prateleira com <strong>maior quantidade contada</strong> como Endereço Padrão.
                         </p>
                       </div>
                     </label>
@@ -2741,7 +2977,7 @@ export default function InventoryDetailPage() {
                     </p>
                     {syncAddressesResult.horus_sync?.attempted && (
                       <p className="text-emerald-900/90 dark:text-emerald-200">
-                        • Horus Direct (<code>ITENS_LOCAL</code>): <strong>{syncAddressesResult.horus_sync.updated}</strong> atualizado(s), <strong>{syncAddressesResult.horus_sync.inserted}</strong> criado(s), <strong>{syncAddressesResult.horus_sync.not_found}</strong> não encontrado(s) no Horus
+                        • Horus Direct (Gavetas): <strong>{syncAddressesResult.horus_sync.updated}</strong> atualizado(s), <strong>{syncAddressesResult.horus_sync.inserted}</strong> criado(s), <strong>{syncAddressesResult.horus_sync.not_found}</strong> não encontrado(s) no Horus
                       </p>
                     )}
                   </div>

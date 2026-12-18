@@ -595,6 +595,31 @@ Quando um Seller seleciona produtos do catálogo/Horus e ativa a integração pa
 3. **Documentar a Regra Validada**:
    - Ao validar a regra exata de cada relatório (tabelas, joins, filtros de status/CFOP e critério de data), deixar explícito nos comentários do código SQL/backend qual critério do Horus foi homologado, evitando que ajustes futuros quebrem a paridade com o ERP.
 
+---
+
+## ⏳ 18. Regra Mandatória para Rotinas Pesadas: Processamento em Lotes, Barra de Carregamento e Fechamento Seguro
+
+> [!IMPORTANT]
+> **Toda e qualquer rotina pesada ou de alto volume de dados (cargas de catálogo de 50k–300k+ itens, importações massivas de planilhas, sincronizações em lote com Horus/Marketplaces, exportações gigantes de Excel/relatórios e fechamentos em lote) DEVE OBRIGATORIAMENTE operar em lotes (chunked/paginado) com visualização em tempo real de carregamento e garantia explícita de fechamento seguro da operação.**
+
+### Diretrizes Arquiteturais Mandatórias:
+1. **Processamento Seguro em Partes (Lotes / Keyset Pagination + Background Worker)**:
+   - **PROIBIDO** travar uma única requisição HTTP síncrona carregando dezenas/centenas de milhares de registros de uma só vez (evitando timeouts de Nginx/Gunicorn, OOM Killer e bloqueios no SQL Server/PostgreSQL).
+   - A execução deve ocorrer em **lotes controlados** (ex.: `2.000` a `5.000` registros por lote, com paginação por chave `COD_ITEM > last_id` e retentativa automática em caso de oscilação de rede), com `commit` incremental por lote e estado compartilhado em disco/banco (`/tmp/...` atômico ou tabela de job) acessível por todos os workers Gunicorn.
+2. **Visualização Clara de Carregamento na Interface (Barra de Progresso Real)**:
+   - Toda rotina pesada deve exibir na UI uma **barra de progresso real (`0% → 100%`)** alimentada pelo progresso efetivo do backend (nunca spinner cego sem percentual), mostrando:
+     - **Percentual concluído** (`%`);
+     - **Contadores reais** (`X de Y registros processados` e `Lote atual de N`);
+     - **Status da etapa** (ex.: *Contando registros*, *Carregando lote X de Y*, *Finalizando e validando totais*);
+     - **Retomada automática da visualização** caso o usuário atualize a página enquanto o processo estiver rodando no servidor;
+     - Opção segura de **Cancelar / Interromper** entre lotes quando aplicável.
+3. **Segurança no Fechamento da Operação (Confirmação Explícita de 100% Concluído)**:
+   - A operação só pode ser marcada como concluída (`status = "completed"`) **após o último lote ser persistido, os totais serem reconciliados/validados no banco e o fechamento ser confirmado**.
+   - A interface deve bloquear/alertar ações dependentes enquanto a carga estiver em andamento (ex.: impedir ou alertar início de contagem com base incompleta) e exibir um **card explícito de confirmação de fechamento seguro** (*"Operação concluída com 100% de segurança — X registros validados"*) ou, em caso de falha, o **motivo real do erro** e exatamente até qual lote foi processado.
+4. **Linguagem Limpa para o Seller (Sem Jargão SQL Técnico na UI)**:
+   - Nas telas voltadas ao Seller, exibir descrições objetivas e funcionais do que será processado (ex.: *"Importa ISBN, Título, Editora, Categoria e Gavetas."*), **nunca** expondo nomes técnicos de tabelas/colunas SQL (`ITENS_LOCAL`, `NOM_GAVETA`, nome de banco SQL Server, etc.) em textos de interface do usuário final.
+
+
 
 
 

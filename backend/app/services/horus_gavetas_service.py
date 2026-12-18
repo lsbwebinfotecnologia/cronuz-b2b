@@ -213,6 +213,213 @@ def ensure_default_address_invariant(
     return chosen
 
 
+def count_horus_catalog_items(
+    db: Session,
+    company_id: int,
+    branch_id: int,
+    cod_local_estoque: Optional[str],
+    only_with_stock: bool = False,
+) -> Tuple[int, SellerBranch, int, int, int]:
+    """
+    Valida a filial/local no Horus e retorna a contagem exata de itens elegíveis
+    para alimentar a barra de progresso (0% -> 100%) antes da carga em lotes.
+    """
+    branch, cod_emp, cod_fil, cod_loc = resolve_branch_and_local(
+        db, company_id, branch_id, cod_local_estoque, require_local=True
+    )
+
+    try:
+        client = HorusSQLClient(db, company_id)
+    except HorusSQLConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Horus Direct não disponível para esta empresa: {str(exc)}",
+        )
+
+    conn = None
+    try:
+        conn = client.create_dedicated_connection(autocommit=True, timeout=120)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT TOP 1 COD_LOCAL, NOM_LOCAL
+                FROM LOCAL_ESTOQUE_GERAL WITH (NOLOCK)
+                WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
+                """,
+                (cod_emp, cod_fil, cod_loc),
+            )
+            if not cur.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Local de Estoque #{cod_loc} não encontrado para "
+                        f"Empresa {cod_emp} / Filial {cod_fil} ('{branch.nome}'). "
+                        "Verifique o cadastro em Logística > Filiais."
+                    ),
+                )
+
+            if only_with_stock:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS TOTAL
+                    FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
+                    INNER JOIN (
+                        SELECT COD_ITEM
+                        FROM TABELA_SALDO_ITENS WITH (NOLOCK)
+                        WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
+                        GROUP BY COD_ITEM
+                        HAVING SUM(ISNULL(SALDO_TOTAL, 0)) > 0
+                    ) ST ON ST.COD_ITEM = I.COD_ITEM
+                    WHERE (
+                        (I.COD_BARRA_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_BARRA_ITEM)) <> '')
+                        OR (I.COD_ISBN_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_ISBN_ITEM)) <> '')
+                    )
+                    """,
+                    (cod_emp, cod_fil, cod_loc),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS TOTAL
+                    FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
+                    WHERE ISNULL(I.STA_ATIVO, 'S') <> 'N'
+                      AND (
+                        (I.COD_BARRA_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_BARRA_ITEM)) <> '')
+                        OR (I.COD_ISBN_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_ISBN_ITEM)) <> '')
+                      )
+                    """
+                )
+            row = cur.fetchone()
+            total = int((row or {}).get("TOTAL") or 0)
+            return total, branch, cod_emp, cod_fil, int(cod_loc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(f"[HorusGavetas] Falha ao contar catálogo Horus (company={company_id}): {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Falha ao consultar o catálogo Horus: {str(exc)}",
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def fetch_horus_catalog_chunk_keyset(
+    conn,
+    cod_emp: int,
+    cod_fil: int,
+    cod_loc: int,
+    only_with_stock: bool,
+    last_cod_item: int,
+    batch_size: int = 5000,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """
+    Lê exatamente 1 lote seguro (TOP N com keyset I.COD_ITEM > last_cod_item) do Horus.
+    Evita cursores gigantes abertos, suporta 200k-500k+ itens com baixa memória e alta estabilidade.
+    Retorna: (parsed_items, raw_row_count, new_last_cod_item).
+    """
+    safe_limit = max(100, min(int(batch_size), 10000))
+    if only_with_stock:
+        sql = f"""
+            SELECT TOP {safe_limit}
+                I.COD_ITEM,
+                COALESCE(
+                    NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
+                    NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
+                ) AS ISBN,
+                I.NOM_ITEM AS TITULO,
+                E.NOM_EDITORA AS EDITORA,
+                G.NOM_GENERO AS CATEGORIA,
+                IL.NOM_GAVETA AS GAVETA
+            FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
+            INNER JOIN (
+                SELECT COD_ITEM
+                FROM TABELA_SALDO_ITENS WITH (NOLOCK)
+                WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
+                GROUP BY COD_ITEM
+                HAVING SUM(ISNULL(SALDO_TOTAL, 0)) > 0
+            ) ST ON ST.COD_ITEM = I.COD_ITEM
+            LEFT JOIN EDITORA E WITH (NOLOCK)
+                ON E.COD_EDITORA = I.COD_EDITORA
+            LEFT JOIN TABELA_GENERO G WITH (NOLOCK)
+                ON G.COD_GENERO = I.COD_GENERO
+            LEFT JOIN ITENS_LOCAL IL WITH (NOLOCK)
+                ON IL.COD_EMPRESA = %s
+               AND IL.COD_FILIAL = %s
+               AND IL.COD_LOCAL = %s
+               AND IL.COD_ITEM = I.COD_ITEM
+            WHERE I.COD_ITEM > %s
+              AND (
+                (I.COD_BARRA_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_BARRA_ITEM)) <> '')
+                OR (I.COD_ISBN_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_ISBN_ITEM)) <> '')
+              )
+            ORDER BY I.COD_ITEM ASC
+        """
+        params = (cod_emp, cod_fil, cod_loc, cod_emp, cod_fil, cod_loc, last_cod_item)
+    else:
+        sql = f"""
+            SELECT TOP {safe_limit}
+                I.COD_ITEM,
+                COALESCE(
+                    NULLIF(LTRIM(RTRIM(I.COD_BARRA_ITEM)), ''),
+                    NULLIF(LTRIM(RTRIM(I.COD_ISBN_ITEM)), '')
+                ) AS ISBN,
+                I.NOM_ITEM AS TITULO,
+                E.NOM_EDITORA AS EDITORA,
+                G.NOM_GENERO AS CATEGORIA,
+                IL.NOM_GAVETA AS GAVETA
+            FROM ITENS_ESTOQUE_GERAL I WITH (NOLOCK)
+            LEFT JOIN EDITORA E WITH (NOLOCK)
+                ON E.COD_EDITORA = I.COD_EDITORA
+            LEFT JOIN TABELA_GENERO G WITH (NOLOCK)
+                ON G.COD_GENERO = I.COD_GENERO
+            LEFT JOIN ITENS_LOCAL IL WITH (NOLOCK)
+                ON IL.COD_EMPRESA = %s
+               AND IL.COD_FILIAL = %s
+               AND IL.COD_LOCAL = %s
+               AND IL.COD_ITEM = I.COD_ITEM
+            WHERE I.COD_ITEM > %s
+              AND ISNULL(I.STA_ATIVO, 'S') <> 'N'
+              AND (
+                (I.COD_BARRA_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_BARRA_ITEM)) <> '')
+                OR (I.COD_ISBN_ITEM IS NOT NULL AND LTRIM(RTRIM(I.COD_ISBN_ITEM)) <> '')
+              )
+            ORDER BY I.COD_ITEM ASC
+        """
+        params = (cod_emp, cod_fil, cod_loc, last_cod_item)
+
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall() or []
+
+    parsed: List[Dict[str, Any]] = []
+    max_cod = last_cod_item
+    for row in rows:
+        ci = int(row.get("COD_ITEM") or 0)
+        if ci > max_cod:
+            max_cod = ci
+        isbn = normalize_isbn(row.get("ISBN"))
+        if not isbn:
+            continue
+        title = str(row.get("TITULO") or "Sem Título").strip()[:255]
+        pub = str(row.get("EDITORA") or "").strip()[:255] or None
+        cat = str(row.get("CATEGORIA") or "").strip()[:100] or None
+        gav = normalize_gaveta(row.get("GAVETA")) or None
+        parsed.append({
+            "horus_cod_item": str(ci),
+            "isbn": isbn[:50],
+            "title": title,
+            "publisher": pub,
+            "category": cat,
+            "default_location": gav,
+        })
+    return parsed, len(rows), max_cod
+
+
 def stream_horus_catalog_items(
     db: Session,
     company_id: int,

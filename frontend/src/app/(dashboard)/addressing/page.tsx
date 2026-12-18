@@ -111,7 +111,6 @@ export default function AddressingPage() {
   const [activeTab, setActiveTab] = useState<'gestao' | 'planilha' | 'coletor'>('gestao');
   const [branches, setBranches] = useState<Branch[]>([]);
   const [horusDirectEnabled, setHorusDirectEnabled] = useState(false);
-  const [horusDatabase, setHorusDatabase] = useState<string | null>(null);
 
   // Status de conexão
   const [isOnline, setIsOnline] = useState<boolean>(true);
@@ -226,7 +225,6 @@ export default function AddressingPage() {
         const hData = await horusRes.json();
         const enabled = Boolean(hData.horus_sql_enabled);
         setHorusDirectEnabled(enabled);
-        setHorusDatabase(hData.horus_sql_database || null);
         setUploadSyncHorus(enabled);
         setCollectorSyncHorus(enabled);
         setModalSyncHorus(enabled);
@@ -886,7 +884,7 @@ export default function AddressingPage() {
               )}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Multi-endereço com saldo distribuído no Cronuz e sincronização do endereço padrão para gavetas (<code>ITENS_LOCAL</code>) no Horus
+              Multi-endereço com saldo distribuído no Cronuz e sincronização do endereço padrão para gavetas no Horus.
             </p>
           </div>
         </div>
@@ -1076,7 +1074,7 @@ export default function AddressingPage() {
                         setHorusActionModal('import');
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors"
-                      title="Puxar gavetas preenchidas do Horus (ITENS_LOCAL.NOM_GAVETA) para o Cronuz"
+                      title="Puxar gavetas preenchidas do Horus para o Cronuz"
                     >
                       <CloudDownload className="w-4 h-4 text-teal-600" />
                       <span>Importar Gavetas Horus</span>
@@ -1093,7 +1091,7 @@ export default function AddressingPage() {
                         setHorusActionModal('push');
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold transition-colors"
-                      title="Enviar todos os Endereços Padrão (is_default=true) para ITENS_LOCAL.NOM_GAVETA no Horus"
+                      title="Enviar todos os Endereços Padrão para as gavetas no Horus"
                     >
                       <CloudUpload className="w-4 h-4" />
                       <span>Subir Padrões → Horus</span>
@@ -1215,7 +1213,7 @@ export default function AddressingPage() {
                                 {item.is_default && (
                                   <span
                                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
-                                    title="Endereço padrão adotado como Gaveta (NOM_GAVETA) no Horus"
+                                    title="Endereço padrão adotado como Gaveta no Horus"
                                   >
                                     <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
                                     Padrão Horus
@@ -1452,10 +1450,10 @@ export default function AddressingPage() {
                   <div className="text-xs">
                     <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5 text-[13px]">
                       <Database className="w-4 h-4" />
-                      Atualizar Gavetas (ITENS_LOCAL.NOM_GAVETA) direto no Horus Direct
+                      Atualizar Gavetas direto no Horus
                     </div>
                     <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
-                      Após importar no Cronuz, envia automaticamente o <strong>Endereço Padrão</strong> (coluna <code>PADRAO=SIM</code> ou maior quantidade) de cada ISBN direto para as gavetas no Horus ({horusDatabase}).
+                      Após importar no Cronuz, envia automaticamente o <strong>Endereço Padrão</strong> (coluna <code>PADRAO=SIM</code> ou maior quantidade) de cada ISBN direto para as gavetas no Horus.
                     </p>
                   </div>
                 </label>
@@ -1538,7 +1536,7 @@ export default function AddressingPage() {
                   <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-900 dark:text-indigo-200 space-y-1">
                     <div className="font-bold flex items-center gap-1.5">
                       <Database className="w-3.5 h-3.5" />
-                      Atualização Direta de Gavetas no Horus (ITENS_LOCAL)
+                      Atualização Direta de Gavetas no Horus
                     </div>
                     <p>
                       • Atualizadas: <strong>{uploadSummary.horus_sync.updated}</strong> · Criadas:{' '}
@@ -2090,7 +2088,7 @@ export default function AddressingPage() {
                       className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
                     />
                     <Database className="w-3.5 h-3.5" />
-                    <span>Atualizar Gaveta (ITENS_LOCAL.NOM_GAVETA) direto no Horus</span>
+                    <span>Atualizar Gaveta direto no Horus</span>
                   </label>
                 )}
               </div>
@@ -2184,8 +2182,8 @@ export default function AddressingPage() {
             <form onSubmit={handleHorusBatchAction} className="p-4 space-y-4">
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 {horusActionModal === 'push'
-                  ? 'Envia todos os endereços marcados como Padrão Horus (★) da filial e local selecionados diretamente para o campo NOM_GAVETA da tabela ITENS_LOCAL no Horus.'
-                  : 'Consulta todas as gavetas já preenchidas em ITENS_LOCAL.NOM_GAVETA no Horus (junto ao saldo do local) e importa para o Endereçamento do Cronuz.'}
+                  ? 'Envia todos os endereços marcados como Padrão Horus (★) da filial e local selecionados diretamente para as gavetas no Horus.'
+                  : 'Consulta todas as gavetas já preenchidas no Horus (junto ao saldo do local) e importa para o Endereçamento do Cronuz.'}
               </p>
 
               <div>

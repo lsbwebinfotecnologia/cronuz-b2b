@@ -44,7 +44,6 @@ export default function NewInventoryPage() {
 
   // Horus Direct & Filiais
   const [horusDirectEnabled, setHorusDirectEnabled] = useState(false);
-  const [horusDatabase, setHorusDatabase] = useState<string | null>(null);
   const [branches, setBranches] = useState<SellerBranchItem[]>([]);
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [selectedLocalEstoque, setSelectedLocalEstoque] = useState<string>('');
@@ -64,7 +63,6 @@ export default function NewInventoryPage() {
         if (res.ok) {
           const data = await res.json();
           setHorusDirectEnabled(Boolean(data.horus_sql_enabled));
-          setHorusDatabase(data.horus_sql_database || null);
           const list: SellerBranchItem[] = data.branches || [];
           setBranches(list);
           if (list.length > 0) {
@@ -131,11 +129,9 @@ export default function NewInventoryPage() {
       const invData = await createRes.json();
       const invId = invData.id;
 
-      // 2. Carga via Horus Direct OU Planilha
+      // 2. Carga via Horus Direct (em lotes seguros em segundo plano) OU Planilha
       if (catalogSource === 'horus_direct' && horusDirectEnabled) {
-        setLoadingStage('Importando catálogo e gavetas do Horus Direct (pode levar alguns segundos)...');
-        toast.info('Consultando catálogo e gavetas diretamente no Horus Direct...');
-
+        setLoadingStage('Iniciando carga segura em lotes...');
         const importRes = await fetch(`${apiUrl}/companies/${companyId}/inventory/${invId}/import-horus-direct`, {
           method: 'POST',
           headers: {
@@ -151,10 +147,10 @@ export default function NewInventoryPage() {
 
         if (!importRes.ok) {
           const err = await importRes.json();
-          toast.warning(`Inventário criado, mas houve erro ao carregar do Horus Direct: ${err.detail || 'Erro na consulta'}`);
+          toast.warning(`Inventário criado, mas houve erro ao iniciar a carga: ${err.detail || 'Erro na consulta'}`);
         } else {
           const importData = await importRes.json();
-          toast.success(importData.message || 'Catálogo Horus Direct importado com sucesso!');
+          toast.success(importData.message || 'Carga em lotes iniciada! Acompanhe a barra de carregamento.');
         }
       } else if (selectedFile) {
         setLoadingStage('Processando planilha de produtos...');
@@ -347,11 +343,11 @@ export default function NewInventoryPage() {
                 </div>
                 <div>
                   <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                    Horus Direct (Automático)
+                    Horus Direct
                     {catalogSource === 'horus_direct' && <CheckCircle2 className="h-4 w-4 text-indigo-600" />}
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Puxa ISBN, Título, Editora, Categoria e Gaveta (<code>ITENS_LOCAL</code>) direto do SQL Horus ({horusDatabase}).
+                    Importa ISBN, Título, Editora, Categoria e Gavetas.
                   </p>
                 </div>
               </button>
@@ -386,11 +382,9 @@ export default function NewInventoryPage() {
               <div className="flex items-start gap-3">
                 <Database className="h-5 w-5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
                 <div className="text-xs text-indigo-950 dark:text-indigo-200 space-y-1">
-                  <p className="font-bold text-[13px]">Conexão Direta Horus Direct Ativa</p>
+                  <p className="font-bold text-[13px]">Carga em Lotes via Horus Direct</p>
                   <p>
-                    Serão carregados automaticamente: <strong>ISBN</strong>, <strong>Título</strong>,{' '}
-                    <strong>Editora</strong>, <strong>Categoria (Gênero)</strong> e o{' '}
-                    <strong>Endereço/Gaveta (<code>ITENS_LOCAL.NOM_GAVETA</code>)</strong> do local selecionado acima.
+                    Importa ISBN, Título, Editora, Categoria e Gavetas. A carga é feita em partes com barra de carregamento até o fechamento 100% seguro.
                   </p>
                 </div>
               </div>

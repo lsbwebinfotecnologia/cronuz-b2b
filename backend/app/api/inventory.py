@@ -1,9 +1,14 @@
 import io
+import os
 import csv
+import json
+import math
+import time
 import secrets
 import logging
+import threading
 from datetime import datetime
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -11,9 +16,10 @@ from sqlalchemy import func, text, desc, case, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 import openpyxl
 
-from app.db.session import get_db
+from app.db.session import get_db, SessionLocal
 from app.core import dependencies, security
 from app.core.upload_security import validate_file_size_and_extension, read_file_safely
+from app.integrators.horus_sql_client import HorusSQLClient
 from app.models import user as user_models
 from app.models.company import Company
 from app.models.seller_branch import SellerBranch
@@ -29,13 +35,14 @@ from app.models.inventory import (
 )
 from app.schemas import inventory as inv_schemas
 from app.services.horus_gavetas_service import (
+    count_horus_catalog_items,
     ensure_default_address_invariant,
+    fetch_horus_catalog_chunk_keyset,
     get_horus_direct_status,
     normalize_gaveta,
     normalize_isbn,
     push_gavetas_to_horus,
     resolve_branch_and_local,
-    stream_horus_catalog_items,
 )
 
 router = APIRouter(prefix="/companies/{company_id}/inventory", tags=["inventory"])
@@ -298,6 +305,389 @@ def get_inventory(
     )
 
 
+# ----------------------------------------------------------------------
+# 2.5. Carga Segura em Lotes via Horus Direct (Suporta 200k-500k+ itens)
+# ----------------------------------------------------------------------
+_HORUS_INV_IMPORT_LOCK = threading.Lock()
+
+
+def _horus_import_state_path(inventory_id: int) -> str:
+    return f"/tmp/cronuz_inv_horus_import_{int(inventory_id)}.json"
+
+
+def _load_horus_import_state(inventory_id: int) -> Dict[str, Any]:
+    path = _horus_import_state_path(inventory_id)
+    state: Dict[str, Any] = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                state = json.load(fp) or {}
+        except Exception:
+            state = {}
+
+    if not state:
+        return {
+            "inventory_id": inventory_id,
+            "status": "idle",
+            "phase": "idle",
+            "cancel_requested": False,
+            "total_items": 0,
+            "processed_items": 0,
+            "with_gaveta_count": 0,
+            "total_expected_skus": 0,
+            "current_batch": 0,
+            "total_batches": 0,
+            "batch_size": 5000,
+            "percent": 0,
+            "completed_safely": False,
+            "message": "",
+            "error_detail": None,
+        }
+
+    # Proteção contra worker órfão/interrompido (sem heartbeat há > 120s)
+    if state.get("status") == "running":
+        hb = float(state.get("heartbeat_ts") or 0)
+        if hb > 0 and (time.time() - hb > 120):
+            state["status"] = "error"
+            state["phase"] = "error"
+            state["completed_safely"] = False
+            state["error_detail"] = (
+                "O processo de carga em segundo plano foi interrompido inesperadamente. "
+                "Clique em iniciar novamente para retomar com segurança."
+            )
+            state["message"] = "Carga interrompida antes do fechamento seguro."
+            _save_horus_import_state(inventory_id, state)
+
+    return state
+
+
+def _save_horus_import_state(inventory_id: int, state: Dict[str, Any]) -> None:
+    state["heartbeat_ts"] = time.time()
+    state["updated_at"] = datetime.now().isoformat()
+    path = _horus_import_state_path(inventory_id)
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            json.dump(state, fp, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.warning(f"[InventoryHorusImport] Falha ao gravar progresso inv={inventory_id}: {exc}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+
+def _run_horus_inventory_import_worker(
+    company_id: int,
+    inventory_id: int,
+    branch_id: int,
+    branch_name: str,
+    cod_emp: int,
+    cod_fil: int,
+    cod_loc: int,
+    total_items: int,
+    only_with_stock: bool,
+    batch_size: int = 5000,
+) -> None:
+    """
+    Worker em background para carga segura em lotes (keyset pagination COD_ITEM > last_id).
+    Suporta bases de 200k-500k+ produtos sem estourar memória RAM nem timeout HTTP.
+    """
+    db = SessionLocal()
+    conn = None
+    clean_local_str = str(cod_loc)
+    total_batches = max(1, math.ceil(total_items / batch_size)) if total_items > 0 else 1
+
+    state = _load_horus_import_state(inventory_id)
+    state.update({
+        "status": "running",
+        "phase": "importing",
+        "total_items": total_items,
+        "total_batches": total_batches,
+        "batch_size": batch_size,
+        "message": (
+            f"Iniciando importação segura em {total_batches} lote(s) "
+            f"({total_items:,} itens estimados)...".replace(",", ".")
+        ),
+    })
+    _save_horus_import_state(inventory_id, state)
+
+    try:
+        # Carrega endereços já existentes no Cronuz (padrão primeiro) para enriquecer itens sem gaveta
+        cronuz_addr_rows = (
+            db.query(ProductAddress.isbn, ProductAddress.address)
+            .filter(
+                ProductAddress.company_id == company_id,
+                ProductAddress.branch_id == branch_id,
+                func.coalesce(ProductAddress.cod_local_estoque, "") == clean_local_str,
+            )
+            .order_by(ProductAddress.is_default.desc(), ProductAddress.quantity.desc(), ProductAddress.id.asc())
+            .all()
+        )
+        cronuz_default_by_isbn: Dict[str, str] = {}
+        for c_isbn, c_addr in cronuz_addr_rows:
+            norm_i = normalize_isbn(c_isbn)
+            if norm_i and norm_i not in cronuz_default_by_isbn and c_addr:
+                cronuz_default_by_isbn[norm_i] = c_addr
+
+        client = HorusSQLClient(db, company_id)
+        conn = client.create_dedicated_connection(autocommit=True, timeout=180)
+
+        last_cod_item = 0
+        current_batch = 0
+        total_processed_raw = 0
+        with_gaveta_count = 0
+
+        while True:
+            # Verifica se o usuário solicitou cancelamento entre lotes
+            latest_state = _load_horus_import_state(inventory_id)
+            if latest_state.get("cancel_requested"):
+                inv_obj = db.query(Inventory).filter(Inventory.id == inventory_id).first()
+                if inv_obj:
+                    cnt_now = (
+                        db.query(func.count(InventoryItem.id))
+                        .filter(InventoryItem.inventory_id == inventory_id)
+                        .scalar()
+                        or 0
+                    )
+                    inv_obj.total_expected_skus = int(cnt_now)
+                    db.commit()
+                    state["total_expected_skus"] = int(cnt_now)
+                state.update({
+                    "status": "cancelled",
+                    "phase": "cancelled",
+                    "completed_safely": False,
+                    "finished_at": datetime.now().isoformat(),
+                    "message": (
+                        f"Carga interrompida com segurança no lote {current_batch} de {total_batches}. "
+                        f"{state.get('total_expected_skus', 0):,} SKU(s) já salvos na base.".replace(",", ".")
+                    ),
+                })
+                _save_horus_import_state(inventory_id, state)
+                return
+
+            # Busca 1 lote seguro com até 3 retentativas automáticas em caso de oscilação de rede
+            parsed_chunk: List[Dict[str, Any]] = []
+            raw_count = 0
+            new_last_cod = last_cod_item
+            last_exc: Optional[Exception] = None
+
+            for attempt in range(1, 4):
+                try:
+                    parsed_chunk, raw_count, new_last_cod = fetch_horus_catalog_chunk_keyset(
+                        conn=conn,
+                        cod_emp=cod_emp,
+                        cod_fil=cod_fil,
+                        cod_loc=cod_loc,
+                        only_with_stock=only_with_stock,
+                        last_cod_item=last_cod_item,
+                        batch_size=batch_size,
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        f"[InventoryHorusImport] Tentativa {attempt}/3 falhou no lote {current_batch + 1} "
+                        f"(inv={inventory_id}, last_cod={last_cod_item}): {exc}"
+                    )
+                    try:
+                        if conn is not None:
+                            conn.close()
+                    except Exception:
+                        pass
+                    time.sleep(attempt * 1.5)
+                    conn = client.create_dedicated_connection(autocommit=True, timeout=180)
+
+            if last_exc is not None:
+                raise last_exc
+
+            if raw_count == 0:
+                break
+
+            current_batch += 1
+            last_cod_item = new_last_cod
+            total_processed_raw += raw_count
+
+            # Deduplica ISBN dentro do próprio lote antes do UPSERT PostgreSQL
+            dedup_batch: Dict[str, Dict[str, Any]] = {}
+            for item in parsed_chunk:
+                isbn = item["isbn"]
+                loc_val = item["default_location"] or cronuz_default_by_isbn.get(isbn)
+                if loc_val and isbn not in dedup_batch:
+                    with_gaveta_count += 1
+                dedup_batch[isbn] = {
+                    "inventory_id": inventory_id,
+                    "company_id": company_id,
+                    "isbn": isbn,
+                    "horus_cod_item": item["horus_cod_item"],
+                    "title": item["title"],
+                    "publisher": item["publisher"],
+                    "category": item["category"],
+                    "default_location": loc_val[:100] if loc_val else None,
+                    "is_unregistered": False,
+                }
+
+            batch_records = list(dedup_batch.values())
+            if batch_records:
+                for idx in range(0, len(batch_records), 2000):
+                    sub = batch_records[idx:idx + 2000]
+                    stmt = pg_insert(InventoryItem).values(sub)
+                    stmt = stmt.on_conflict_do_update(
+                        constraint="uq_inv_item_inventory_isbn",
+                        set_={
+                            "horus_cod_item": stmt.excluded.horus_cod_item,
+                            "title": stmt.excluded.title,
+                            "publisher": stmt.excluded.publisher,
+                            "category": stmt.excluded.category,
+                            "default_location": func.coalesce(
+                                stmt.excluded.default_location,
+                                InventoryItem.default_location,
+                            ),
+                            "is_unregistered": False,
+                        },
+                    )
+                    db.execute(stmt)
+                db.commit()
+
+            # Atualiza progresso em tempo real (mantém teto de 98% até o fechamento/reconciliação final)
+            eff_total = max(total_items, total_processed_raw, 1)
+            eff_batches = max(total_batches, current_batch)
+            pct = min(98.0, round((total_processed_raw / eff_total) * 100.0, 1))
+            state.update({
+                "status": "running",
+                "phase": "importing",
+                "total_items": eff_total,
+                "processed_items": total_processed_raw,
+                "with_gaveta_count": with_gaveta_count,
+                "current_batch": current_batch,
+                "total_batches": eff_batches,
+                "percent": pct,
+                "message": (
+                    f"Carregando lote {current_batch} de {eff_batches} · "
+                    f"{total_processed_raw:,} de {eff_total:,} produtos...".replace(",", ".")
+                ),
+            })
+            _save_horus_import_state(inventory_id, state)
+
+            if raw_count < batch_size:
+                break
+
+        # Fase final: reconciliação segura e confirmação de fechamento
+        state.update({
+            "phase": "finalizing",
+            "percent": 99.0,
+            "message": "Validando totais e concluindo fechamento seguro da carga...",
+        })
+        _save_horus_import_state(inventory_id, state)
+
+        inv_obj = db.query(Inventory).filter(Inventory.id == inventory_id).first()
+        final_sku_count = (
+            db.query(func.count(InventoryItem.id))
+            .filter(InventoryItem.inventory_id == inventory_id)
+            .scalar()
+            or 0
+        )
+        if inv_obj:
+            inv_obj.branch_id = branch_id
+            inv_obj.cod_local_estoque = clean_local_str
+            inv_obj.total_expected_skus = int(final_sku_count)
+            db.commit()
+
+        state.update({
+            "status": "completed",
+            "phase": "completed",
+            "processed_items": total_processed_raw,
+            "total_items": max(total_items, total_processed_raw),
+            "with_gaveta_count": with_gaveta_count,
+            "total_expected_skus": int(final_sku_count),
+            "current_batch": current_batch,
+            "total_batches": max(total_batches, current_batch),
+            "percent": 100.0,
+            "completed_safely": True,
+            "finished_at": datetime.now().isoformat(),
+            "error_detail": None,
+            "message": (
+                f"Carga concluída com 100% de segurança! {int(final_sku_count):,} produto(s) "
+                f"validados na base ({with_gaveta_count:,} com gaveta) — Filial '{branch_name}' (Local {cod_loc})."
+                .replace(",", ".")
+            ),
+        })
+        _save_horus_import_state(inventory_id, state)
+        logger.info(
+            f"[InventoryHorusImport] Concluído com segurança inv={inventory_id}: "
+            f"skus={final_sku_count}, processed={total_processed_raw}, batches={current_batch}"
+        )
+    except Exception as exc:
+        logger.exception(f"[InventoryHorusImport] Erro na carga em lotes inv={inventory_id}: {exc}")
+        try:
+            db.rollback()
+            # Reconcilia quantos itens já foram persistidos antes da falha
+            partial_count = (
+                db.query(func.count(InventoryItem.id))
+                .filter(InventoryItem.inventory_id == inventory_id)
+                .scalar()
+                or 0
+            )
+            inv_obj = db.query(Inventory).filter(Inventory.id == inventory_id).first()
+            if inv_obj:
+                inv_obj.total_expected_skus = int(partial_count)
+                db.commit()
+            state["total_expected_skus"] = int(partial_count)
+        except Exception:
+            pass
+        state.update({
+            "status": "error",
+            "phase": "error",
+            "completed_safely": False,
+            "finished_at": datetime.now().isoformat(),
+            "error_detail": str(exc),
+            "message": f"Falha na carga no lote {state.get('current_batch', 0)}: {str(exc)}",
+        })
+        _save_horus_import_state(inventory_id, state)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+@router.get("/{inventory_id}/import-horus-direct/status")
+def get_horus_inventory_import_status(
+    company_id: int,
+    inventory_id: int,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """Retorna o progresso em tempo real da carga segura em lotes do catálogo."""
+    _assert_inventory_access(current_user, company_id, db)
+    return _load_horus_import_state(inventory_id)
+
+
+@router.post("/{inventory_id}/import-horus-direct/cancel")
+def cancel_horus_inventory_import(
+    company_id: int,
+    inventory_id: int,
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """Solicita interrupção segura entre lotes da carga em andamento."""
+    _assert_inventory_access(current_user, company_id, db)
+    state = _load_horus_import_state(inventory_id)
+    if state.get("status") == "running":
+        state["cancel_requested"] = True
+        state["message"] = "Solicitando interrupção segura após concluir o lote atual..."
+        _save_horus_import_state(inventory_id, state)
+    return {"message": "Cancelamento solicitado.", "progress": state}
+
+
 @router.post("/{inventory_id}/import-horus-direct")
 def import_inventory_catalog_from_horus_direct(
     company_id: int,
@@ -307,10 +697,10 @@ def import_inventory_catalog_from_horus_direct(
     current_user: user_models.User = Depends(dependencies.get_current_user),
 ):
     """
-    Carga de Produtos do Inventário diretamente via Horus SQL Direct:
-      - ISBN, Título, Editora, Categoria e Endereço (Gaveta ITENS_LOCAL.NOM_GAVETA)
-      - Usa o Local de Estoque configurado nas Filiais (/logistics/branches)
-      - Alta performance com streaming (5.000 linhas/lote) + UPSERT em lote PostgreSQL.
+    Inicia a carga segura em lotes (5.000 itens/lote em segundo plano) do catálogo do Horus Direct:
+      - ISBN, Título, Editora, Categoria e Gavetas
+      - Retorna imediatamente com o total estimado para barra de carregamento (0% -> 100%)
+      - Fechamento seguro garantido com validação de totais ao concluir.
     """
     _assert_inventory_access(current_user, company_id, db)
 
@@ -324,109 +714,89 @@ def import_inventory_catalog_from_horus_direct(
             detail=f"Operação bloqueada. O inventário não está em andamento (Status atual: '{inv.status}').",
         )
 
-    branch, cod_emp, cod_fil, cod_loc = resolve_branch_and_local(
-        db, company_id, payload.branch_id, payload.cod_local_estoque, require_local=True
-    )
-    clean_local_str = str(cod_loc)
+    with _HORUS_INV_IMPORT_LOCK:
+        existing_state = _load_horus_import_state(inventory_id)
+        if existing_state.get("status") == "running":
+            return {
+                "started": False,
+                "already_running": True,
+                "message": "Já existe uma carga em andamento para este inventário.",
+                "progress": existing_state,
+            }
 
-    # Mapeia endereços já existentes no Cronuz (padrão primeiro) para enriquecer itens sem gaveta no Horus
-    cronuz_addr_rows = (
-        db.query(ProductAddress.isbn, ProductAddress.address, ProductAddress.is_default)
-        .filter(
-            ProductAddress.company_id == company_id,
-            ProductAddress.branch_id == branch.id,
-            func.coalesce(ProductAddress.cod_local_estoque, "") == clean_local_str,
+        # Valida filial/local e obtém a contagem exata no Horus antes de iniciar o worker
+        total_items, branch, cod_emp, cod_fil, cod_loc = count_horus_catalog_items(
+            db=db,
+            company_id=company_id,
+            branch_id=payload.branch_id,
+            cod_local_estoque=payload.cod_local_estoque,
+            only_with_stock=payload.only_with_stock,
         )
-        .order_by(ProductAddress.is_default.desc(), ProductAddress.quantity.desc(), ProductAddress.id.asc())
-        .all()
-    )
-    cronuz_default_by_isbn: Dict[str, str] = {}
-    for c_isbn, c_addr, _ in cronuz_addr_rows:
-        norm_i = normalize_isbn(c_isbn)
-        if norm_i and norm_i not in cronuz_default_by_isbn and c_addr:
-            cronuz_default_by_isbn[norm_i] = c_addr
 
-    total_processed = 0
-    with_gaveta_count = 0
-    seen_isbns = set()
+        # Vincula imediatamente filial e local no inventário
+        inv.branch_id = branch.id
+        inv.cod_local_estoque = str(cod_loc)
+        db.commit()
 
-    for chunk in stream_horus_catalog_items(
-        db=db,
-        company_id=company_id,
-        branch_id=branch.id,
-        cod_local_estoque=clean_local_str,
-        only_with_stock=payload.only_with_stock,
-        chunk_size=5000,
-    ):
-        batch_records = []
-        for item in chunk:
-            isbn = item["isbn"]
-            if isbn in seen_isbns:
-                continue
-            seen_isbns.add(isbn)
+        batch_size = 5000
+        total_batches = max(1, math.ceil(total_items / batch_size)) if total_items > 0 else 1
 
-            loc_val = item["default_location"] or cronuz_default_by_isbn.get(isbn)
-            if loc_val:
-                with_gaveta_count += 1
+        init_state: Dict[str, Any] = {
+            "inventory_id": inventory_id,
+            "company_id": company_id,
+            "branch_id": branch.id,
+            "branch_name": branch.nome,
+            "cod_local_estoque": str(cod_loc),
+            "only_with_stock": bool(payload.only_with_stock),
+            "status": "running",
+            "phase": "counting",
+            "cancel_requested": False,
+            "total_items": total_items,
+            "processed_items": 0,
+            "with_gaveta_count": 0,
+            "total_expected_skus": int(inv.total_expected_skus or 0),
+            "current_batch": 0,
+            "total_batches": total_batches,
+            "batch_size": batch_size,
+            "percent": 1.0 if total_items > 0 else 0.0,
+            "completed_safely": False,
+            "started_at": datetime.now().isoformat(),
+            "finished_at": None,
+            "error_detail": None,
+            "message": (
+                f"Preparando carga segura de {total_items:,} produto(s) em {total_batches} lote(s)..."
+                .replace(",", ".")
+            ),
+        }
+        _save_horus_import_state(inventory_id, init_state)
 
-            batch_records.append({
-                "inventory_id": inventory_id,
-                "company_id": company_id,
-                "isbn": isbn,
-                "horus_cod_item": item["horus_cod_item"],
-                "title": item["title"],
-                "publisher": item["publisher"],
-                "category": item["category"],
-                "default_location": loc_val[:100] if loc_val else None,
-                "is_unregistered": False,
-            })
-
-        if batch_records:
-            # Upsert em sub-lotes de 2000 para máxima performance e estabilidade de memória
-            for idx in range(0, len(batch_records), 2000):
-                sub = batch_records[idx:idx + 2000]
-                stmt = pg_insert(InventoryItem).values(sub)
-                stmt = stmt.on_conflict_do_update(
-                    constraint="uq_inv_item_inventory_isbn",
-                    set_={
-                        "horus_cod_item": stmt.excluded.horus_cod_item,
-                        "title": stmt.excluded.title,
-                        "publisher": stmt.excluded.publisher,
-                        "category": stmt.excluded.category,
-                        "default_location": func.coalesce(
-                            stmt.excluded.default_location,
-                            InventoryItem.default_location,
-                        ),
-                        "is_unregistered": False,
-                    },
-                )
-                db.execute(stmt)
-            db.commit()
-            total_processed += len(batch_records)
-
-    # Atualiza vínculo do inventário com a filial/local e total esperado
-    inv.branch_id = branch.id
-    inv.cod_local_estoque = clean_local_str
-    total_skus = (
-        db.query(func.count(InventoryItem.id))
-        .filter(InventoryItem.inventory_id == inventory_id)
-        .scalar()
-        or 0
-    )
-    inv.total_expected_skus = int(total_skus)
-    db.commit()
+        worker = threading.Thread(
+            target=_run_horus_inventory_import_worker,
+            args=(
+                company_id,
+                inventory_id,
+                branch.id,
+                branch.nome,
+                cod_emp,
+                cod_fil,
+                cod_loc,
+                total_items,
+                bool(payload.only_with_stock),
+                batch_size,
+            ),
+            daemon=True,
+        )
+        worker.start()
 
     return {
+        "started": True,
+        "already_running": False,
         "message": (
-            f"Carga Horus Direct concluída! {total_processed} produto(s) sincronizado(s) da filial "
-            f"'{branch.nome}' (Emp {cod_emp} / Fil {cod_fil} / Local {cod_loc}), "
-            f"sendo {with_gaveta_count} com gaveta/endereço."
+            f"Carga segura iniciada ({total_items:,} produtos em {total_batches} lote(s)). "
+            "Acompanhe o progresso na barra de carregamento."
+            .replace(",", ".")
         ),
-        "processed_count": total_processed,
-        "with_gaveta_count": with_gaveta_count,
-        "total_expected_skus": inv.total_expected_skus,
-        "branch_id": branch.id,
-        "cod_local_estoque": clean_local_str,
+        "progress": init_state,
     }
 
 
