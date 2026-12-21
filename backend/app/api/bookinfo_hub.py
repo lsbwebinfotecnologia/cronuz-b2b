@@ -1220,12 +1220,16 @@ async def evaluate_submit(
             raise HTTPException(status_code=400, detail="Pedido já integrado ao Horus ERP. Modificações bloqueadas.")
 
     # Sanitiza situações internas para os códigos aceitos pela API Bookinfo
+    # Nota: ITEM_REJEITADO é um enum oficial da Bookinfo; apenas SEM_CADASTRO_ERP é interno do Cronuz.
     sanitized_items = []
     for it in payload.items:
         it_dict = it if isinstance(it, dict) else (it.dict() if hasattr(it, "dict") else dict(it))
         sit = str(it_dict.get("status") or "").upper()
-        if sit in ["SEM_CADASTRO_ERP", "ITEM_REJEITADO"]:
+        if sit == "SEM_CADASTRO_ERP":
             it_dict["status"] = "ITEM_NAO_COMERCIALIZADO"
+            it_dict["quantidadeEfetiva"] = 0
+        elif sit == "ITEM_REJEITADO":
+            it_dict["status"] = "ITEM_REJEITADO"
             it_dict["quantidadeEfetiva"] = 0
         sanitized_items.append(it_dict)
 
@@ -1437,9 +1441,12 @@ async def cancel_bookinfo_order(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Cancela / Recusa um pedido diretamente na plataforma Bookinfo via API oficial
-    (`PUT /pedido/{id}/avaliacao/RECUSADO`), mesmo que já tenha sido marcado como PROCESSADO.
-    Atualiza também o status local no Cronuz para CANCELLED com registro de auditoria.
+    Cancela / Recusa um pedido diretamente na plataforma Bookinfo via API oficial:
+    1) Marca TODOS os itens do pedido como `ITEM_REJEITADO` (`quantidadeEfetiva = 0`)
+       via `POST /pedido/{id}/avaliacao` (enum oficial do Swagger BookHub Core API);
+    2) Atualiza o status do pedido na Bookinfo para `RECUSADO` via
+       `PUT /pedido/{id}/avaliacao/RECUSADO` (mesmo se já estiver `PROCESSADO`);
+    3) Atualiza todos os itens locais para `item_rejeitado` e o pedido local para `CANCELLED`.
     """
     if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
         raise HTTPException(status_code=403, detail="Acesso restrito.")
@@ -1447,23 +1454,107 @@ async def cancel_bookinfo_order(
     reason_clean = (payload.reason or "").strip()[:300] if payload else ""
     operator_tag = (current_user.name or current_user.email or "Operador").strip()
 
+    local_order = db.query(Order).filter(
+        Order.company_id == current_user.company_id,
+        Order.external_id == order_id,
+        Order.origin == "bookinfo",
+    ).first()
+
+    local_items_by_isbn: Dict[str, OrderItem] = {}
+    if local_order:
+        for it in (local_order.items or []):
+            isbn_key = str(it.ean_isbn or "").strip()
+            if isbn_key:
+                local_items_by_isbn[isbn_key] = it
+
+    def _extract_bookinfo_err(resp_obj) -> str:
+        try:
+            err_json = resp_obj.json()
+            if isinstance(err_json, dict):
+                return str(err_json.get("message") or err_json.get("error") or resp_obj.text)
+            return resp_obj.text
+        except Exception:
+            return resp_obj.text
+
+    reject_payload: List[Dict[str, Any]] = []
+
     async with get_bookinfo_client(current_user.company_id, db) as client:
         try:
-            # Endpoint oficial do Swagger BookHub Core API: PUT /pedido/{id}/avaliacao/RECUSADO
+            # 1. Busca os itens atuais direto na Bookinfo para garantir que TODOS os ISBNs sejam rejeitados
+            bk_order_items: List[Dict[str, Any]] = []
+            try:
+                get_resp = await client.get(f"/pedido/{order_id}")
+                if get_resp.status_code == 200:
+                    bk_data = get_resp.json()
+                    if isinstance(bk_data, dict) and isinstance(bk_data.get("itens"), list):
+                        bk_order_items = bk_data.get("itens") or []
+            except Exception as e_get:
+                logger.warning(f"[BOOKINFO CANCEL] Falha ao buscar itens na Bookinfo para {order_id} (usando itens locais): {e_get}")
+
+            seen_isbns = set()
+            for bk_it in bk_order_items:
+                isbn = str(bk_it.get("isbn13") or "").strip()
+                if not isbn or isbn in seen_isbns:
+                    continue
+                seen_isbns.add(isbn)
+                loc_it = local_items_by_isbn.get(isbn)
+                preco_capa = float(
+                    (loc_it.price_gross if loc_it and (loc_it.price_gross or 0) > 0 else None)
+                    or bk_it.get("precoCapa")
+                    or (loc_it.unit_price if loc_it and (loc_it.unit_price or 0) > 0 else 0.0)
+                    or 0.0
+                )
+                desconto_efetivo = float(
+                    (loc_it.partner_discount if loc_it and loc_it.partner_discount is not None else None)
+                    or bk_it.get("descontoProposto")
+                    or 0.0
+                )
+                reject_payload.append({
+                    "isbn13": isbn,
+                    "quantidadeEfetiva": 0,
+                    "status": "ITEM_REJEITADO",
+                    "descontoEfetivo": desconto_efetivo,
+                    "precoCapa": round(preco_capa, 2),
+                })
+
+            # Fallback/complemento com itens locais caso GET /pedido/{id} não tenha retornado algum ISBN
+            for isbn, loc_it in local_items_by_isbn.items():
+                if isbn in seen_isbns:
+                    continue
+                seen_isbns.add(isbn)
+                preco_capa = float(loc_it.price_gross or loc_it.unit_price or 0.0)
+                desconto_efetivo = float(loc_it.partner_discount or 0.0)
+                reject_payload.append({
+                    "isbn13": isbn,
+                    "quantidadeEfetiva": 0,
+                    "status": "ITEM_REJEITADO",
+                    "descontoEfetivo": desconto_efetivo,
+                    "precoCapa": round(preco_capa, 2),
+                })
+
+            # 2. Envia a avaliação marcando TODOS os itens como ITEM_REJEITADO (quantidadeEfetiva = 0)
+            if reject_payload:
+                eval_resp = await client.post(f"/pedido/{order_id}/avaliacao", json=reject_payload)
+                if eval_resp.status_code not in (200, 201, 204):
+                    err_txt = _extract_bookinfo_err(eval_resp)
+                    raise HTTPException(
+                        status_code=400 if eval_resp.status_code < 500 else 502,
+                        detail=(
+                            f"A Bookinfo recusou a rejeição dos itens (ITEM_REJEITADO - HTTP {eval_resp.status_code}): "
+                            f"{err_txt or 'Verifique se o pedido já está faturado/concluído na Bookinfo.'}"
+                        ),
+                    )
+
+            # 3. Atualiza o status do cabeçalho do pedido na Bookinfo para RECUSADO
             resp = await client.put(f"/pedido/{order_id}/avaliacao/RECUSADO")
             if resp.status_code not in (200, 201, 204):
-                err_txt = ""
-                try:
-                    err_json = resp.json()
-                    if isinstance(err_json, dict):
-                        err_txt = str(err_json.get("message") or err_json.get("error") or resp.text)
-                    else:
-                        err_txt = resp.text
-                except Exception:
-                    err_txt = resp.text
+                err_txt = _extract_bookinfo_err(resp)
                 raise HTTPException(
                     status_code=400 if resp.status_code < 500 else 502,
-                    detail=f"A Bookinfo recusou o cancelamento do pedido (HTTP {resp.status_code}): {err_txt or 'Verifique se o pedido já está faturado/concluído na Bookinfo.'}",
+                    detail=(
+                        f"Itens marcados como ITEM_REJEITADO, mas a Bookinfo recusou o status RECUSADO no pedido "
+                        f"(HTTP {resp.status_code}): {err_txt or 'Verifique o status atual na Bookinfo.'}"
+                    ),
                 )
         except HTTPException:
             raise
@@ -1473,23 +1564,30 @@ async def cancel_bookinfo_order(
                 detail=f"Falha ao comunicar cancelamento à API da Bookinfo: {str(e)}",
             )
 
-    local_order = db.query(Order).filter(
-        Order.company_id == current_user.company_id,
-        Order.external_id == order_id,
-        Order.origin == "bookinfo",
-    ).first()
-
     horus_warning = None
     if local_order:
         old_status = local_order.status
         local_order.status = "CANCELLED"
+        local_order.subtotal = 0.0
+        local_order.total = 0.0
+        for it in (local_order.items or []):
+            it.partner_situation = "item_rejeitado"
+            it.quantity = 0
+            it.quantity_fulfilled = 0
+            it.total_price = 0.0
+            it.sit_manual_change = True
+            it.situation_detail = "Rejeitado no cancelamento do pedido na Bookinfo"
+
         reason_part = f" | Motivo: {reason_clean}" if reason_clean else ""
         db.add(
             OrderLog(
                 order_id=local_order.id,
                 old_status=old_status,
                 new_status="CANCELLED",
-                note=f"Pedido cancelado/recusado na Bookinfo (status RECUSADO) por {operator_tag}{reason_part}",
+                note=(
+                    f"Pedido cancelado/recusado na Bookinfo ({len(reject_payload)} item(ns) marcados como "
+                    f"ITEM_REJEITADO e pedido marcado como RECUSADO) por {operator_tag}{reason_part}"
+                ),
             )
         )
         db.commit()
@@ -1502,8 +1600,12 @@ async def cancel_bookinfo_order(
     return {
         "success": True,
         "bookinfo_status": "RECUSADO",
+        "items_rejected": len(reject_payload),
         "horus_warning": horus_warning,
-        "message": "Pedido cancelado (RECUSADO) na Bookinfo com sucesso!",
+        "message": (
+            f"Pedido cancelado na Bookinfo: {len(reject_payload)} item(ns) marcados como ITEM_REJEITADO "
+            f"e status do pedido alterado para RECUSADO."
+        ),
     }
 
 
@@ -3627,7 +3729,7 @@ async def _auto_submit_bookinfo_evaluation(order: Order, db: Session):
         sit = str(it.partner_situation or "sem_estoque").upper()
         if sit in ["SEM_CADASTRO_ERP", "ITEM_REJEITADO", "ESGOTADO", "FORA_CATALOGO", "ITEM_NAO_COMERCIALIZADO", "SEM_ESTOQUE"]:
             effective_qty = 0
-            send_status = "ITEM_NAO_COMERCIALIZADO" if sit in ["SEM_CADASTRO_ERP", "ITEM_REJEITADO"] else sit
+            send_status = "ITEM_NAO_COMERCIALIZADO" if sit == "SEM_CADASTRO_ERP" else sit
         else:
             effective_qty = it.quantity_fulfilled if (it.quantity_fulfilled and it.quantity_fulfilled > 0) else max(0, min(it.quantity_requested, it.available_qty or it.quantity_requested))
             send_status = sit

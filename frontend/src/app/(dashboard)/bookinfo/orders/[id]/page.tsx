@@ -2359,8 +2359,16 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
 
             <div className="p-5 overflow-y-auto space-y-4">
               <p className="text-[13px] text-slate-700 dark:text-slate-300 leading-relaxed">
-                Esta ação enviará o status <strong>RECUSADO</strong> diretamente para a API oficial da Bookinfo (<code>PUT /pedido/{order.id}/avaliacao/RECUSADO</code>) e marcará o pedido como <strong>Cancelado</strong> no Cronuz.
+                Esta ação executará duas etapas diretamente na API oficial da Bookinfo e encerrará o pedido no Cronuz:
               </p>
+              <ul className="text-xs text-slate-700 dark:text-slate-300 space-y-1.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl p-3 list-disc list-inside">
+                <li>
+                  Alterar a situação de <strong>todos os {bookinfoItems.length || analysedItems.length} item(ns)</strong> para <strong>Rejeitado</strong> (<code>ITEM_REJEITADO</code>, quantidade efetiva <code>0</code>);
+                </li>
+                <li>
+                  Alterar o status do pedido na Bookinfo para <strong>RECUSADO</strong> e marcar como <strong>Cancelado</strong> no Cronuz.
+                </li>
+              </ul>
 
               {orderStatus === 'PROCESSADO' && (
                 <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
