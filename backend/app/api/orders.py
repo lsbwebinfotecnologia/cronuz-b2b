@@ -17,7 +17,9 @@ async def send_order_to_horus(
     db: Session,
     use_order_discount: bool = False,
     supervisor_authorized_by: Optional[str] = None,
+    prefetched_bookinfo_data: Optional[dict] = None,
 ) -> dict:
+    from decimal import Decimal, ROUND_HALF_UP
     from app.models.company_settings import CompanySettings
     from app.models.company import Company
     from app.models.customer import Customer
@@ -70,27 +72,29 @@ async def send_order_to_horus(
         if order.origin == "bookinfo":
             detail_order = ""
             detail_invoice = ""
-            if order.external_id:
+            bk_data = prefetched_bookinfo_data if isinstance(prefetched_bookinfo_data, dict) else None
+            if bk_data is None and order.external_id and not order.customer_order_ref:
                 try:
                     from app.api.bookinfo_hub import get_bookinfo_client
                     async with get_bookinfo_client(order.company_id, db) as bk_client:
-                        resp = await bk_client.get(f"/pedido/{order.external_id}")
+                        resp = await bk_client.get(f"/pedido/{order.external_id}", timeout=6.0)
                         if resp.status_code == 200:
                             bk_data = resp.json()
-                            detail_order = str(bk_data.get("observacao") or "").strip()
-                            detail_invoice = str(bk_data.get("obsNotaFiscal") or "").strip()
-                            ref_cliente = str(
-                                bk_data.get("pedidoCliente") or 
-                                bk_data.get("numero") or 
-                                bk_data.get("idReference") or 
-                                bk_data.get("referencia") or 
-                                ""
-                            ).strip()
-                            if ref_cliente and not order.customer_order_ref:
-                                order.customer_order_ref = ref_cliente
-                                cod_origem = ref_cliente
                 except Exception as _e:
                     print(f"[send_order_to_horus] Aviso ao obter detalhes adicionais Bookinfo: {_e}")
+            if isinstance(bk_data, dict):
+                detail_order = str(bk_data.get("observacao") or "").strip()
+                detail_invoice = str(bk_data.get("obsNotaFiscal") or "").strip()
+                ref_cliente = str(
+                    bk_data.get("pedidoCliente") or
+                    bk_data.get("numero") or
+                    bk_data.get("idReference") or
+                    bk_data.get("referencia") or
+                    ""
+                ).strip()
+                if ref_cliente and not order.customer_order_ref:
+                    order.customer_order_ref = ref_cliente
+                    cod_origem = ref_cliente
 
             # Monta OBS_PEDIDO no padrão: detailOrder | detailInvoice | idOrderPartner | pedido cliente:idOrderClient
             obs_parts = []
@@ -116,6 +120,119 @@ async def send_order_to_horus(
             obs_texto = " | ".join(obs_parts)
         else:
             obs_texto = f"PDV VENDA {order.id}"
+
+        # Pré-carrega itens e produtos em lote (evita N+1 queries) + pré-validação estrita de VLR_LIQUIDO ANTES de criar cabeçalho no Hórus
+        items = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
+        product_ids = [it.product_id for it in items if it.product_id]
+        products_by_id = {}
+        if product_ids:
+            for p in db.query(Product).filter(Product.id.in_(product_ids)).all():
+                products_by_id[p.id] = p
+
+        is_bookinfo_post_conference = (
+            order.origin == "bookinfo"
+            and getattr(settings, "bookinfo_analysis_timing", "BEFORE_CONFERENCE") == "AFTER_CONFERENCE"
+        )
+        cut_situations = [
+            "sem_estoque",
+            "esgotado",
+            "fora_catalogo",
+            "item_nao_comercializado",
+            "item_rejeitado",
+            "sem_cadastro_erp",
+            "bloqueado_consignacao",
+        ]
+
+        prepared_items = []
+        items_skipped_policy = 0
+        missing_price_isbns = []
+
+        for it in items:
+            if is_bookinfo_post_conference:
+                qty_to_send = it.quantity_requested if (it.quantity_requested and it.quantity_requested > 0) else (it.quantity or 0)
+                if not qty_to_send or qty_to_send <= 0:
+                    items_skipped_policy += 1
+                    continue
+            else:
+                if not it.quantity or it.quantity <= 0:
+                    items_skipped_policy += 1
+                    continue
+                if it.partner_situation and it.partner_situation.lower() in cut_situations:
+                    items_skipped_policy += 1
+                    continue
+                qty_to_send = it.quantity
+
+            isbn_or_sku = it.ean_isbn or it.sku
+            if not isbn_or_sku and it.product_id and it.product_id in products_by_id:
+                prod = products_by_id[it.product_id]
+                isbn_or_sku = prod.ean_gtin or prod.sku
+
+            if not isbn_or_sku:
+                items_skipped_policy += 1
+                continue
+
+            # Cálculo auditável de VLR_LIQUIDO
+            gross_dec = Decimal(str(it.price_gross or 0))
+            disc_dec = Decimal(str(it.partner_discount or 0))
+            if order.origin == "bookinfo" and not use_order_discount:
+                item_price = None
+            elif order.origin == "bookinfo" and use_order_discount:
+                if gross_dec > 0:
+                    net_dec = (gross_dec * (Decimal("1") - (disc_dec / Decimal("100")))).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    item_price = float(net_dec)
+                elif it.unit_price and float(it.unit_price) > 0:
+                    net_dec = Decimal(str(it.unit_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    item_price = float(net_dec)
+                else:
+                    item_price = None
+
+                if item_price is None or item_price <= 0:
+                    missing_price_isbns.append(str(isbn_or_sku))
+                    continue
+            else:
+                item_price = it.unit_price
+                if (not item_price or item_price <= 0) and gross_dec > 0:
+                    net_dec = (gross_dec * (Decimal("1") - (disc_dec / Decimal("100")))).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    item_price = float(net_dec)
+                if item_price is not None and item_price <= 0:
+                    item_price = None
+
+            prepared_items.append({
+                "item": it,
+                "isbn_or_sku": isbn_or_sku,
+                "qty_to_send": int(qty_to_send),
+                "item_price": item_price,
+                "price_gross": float(gross_dec),
+                "discount_pct": float(disc_dec),
+            })
+
+        # Segurança estrita: quando o operador exigiu enviar com desconto do pedido (VLR_LIQUIDO),
+        # NUNCA permitir que itens elegíveis entrem sem preço líquido (o que faria o Hórus aplicar a regra errada!)
+        if order.origin == "bookinfo" and use_order_discount and missing_price_isbns:
+            sample_missing = ", ".join(missing_price_isbns[:5])
+            extra_cnt = f" (+{len(missing_price_isbns) - 5} outro(s))" if len(missing_price_isbns) > 5 else ""
+            return {
+                "success": False,
+                "is_horus": True,
+                "reason": "missing_net_price",
+                "detail": (
+                    f"Envio com desconto do pedido bloqueado por segurança: {len(missing_price_isbns)} item(ns) "
+                    f"estão sem preço capa/unitário para calcular o VLR_LIQUIDO ({sample_missing}{extra_cnt}). "
+                    f"Execute 'Analisar Itens do Pedido' primeiro para buscar os preços de capa no Hórus."
+                ),
+            }
+
+        if not prepared_items:
+            return {
+                "success": False,
+                "is_horus": True,
+                "reason": "no_active_items",
+                "detail": "Nenhum item elegível para envio ao ERP Hórus.",
+            }
 
         order_res = await horus_client.send_order(
             id_doc=customer.document,
@@ -154,79 +271,21 @@ async def send_order_to_horus(
                 "detail": err_msg
             }
 
+        # CHECKPOINT IMEDIATO: salva horus_pedido_venda antes do loop de itens para impedir duplicação se houver lentidão/timeout
+        order.horus_pedido_venda = str(horus_ped_venda).strip()
+        db.commit()
+
         # Envia os itens
-        items = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
         items_sent = 0
-        items_skipped_policy = 0
         items_rejected_horus = []
-        is_bookinfo_post_conference = (
-            order.origin == "bookinfo"
-            and getattr(settings, "bookinfo_analysis_timing", "BEFORE_CONFERENCE") == "AFTER_CONFERENCE"
-        )
-        cut_situations = [
-            "sem_estoque",
-            "esgotado",
-            "fora_catalogo",
-            "item_nao_comercializado",
-            "item_rejeitado",
-            "sem_cadastro_erp",
-            "bloqueado_consignacao",
-        ]
+        sent_items_audit = []
+        total_net_sent = Decimal("0.00")
 
-        for it in items:
-            if is_bookinfo_post_conference:
-                # No fluxo Pós-Conferência, enviamos TODOS os itens com a quantidade total pedida
-                # (inclusive sem_estoque, esgotado, fora_catalogo e atendimento_parcial_sem_reserva),
-                # pois a definição final de atendimento ocorrerá no retorno da conferência física do Hórus.
-                qty_to_send = it.quantity_requested if (it.quantity_requested and it.quantity_requested > 0) else (it.quantity or 0)
-                if not qty_to_send or qty_to_send <= 0:
-                    items_skipped_policy += 1
-                    continue
-            else:
-                # No fluxo Pré-Conferência (ou demais origens), envia apenas itens aprovados / com saldo
-                if not it.quantity or it.quantity <= 0:
-                    items_skipped_policy += 1
-                    continue
-                if it.partner_situation and it.partner_situation.lower() in cut_situations:
-                    items_skipped_policy += 1
-                    continue
-                qty_to_send = it.quantity
-
-            isbn_or_sku = it.ean_isbn or it.sku
-            if not isbn_or_sku and it.product_id:
-                prod = db.query(Product).filter(Product.id == it.product_id).first()
-                if prod:
-                    isbn_or_sku = prod.ean_gtin or prod.sku
-
-            if not isbn_or_sku:
-                items_skipped_policy += 1
-                continue
-
-            # Na integração Bookinfo:
-            # - Padrão (use_order_discount=False): não enviamos VLR_LIQUIDO (o Hórus aplica a regra comercial do ERP).
-            # - Exceção autorizada por Supervisor Comercial (use_order_discount=True): envia VLR_LIQUIDO
-            #   calculado pelo desconto proposto do pedido Bookinfo (fora da regra do Hórus).
-            if order.origin == "bookinfo" and not use_order_discount:
-                item_price = None
-            elif order.origin == "bookinfo" and use_order_discount:
-                gross = float(it.price_gross or 0.0)
-                disc = float(it.partner_discount or 0.0)
-                if gross > 0:
-                    item_price = round(gross * (1.0 - (disc / 100.0)), 2)
-                elif it.unit_price and float(it.unit_price) > 0:
-                    item_price = round(float(it.unit_price), 2)
-                else:
-                    item_price = None
-                if item_price is not None and item_price <= 0:
-                    item_price = None
-            else:
-                item_price = it.unit_price
-                if (not item_price or item_price <= 0) and it.price_gross:
-                    gross = float(it.price_gross)
-                    disc = float(it.partner_discount or 0.0)
-                    item_price = round(gross * (1.0 - (disc / 100.0)), 2)
-                if item_price is not None and item_price <= 0:
-                    item_price = None
+        for prep in prepared_items:
+            it = prep["item"]
+            isbn_or_sku = prep["isbn_or_sku"]
+            qty_to_send = prep["qty_to_send"]
+            item_price = prep["item_price"]
 
             try:
                 res_item = await horus_client.send_order_item(
@@ -248,6 +307,20 @@ async def send_order_to_horus(
                         "horus_message": rej_msg
                     })
                     continue
+
+                if use_order_discount and item_price is not None:
+                    it.unit_price = float(item_price)
+                    it.total_price = round(float(item_price) * qty_to_send, 2)
+                    total_net_sent += Decimal(str(item_price)) * Decimal(str(qty_to_send))
+
+                sent_items_audit.append({
+                    "isbn": isbn_or_sku,
+                    "title": it.name or "",
+                    "qty": qty_to_send,
+                    "price_gross": prep["price_gross"],
+                    "discount_pct": prep["discount_pct"],
+                    "vlr_liquido_enviado": item_price,
+                })
                 items_sent += 1
             except Exception as item_err:
                 print(f"[send_order_to_horus] Exceção ao enviar item {isbn_or_sku} ao Hórus: {item_err}")
@@ -297,10 +370,15 @@ async def send_order_to_horus(
         else:
             new_status = "SENT_TO_HORUS"
         order.status = new_status
+        if use_order_discount and total_net_sent > 0:
+            order.subtotal = float(total_net_sent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            order.total = order.subtotal
+
         rej_note = f", {len(items_rejected_horus)} rejeitado(s) pelo Hórus" if items_rejected_horus else ""
         override_note = (
             f" | EXCEÇÃO COMERCIAL (VLR_LIQUIDO c/ desconto do pedido autorizado por Supervisor Comercial"
-            f"{f' — operador: {supervisor_authorized_by}' if supervisor_authorized_by else ''})"
+            f"{f' — operador: {supervisor_authorized_by}' if supervisor_authorized_by else ''}"
+            f" — total líquido enviado: R$ {total_net_sent:.2f})"
             if use_order_discount
             else ""
         )
@@ -319,6 +397,8 @@ async def send_order_to_horus(
             "horus_id": order.horus_pedido_venda,
             "items_sent": items_sent,
             "used_order_discount": bool(use_order_discount),
+            "total_net_sent": float(total_net_sent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if use_order_discount else None,
+            "sent_items_audit": sent_items_audit,
             "items_skipped_policy": items_skipped_policy,
             "items_rejected_horus": items_rejected_horus,
             "alt_status_message": alt_status_msg,

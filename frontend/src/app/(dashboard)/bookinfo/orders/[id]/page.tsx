@@ -139,6 +139,9 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const [supervisorPassword, setSupervisorPassword] = useState('');
   const [showSupervisorPassword, setShowSupervisorPassword] = useState(false);
   const [sendHorusError, setSendHorusError] = useState<string | null>(null);
+  const [showCancelBookinfoModal, setShowCancelBookinfoModal] = useState(false);
+  const [cancelBookinfoReason, setCancelBookinfoReason] = useState('');
+  const [cancelBookinfoError, setCancelBookinfoError] = useState<string | null>(null);
 
   // Estados de loading por ação
   const [isAnalysing,         setIsAnalysing]         = useState(false);
@@ -146,6 +149,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const [isAcknowledging,     setIsAcknowledging]     = useState(false);
   const [isSubmitting,        setIsSubmitting]        = useState(false);
   const [isSendingHorus,      setIsSendingHorus]      = useState(false);
+  const [isCancellingBookinfo, setIsCancellingBookinfo] = useState(false);
   const [isSendingNfe,        setIsSendingNfe]        = useState(false);
   const [isDownloadingXml,    setIsDownloadingXml]    = useState(false);
   const [isRefreshingStatus,  setIsRefreshingStatus]  = useState(false);
@@ -304,7 +308,15 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
       setShowSendHorusModal(false);
       setSupervisorPassword('');
       setUseOrderDiscountOverride(false);
-      toast.success(data.message || 'Pedido enviado ao Hórus com sucesso!');
+      if (data.used_order_discount && typeof data.total_net_sent === 'number') {
+        const formattedNet = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(data.total_net_sent);
+        toast.success(
+          `Pedido #${data.horus_order_id} enviado ao Hórus com VLR_LIQUIDO (${data.items_sent || 0} itens • Total líquido: ${formattedNet}).`,
+          { duration: 7000 }
+        );
+      } else {
+        toast.success(data.message || 'Pedido enviado ao Hórus com sucesso!');
+      }
       await fetchOrderDetails(true);
     } catch (err: any) {
       const msg = err?.message || 'Erro de comunicação ao enviar pedido ao Hórus.';
@@ -312,6 +324,51 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
       toast.error(msg);
     } finally {
       setIsSendingHorus(false);
+    }
+  };
+
+  // ── Cancelar / Recusar Pedido na Bookinfo (mesmo se PROCESSADO) ──────────
+  const handleOpenCancelBookinfoModal = () => {
+    setCancelBookinfoReason('');
+    setCancelBookinfoError(null);
+    setShowCancelBookinfoModal(true);
+  };
+
+  const cancelBookinfoOrder = async () => {
+    setIsCancellingBookinfo(true);
+    setCancelBookinfoError(null);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/orders/${params.id}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          reason: cancelBookinfoReason.trim() || null,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.detail || 'Falha ao cancelar pedido na Bookinfo.';
+        setCancelBookinfoError(msg);
+        toast.error(msg);
+        return;
+      }
+      setShowCancelBookinfoModal(false);
+      setCancelBookinfoReason('');
+      toast.success(data.message || 'Pedido cancelado/recusado na Bookinfo com sucesso!');
+      if (data.horus_warning) {
+        toast.warning(data.horus_warning, { duration: 10000 });
+      }
+      await fetchOrderDetails(true);
+    } catch (err: any) {
+      const msg = err?.message || 'Erro de comunicação ao cancelar pedido na Bookinfo.';
+      setCancelBookinfoError(msg);
+      toast.error(msg);
+    } finally {
+      setIsCancellingBookinfo(false);
     }
   };
 
@@ -631,14 +688,17 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const isHorusConferred      = horusStatus === 'LFT' || horusStatus === 'FAT';
   const isHorusInvoiced       = horusStatus === 'FAT' || hasInvoiceXml || !!horusInvoice;
   const isOrderFullyConcluded = orderStatus === 'CONCLUIDO' || internalStatus === 'CONCLUIDO';
+  const isCancelledOnBookinfo = ['RECUSADO', 'CANCELADO'].includes(orderStatus) || internalStatus === 'CANCELLED';
+  const canCancelOnBookinfo   = !isCancelledOnBookinfo && !isOrderFullyConcluded && !['FATURADO', 'FINALIZADO', 'ENTREGUE'].includes(orderStatus);
+  const horusSendAudit        = orderInternal.horus_send_audit || null;
   const hasAnalysedItems      = analysedItems.length > 0;
 
   // No fluxo de pré-conferência, se o usuário revalidou os itens e ainda não enviou ao Hórus,
   // permitimos reprocessar na Bookinfo com as novas quantidades/situações!
-  const isReanalysisPendingSubmit = !isPostConference && !horusPedidoVenda && (isRevalidated || (orderInternal.validated_items_partner === false && hasAnalysedItems));
+  const isReanalysisPendingSubmit = !isCancelledOnBookinfo && !isPostConference && !horusPedidoVenda && (isRevalidated || (orderInternal.validated_items_partner === false && hasAnalysedItems));
 
   // Pedidos já avaliados / processados na Bookinfo
-  const isCompletedOnBookinfo = !isReanalysisPendingSubmit && (
+  const isCompletedOnBookinfo = !isCancelledOnBookinfo && !isReanalysisPendingSubmit && (
     ['FATURADO', 'CONCLUIDO', 'CANCELADO', 'FINALIZADO', 'ENTREGUE'].includes(orderStatus) ||
     (orderStatus === 'PROCESSADO' && !!orderInternal.validated_items_partner)
   );
@@ -649,7 +709,12 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   let workflowStepTitle = '';
   let workflowStepDescription = '';
 
-  if (isCompletedOnBookinfo) {
+  if (isCancelledOnBookinfo) {
+    workflowStepTitle = 'Pedido Cancelado / Recusado na Bookinfo';
+    workflowStepDescription = horusPedidoVenda
+      ? `Este pedido foi marcado como RECUSADO na Bookinfo e cancelado no Cronuz. Atenção: há o pedido #${horusPedidoVenda} integrado no Hórus ERP — verifique no Hórus caso ainda esteja em aberto.`
+      : 'Este pedido foi cancelado/recusado na plataforma Bookinfo e encerrado no Cronuz.';
+  } else if (isCompletedOnBookinfo) {
     if (!horusPedidoVenda) {
       canSendHorus = true;
       workflowStepTitle = 'Pedido Processado na Bookinfo — Pronto para Envio ao Hórus';
@@ -795,9 +860,13 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                   Ref: {order.pedidoCliente}
                 </span>
               )}
-              {isCompletedOnBookinfo && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
-                  <CheckCircle2 className="w-3 h-3" /> Concluído na Bookinfo
+              {isCancelledOnBookinfo ? (
+                <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-0.5 rounded bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-300 dark:border-rose-700">
+                  <XCircle className="w-3.5 h-3.5" /> Recusado / Cancelado na Bookinfo
+                </span>
+              ) : isCompletedOnBookinfo && (
+                <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {isOrderFullyConcluded ? 'Concluído na Bookinfo' : 'Processado na Bookinfo'}
                 </span>
               )}
             </div>
@@ -840,7 +909,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           </button>
 
           {/* Botão Marcar como Recebido (se pendente) */}
-          {order.status === 'NOVO' && (
+          {order.status === 'NOVO' && !isCancelledOnBookinfo && (
             <button
               type="button"
               onClick={acknowledgeOrder}
@@ -849,6 +918,20 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
             >
               <Check className="w-4 h-4" />
               <span>{isAcknowledging ? 'Confirmando...' : 'Confirmar Recebimento'}</span>
+            </button>
+          )}
+
+          {/* Botão Cancelar / Recusar na Bookinfo (permitido mesmo se PROCESSADO) */}
+          {canCancelOnBookinfo && (
+            <button
+              type="button"
+              onClick={handleOpenCancelBookinfoModal}
+              disabled={isCancellingBookinfo}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800 text-xs font-bold transition shadow-sm disabled:opacity-50 cursor-pointer"
+              title="Cancelar/recusar este pedido diretamente na Bookinfo (mesmo se já estiver PROCESSADO)"
+            >
+              <XCircle className="w-4 h-4" />
+              <span>Cancelar na Bookinfo</span>
             </button>
           )}
         </div>
@@ -943,8 +1026,26 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
               </span>
             </div>
 
+            {/* Selo de Auditoria: Envio com VLR_LIQUIDO (Supervisor Comercial) */}
+            {horusPedidoVenda && horusSendAudit?.used_order_discount && (
+              <div
+                className="mt-2.5 p-2 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/80 flex items-start gap-2"
+                title={horusSendAudit.note || 'Enviado com desconto do pedido (VLR_LIQUIDO)'}
+              >
+                <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-amber-900 dark:text-amber-200 leading-tight">
+                    VLR_LIQUIDO aplicado
+                  </p>
+                  <p className="text-xs text-amber-700 dark:text-amber-300/90 mt-0.5 line-clamp-2 leading-snug">
+                    {horusSendAudit.note || 'Autorizado por Supervisor Comercial fora da regra padrão do Hórus.'}
+                  </p>
+                </div>
+              </div>
+            )}
+
             {/* BOTÃO REAVALIAR ITENS (Pré-Conferência sem Pedido ERP) */}
-            {!isPostConference && !horusPedidoVenda && (
+            {!isCancelledOnBookinfo && !isPostConference && !horusPedidoVenda && (
               <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -1025,7 +1126,9 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
 
       {/* ── 3. Barra de Workflow & Ações Operacionais (SEMPRE VISÍVEL) ── */}
       <div className={`p-4 sm:p-5 rounded-2xl border flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-sm transition-all ${
-        isCompletedOnBookinfo
+        isCancelledOnBookinfo
+          ? 'bg-rose-50/80 border-rose-200 dark:bg-rose-950/25 dark:border-rose-800/70'
+          : isCompletedOnBookinfo
           ? 'bg-emerald-50/70 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-800/60'
           : isPostConference && isHorusConferred
           ? 'bg-emerald-50/60 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-800/50'
@@ -1036,7 +1139,9 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
         {/* Status Textual & Indicador */}
         <div className="flex items-start gap-3.5">
           <div className="mt-0.5 shrink-0">
-            {isCompletedOnBookinfo ? (
+            {isCancelledOnBookinfo ? (
+              <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+            ) : isCompletedOnBookinfo ? (
               <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
             ) : isPostConference && isHorusConferred ? (
               <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
@@ -1050,13 +1155,14 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
             <h4 className="font-bold text-sm tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
               {workflowStepTitle}
             </h4>
-            <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed max-w-3xl">
+            <p className="text-[13px] text-slate-600 dark:text-slate-300 mt-1 leading-relaxed max-w-3xl">
               {workflowStepDescription}
             </p>
           </div>
         </div>
 
         {/* Botões Operacionais (Mobile First) */}
+        {!isCancelledOnBookinfo && (
         <div className="flex flex-wrap items-center gap-2 shrink-0">
 
           {/* BOTÃO 1: ANALISAR ITENS (1ª vez) OU REAVALIAR ITENS (se já analisado) */}
@@ -1204,6 +1310,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           )}
 
         </div>
+        )}
       </div>
 
       {/* ── 4. Painel Principal de Itens e Conferência (Full Width 100%) ── */}
@@ -1932,7 +2039,30 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
       {/* Modal: Enviar Pedido ao Hórus ERP (Escolha de Desconto + Senha de Supervisor Comercial) */}
       {showSendHorusModal && (() => {
         const hasCommercialSupervisorPwd = Boolean(orderData?.settings?.has_commercial_supervisor_password);
-        const divergentItems = analysedItems.filter(
+        const cutSituations = ['esgotado', 'fora_catalogo', 'item_nao_comercializado', 'item_rejeitado', 'sem_estoque', 'sem_cadastro_erp'];
+        const eligibleForHorus = analysedItems.filter((it) => {
+          if (isPostConference) return true;
+          const sit = String(it.partner_situation || '').toLowerCase();
+          if (cutSituations.includes(sit)) return false;
+          const req = Number(it.qty_requested ?? it.quantity_requested ?? 0);
+          const avail = Number(it.available_qty ?? 0);
+          const eff = sit === 'atendimento_parcial_sem_reserva' ? Math.min(req, avail) : req;
+          return eff > 0;
+        });
+        const itemsMissingPrice = eligibleForHorus.filter(
+          (it) => Number(it.price_gross || 0) <= 0 && Number(it.unit_price || 0) <= 0
+        );
+        const estimatedNetTotal = eligibleForHorus.reduce((acc, it) => {
+          const sit = String(it.partner_situation || '').toLowerCase();
+          const req = Number(it.qty_requested ?? it.quantity_requested ?? 0);
+          const avail = Number(it.available_qty ?? 0);
+          const eff = (!isPostConference && sit === 'atendimento_parcial_sem_reserva') ? Math.min(req, avail) : req;
+          const gross = Number(it.price_gross || 0);
+          const prop = Number(it.partner_discount || 0);
+          const netUnit = gross > 0 ? Math.round(gross * (1 - prop / 100) * 100) / 100 : Number(it.unit_price || 0);
+          return acc + netUnit * eff;
+        }, 0);
+        const divergentItems = eligibleForHorus.filter(
           (it) =>
             Number(it.discount_allowed || 0) > 0 &&
             Math.abs(Number(it.partner_discount || 0) - Number(it.discount_allowed || 0)) > 0.01
@@ -2042,6 +2172,33 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                 {/* Detalhes + Campo Senha de Supervisor Comercial quando Opção 2 ativa */}
                 {useOrderDiscountOverride && (
                   <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-4 space-y-3.5">
+                    {/* Conferência de Segurança VLR_LIQUIDO antes do envio */}
+                    <div className="rounded-lg border border-amber-300/70 dark:border-amber-800 bg-white dark:bg-slate-900 p-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase">
+                          Conferência de Envio (VLR_LIQUIDO)
+                        </p>
+                        <p className="text-[13px] font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                          {eligibleForHorus.length} item(ns) elegíveis • Trava rígida ativa (nenhum item é enviado sem preço líquido)
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-xs font-bold text-slate-500 dark:text-slate-400 block">Total Líquido Previsto</span>
+                        <span className="text-sm font-black font-mono text-amber-800 dark:text-amber-300">
+                          {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(estimatedNetTotal)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {itemsMissingPrice.length > 0 && (
+                      <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3 flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <span>
+                          <strong>Atenção — Bloqueio de Segurança:</strong> {itemsMissingPrice.length} item(ns) elegíveis estão sem Preço de Capa/Unitário no Cronuz. Clique em <strong>Reavaliar Itens</strong> antes de enviar com <code>VLR_LIQUIDO</code> para garantir cálculo preciso.
+                        </span>
+                      </div>
+                    )}
+
                     {divergentItems.length > 0 && (
                       <div className="space-y-1.5">
                         <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
@@ -2148,7 +2305,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                   type="button"
                   disabled={
                     isSendingHorus ||
-                    (useOrderDiscountOverride && (!hasCommercialSupervisorPwd || !supervisorPassword.trim()))
+                    (useOrderDiscountOverride && (!hasCommercialSupervisorPwd || !supervisorPassword.trim() || itemsMissingPrice.length > 0))
                   }
                   onClick={sendOrderToHorus}
                   className={`px-5 py-2.5 rounded-xl text-[13px] font-bold text-white flex items-center justify-center gap-2 transition shadow-sm cursor-pointer disabled:opacity-50 ${
@@ -2171,6 +2328,101 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           </div>
         );
       })()}
+
+      {/* Modal: Cancelar / Recusar Pedido na Bookinfo */}
+      {showCancelBookinfoModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-rose-50/70 dark:bg-rose-950/25">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300">
+                  <XCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Cancelar Pedido na Bookinfo
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Pedido #{order.id} • Status atual na Bookinfo: <strong>{orderStatus || 'NOVO'}</strong>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isCancellingBookinfo}
+                onClick={() => setShowCancelBookinfoModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              <p className="text-[13px] text-slate-700 dark:text-slate-300 leading-relaxed">
+                Esta ação enviará o status <strong>RECUSADO</strong> diretamente para a API oficial da Bookinfo (<code>PUT /pedido/{order.id}/avaliacao/RECUSADO</code>) e marcará o pedido como <strong>Cancelado</strong> no Cronuz.
+              </p>
+
+              {orderStatus === 'PROCESSADO' && (
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Este pedido já está como <strong>PROCESSADO</strong> na Bookinfo. A operação forçará a mudança de status para <strong>RECUSADO</strong> junto à Bookinfo.
+                  </span>
+                </div>
+              )}
+
+              {horusPedidoVenda && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/35 p-3.5 flex items-start gap-2.5 text-xs text-rose-900 dark:text-rose-200">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>Atenção ERP Hórus:</strong> Este pedido já possui o pedido <strong>#{horusPedidoVenda}</strong> integrado no Hórus ({horusStatus || 'em andamento'}). O cancelamento na Bookinfo <strong>não cancela</strong> automaticamente o pedido no Hórus — lembre-se de cancelá-lo lá se ainda estiver em aberto.
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Motivo do cancelamento (opcional — salvo no histórico do Cronuz)
+                </label>
+                <textarea
+                  rows={3}
+                  value={cancelBookinfoReason}
+                  onChange={(e) => setCancelBookinfoReason(e.target.value)}
+                  placeholder="Ex.: Cliente solicitou cancelamento, divergência comercial, pedido duplicado..."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500 resize-none"
+                />
+              </div>
+
+              {cancelBookinfoError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 flex items-start gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{cancelBookinfoError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={isCancellingBookinfo}
+                onClick={() => setShowCancelBookinfoModal(false)}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+              >
+                Voltar
+              </button>
+              <button
+                type="button"
+                disabled={isCancellingBookinfo}
+                onClick={cancelBookinfoOrder}
+                className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-bold flex items-center justify-center gap-2 transition shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                <XCircle className="w-4 h-4" />
+                <span>{isCancellingBookinfo ? 'Cancelando na Bookinfo...' : 'Confirmar Cancelamento na Bookinfo'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   );
