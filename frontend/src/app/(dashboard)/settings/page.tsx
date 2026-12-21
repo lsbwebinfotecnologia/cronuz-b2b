@@ -17,6 +17,7 @@ import { DropshipTab } from './DropshipTab';
 import { LogisticsTab } from './LogisticsTab';
 import { useCompany } from './context';
 import { CurrencyInput } from '@/components/CurrencyInput';
+import { CommercialSupervisorPasswordCard } from '@/components/CommercialSupervisorPasswordCard';
 import CoraSettingsPanel from '@/components/payments/CoraSettingsPanel';
 import { B2CCheckoutModeSelector, SellerPaymentRoutingMatrix, VindiCheckoutPanel } from './B2CCheckoutSettings';
 
@@ -1298,6 +1299,9 @@ export default function SettingsPage() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Governança Comercial: Senha de Supervisor Comercial */}
+                  <CommercialSupervisorPasswordCard companyId={companyId} compact />
                 </div>
               )}
 

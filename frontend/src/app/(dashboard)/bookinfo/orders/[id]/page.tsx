@@ -8,7 +8,8 @@ import {
   AlertCircle, ShoppingCart, DollarSign, Wallet, CreditCard, Package,
   Sparkles, RefreshCw, Lock, Clock, ArrowUpDown,
   Search, ArrowUp, ArrowDown, SlidersHorizontal, FileSpreadsheet,
-  Send, Check, X, ExternalLink, RotateCcw, XCircle, FileText, Download
+  Send, Check, X, ExternalLink, RotateCcw, XCircle, FileText, Download,
+  ShieldCheck, Eye, EyeOff
 } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
@@ -133,6 +134,11 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   // Modais de suporte UX
   const [showNotesModal, setShowNotesModal] = useState(false);
   const [showFinancialModal, setShowFinancialModal] = useState(false);
+  const [showSendHorusModal, setShowSendHorusModal] = useState(false);
+  const [useOrderDiscountOverride, setUseOrderDiscountOverride] = useState(false);
+  const [supervisorPassword, setSupervisorPassword] = useState('');
+  const [showSupervisorPassword, setShowSupervisorPassword] = useState(false);
+  const [sendHorusError, setSendHorusError] = useState<string | null>(null);
 
   // Estados de loading por ação
   const [isAnalysing,         setIsAnalysing]         = useState(false);
@@ -258,21 +264,52 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     }
   };
 
-  // ── Enviar Pedido ao Hórus (Original sem corte - Pós-Conferência) ─────────
+  // ── Abrir Modal de Envio ao Hórus (escolha de regra comercial + senha supervisor) ──
+  const handleOpenSendHorusModal = () => {
+    setUseOrderDiscountOverride(false);
+    setSupervisorPassword('');
+    setShowSupervisorPassword(false);
+    setSendHorusError(null);
+    setShowSendHorusModal(true);
+  };
+
+  // ── Enviar Pedido ao Hórus (Regra Hórus Padrão ou VLR_LIQUIDO com Senha Supervisor) ─
   const sendOrderToHorus = async () => {
+    if (useOrderDiscountOverride && !supervisorPassword.trim()) {
+      setSendHorusError('Informe a Senha de Supervisor Comercial para enviar com desconto fora da regra do Hórus.');
+      return;
+    }
     setIsSendingHorus(true);
+    setSendHorusError(null);
     try {
       const token = getToken();
       const res = await fetch(`${API}/bookinfo/orders/${params.id}/send-horus`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          use_order_discount: useOrderDiscountOverride,
+          supervisor_password: useOrderDiscountOverride ? supervisorPassword.trim() : null,
+        }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Falha ao enviar pedido ao Hórus');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.detail || 'Falha ao enviar pedido ao Hórus';
+        setSendHorusError(msg);
+        toast.error(msg);
+        return;
+      }
+      setShowSendHorusModal(false);
+      setSupervisorPassword('');
+      setUseOrderDiscountOverride(false);
       toast.success(data.message || 'Pedido enviado ao Hórus com sucesso!');
       await fetchOrderDetails(true);
     } catch (err: any) {
-      toast.error(err.message);
+      const msg = err?.message || 'Erro de comunicação ao enviar pedido ao Hórus.';
+      setSendHorusError(msg);
+      toast.error(msg);
     } finally {
       setIsSendingHorus(false);
     }
@@ -1060,7 +1097,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           {!horusPedidoVenda && ((isPostConference && !isCompletedOnBookinfo) || isCompletedOnBookinfo) && (
             <button
               type="button"
-              onClick={sendOrderToHorus}
+              onClick={handleOpenSendHorusModal}
               disabled={isSendingHorus}
               className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 active:scale-95 text-white text-xs font-bold transition shadow-md disabled:opacity-50 cursor-pointer"
             >
@@ -1891,6 +1928,249 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           </div>
         </div>
       )}
+
+      {/* Modal: Enviar Pedido ao Hórus ERP (Escolha de Desconto + Senha de Supervisor Comercial) */}
+      {showSendHorusModal && (() => {
+        const hasCommercialSupervisorPwd = Boolean(orderData?.settings?.has_commercial_supervisor_password);
+        const divergentItems = analysedItems.filter(
+          (it) =>
+            Number(it.discount_allowed || 0) > 0 &&
+            Math.abs(Number(it.partner_discount || 0) - Number(it.discount_allowed || 0)) > 0.01
+        );
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="w-full max-w-xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-purple-100 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300">
+                    <Send className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      Enviar Pedido ao Hórus ERP
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Defina qual regra de desconto será aplicada na transmissão dos itens.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSendingHorus}
+                  onClick={() => setShowSendHorusModal(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto space-y-4 flex-1">
+                {/* Opção 1: Regra Padrão do Hórus */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseOrderDiscountOverride(false);
+                    setSendHorusError(null);
+                  }}
+                  className={`w-full text-left p-4 rounded-xl border-2 transition-all cursor-pointer ${
+                    !useOrderDiscountOverride
+                      ? 'border-purple-600 bg-purple-50/60 dark:bg-purple-950/25 ring-1 ring-purple-500/20'
+                      : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-950/40'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                        !useOrderDiscountOverride
+                          ? 'border-purple-600 bg-purple-600'
+                          : 'border-slate-300 dark:border-slate-600'
+                      }`}
+                    >
+                      {!useOrderDiscountOverride && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-slate-900 dark:text-white">
+                        Seguir regra comercial do Hórus (Padrão)
+                      </p>
+                      <p className="text-[13px] text-slate-600 dark:text-slate-400 leading-snug">
+                        Envia os itens sem <code>VLR_LIQUIDO</code>. O Hórus ERP aplica automaticamente o preço e desconto autorizado cadastrado para o cliente.
+                      </p>
+                    </div>
+                  </div>
+                </button>
+
+                {/* Opção 2: Aplicar Desconto do Pedido Bookinfo (Fora da Regra — VLR_LIQUIDO) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseOrderDiscountOverride(true);
+                    setSendHorusError(null);
+                  }}
+                  className={`w-full text-left p-4 rounded-xl border-2 transition-all cursor-pointer ${
+                    useOrderDiscountOverride
+                      ? 'border-amber-500 bg-amber-50/70 dark:bg-amber-950/25 ring-1 ring-amber-500/20'
+                      : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-950/40'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                        useOrderDiscountOverride
+                          ? 'border-amber-600 bg-amber-600'
+                          : 'border-slate-300 dark:border-slate-600'
+                      }`}
+                    >
+                      {useOrderDiscountOverride && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-bold text-slate-900 dark:text-white">
+                          Considerar desconto do pedido Bookinfo (Enviar VLR_LIQUIDO)
+                        </p>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                          <Lock className="w-3 h-3" />
+                          Requer Supervisor Comercial
+                        </span>
+                      </div>
+                      <p className="text-[13px] text-slate-600 dark:text-slate-400 leading-snug">
+                        Força o Hórus a obedecer o desconto proposto no pedido Bookinfo (<code>PROP.</code>), calculando e enviando o <code>VLR_LIQUIDO</code> item a item fora da política padrão.
+                      </p>
+                    </div>
+                  </div>
+                </button>
+
+                {/* Detalhes + Campo Senha de Supervisor Comercial quando Opção 2 ativa */}
+                {useOrderDiscountOverride && (
+                  <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-4 space-y-3.5">
+                    {divergentItems.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                          {divergentItems.length} item(ns) com desconto proposto diferente da regra do Hórus:
+                        </p>
+                        <div className="max-h-32 overflow-y-auto rounded-lg border border-amber-200/80 dark:border-amber-900/60 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800">
+                          {divergentItems.slice(0, 10).map((it, idx) => {
+                            const gross = Number(it.price_gross || 0);
+                            const prop = Number(it.partner_discount || 0);
+                            const auth = Number(it.discount_allowed || 0);
+                            const netVal = gross > 0 ? gross * (1 - prop / 100) : Number(it.unit_price || 0);
+                            return (
+                              <div key={`div-${it.id || idx}`} className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs">
+                                <span className="truncate font-semibold text-slate-800 dark:text-slate-200">
+                                  {it.name || it.isbn13 || it.ean_isbn}
+                                </span>
+                                <span className="shrink-0 font-mono text-slate-600 dark:text-slate-300">
+                                  PROP {prop.toFixed(1)}% (Hórus {auth.toFixed(1)}%) →{' '}
+                                  <strong className="text-amber-800 dark:text-amber-300">
+                                    {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(netVal)}
+                                  </strong>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {!hasCommercialSupervisorPwd ? (
+                      <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 p-3.5 space-y-2">
+                        <div className="flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200">
+                          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                          <span>
+                            A <strong>Senha de Supervisor Comercial</strong> ainda não foi cadastrada para esta empresa. Configure-a antes de autorizar envios fora da política.
+                          </span>
+                        </div>
+                        <Link
+                          href="/commercial-policies"
+                          target="_blank"
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 hover:underline"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Configurar Senha de Supervisor Comercial em Políticas Comerciais
+                          <ExternalLink className="w-3 h-3" />
+                        </Link>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1.5">
+                          Senha de Supervisor Comercial *
+                        </label>
+                        <div className="relative">
+                          <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type={showSupervisorPassword ? 'text' : 'password'}
+                            autoComplete="current-password"
+                            value={supervisorPassword}
+                            onChange={(e) => {
+                              setSupervisorPassword(e.target.value);
+                              setSendHorusError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !isSendingHorus) {
+                                e.preventDefault();
+                                sendOrderToHorus();
+                              }
+                            }}
+                            placeholder="Digite a senha do supervisor comercial..."
+                            className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                          />
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => setShowSupervisorPassword((prev) => !prev)}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            {showSupervisorPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {sendHorusError && (
+                  <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 flex items-start gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{sendHorusError}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={isSendingHorus}
+                  onClick={() => setShowSendHorusModal(false)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isSendingHorus ||
+                    (useOrderDiscountOverride && (!hasCommercialSupervisorPwd || !supervisorPassword.trim()))
+                  }
+                  onClick={sendOrderToHorus}
+                  className={`px-5 py-2.5 rounded-xl text-[13px] font-bold text-white flex items-center justify-center gap-2 transition shadow-sm cursor-pointer disabled:opacity-50 ${
+                    useOrderDiscountOverride
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-purple-600 hover:bg-purple-700'
+                  }`}
+                >
+                  <Send className="w-4 h-4" />
+                  <span>
+                    {isSendingHorus
+                      ? 'Enviando ao Hórus...'
+                      : useOrderDiscountOverride
+                      ? 'Autorizar e Enviar com VLR_LIQUIDO'
+                      : 'Confirmar e Enviar ao Hórus'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

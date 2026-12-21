@@ -1,15 +1,109 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime
 
 from app.db.session import get_db
 from app.core.dependencies import get_current_user
+from app.core.commercial_supervisor import (
+    has_commercial_supervisor_password,
+    set_commercial_supervisor_password,
+    verify_commercial_supervisor_password,
+)
+from app.models.company_settings import CompanySettings
 from app.models.user import User
 from app.models.commercial_policy import CommercialPolicy
 from app.schemas.commercial_policy import CommercialPolicyCreate, CommercialPolicyResponse, CommercialPolicyUpdate
 
 router = APIRouter()
+
+
+class CommercialSupervisorPasswordSetRequest(BaseModel):
+    password: str
+    company_id: Optional[int] = None
+
+
+class CommercialSupervisorPasswordVerifyRequest(BaseModel):
+    password: str
+    action_label: Optional[str] = None
+    company_id: Optional[int] = None
+
+
+def _resolve_target_company_id(current_user: User, company_id: Optional[int]) -> int:
+    if current_user.type == "MASTER" and company_id:
+        return int(company_id)
+    if not current_user.company_id:
+        raise HTTPException(status_code=400, detail="Empresa não vinculada ao usuário.")
+    return int(current_user.company_id)
+
+
+@router.get("/commercial-policies/supervisor-password/status")
+def get_commercial_supervisor_password_status(
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.type not in ["MASTER", "SELLER"]:
+        raise HTTPException(status_code=403, detail="Não autorizado")
+    cid = _resolve_target_company_id(current_user, company_id)
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == cid).first()
+    return {"configured": has_commercial_supervisor_password(settings)}
+
+
+@router.put("/commercial-policies/supervisor-password")
+def update_commercial_supervisor_password(
+    payload: CommercialSupervisorPasswordSetRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.type not in ["MASTER", "SELLER"]:
+        raise HTTPException(status_code=403, detail="Não autorizado")
+    cid = _resolve_target_company_id(current_user, payload.company_id)
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == cid).first()
+    if not settings:
+        settings = CompanySettings(company_id=cid)
+        db.add(settings)
+    set_commercial_supervisor_password(settings, payload.password)
+    db.commit()
+    return {
+        "configured": True,
+        "message": "Senha de Supervisor Comercial salva com sucesso!",
+    }
+
+
+@router.delete("/commercial-policies/supervisor-password")
+def clear_commercial_supervisor_password(
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.type not in ["MASTER", "SELLER"]:
+        raise HTTPException(status_code=403, detail="Não autorizado")
+    cid = _resolve_target_company_id(current_user, company_id)
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == cid).first()
+    if settings:
+        settings.commercial_supervisor_password_hash = None
+        db.commit()
+    return {"configured": False, "message": "Senha de Supervisor Comercial removida."}
+
+
+@router.post("/commercial-policies/supervisor-password/verify")
+def verify_commercial_supervisor_password_endpoint(
+    payload: CommercialSupervisorPasswordVerifyRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.type not in ["MASTER", "SELLER"]:
+        raise HTTPException(status_code=403, detail="Não autorizado")
+    cid = _resolve_target_company_id(current_user, payload.company_id)
+    verify_commercial_supervisor_password(
+        db=db,
+        company_id=cid,
+        raw_password=payload.password,
+        action_label=payload.action_label or "esta ação comercial fora da política",
+    )
+    return {"authorized": True}
 
 @router.get("/commercial-policies", response_model=List[CommercialPolicyResponse])
 def get_commercial_policies(

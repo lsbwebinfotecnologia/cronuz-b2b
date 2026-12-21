@@ -6,6 +6,7 @@ import { Plus, Edit2, Trash2, CheckCircle, X, Shield, Percent, AlertCircle } fro
 import { toast } from 'sonner';
 import { getToken } from '@/lib/auth';
 import { CurrencyInput } from '@/components/CurrencyInput';
+import { CommercialSupervisorPasswordCard } from '@/components/CommercialSupervisorPasswordCard';
 
 export default function CommercialPoliciesPage() {
     const [policies, setPolicies] = useState<any[]>([]);
@@ -142,6 +143,10 @@ export default function CommercialPoliciesPage() {
                     <Plus className="h-4 w-4"/>
                     Nova Política
                 </button>
+            </div>
+
+            <div className="mb-6">
+                <CommercialSupervisorPasswordCard />
             </div>
 
             {loading ? (

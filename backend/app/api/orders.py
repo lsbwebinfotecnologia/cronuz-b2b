@@ -12,7 +12,12 @@ from app.schemas.order import OrderResponse, PDVOrderCreate
 
 router = APIRouter(tags=["orders"])
 
-async def send_order_to_horus(order: Order, db: Session) -> dict:
+async def send_order_to_horus(
+    order: Order,
+    db: Session,
+    use_order_discount: bool = False,
+    supervisor_authorized_by: Optional[str] = None,
+) -> dict:
     from app.models.company_settings import CompanySettings
     from app.models.company import Company
     from app.models.customer import Customer
@@ -197,9 +202,23 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
                 items_skipped_policy += 1
                 continue
 
-            # Na integração Bookinfo, não enviamos VLR_LIQUIDO (o Hórus ERP calcula preços e descontos comerciais do cliente)
-            if order.origin == "bookinfo":
+            # Na integração Bookinfo:
+            # - Padrão (use_order_discount=False): não enviamos VLR_LIQUIDO (o Hórus aplica a regra comercial do ERP).
+            # - Exceção autorizada por Supervisor Comercial (use_order_discount=True): envia VLR_LIQUIDO
+            #   calculado pelo desconto proposto do pedido Bookinfo (fora da regra do Hórus).
+            if order.origin == "bookinfo" and not use_order_discount:
                 item_price = None
+            elif order.origin == "bookinfo" and use_order_discount:
+                gross = float(it.price_gross or 0.0)
+                disc = float(it.partner_discount or 0.0)
+                if gross > 0:
+                    item_price = round(gross * (1.0 - (disc / 100.0)), 2)
+                elif it.unit_price and float(it.unit_price) > 0:
+                    item_price = round(float(it.unit_price), 2)
+                else:
+                    item_price = None
+                if item_price is not None and item_price <= 0:
+                    item_price = None
             else:
                 item_price = it.unit_price
                 if (not item_price or item_price <= 0) and it.price_gross:
@@ -279,11 +298,17 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
             new_status = "SENT_TO_HORUS"
         order.status = new_status
         rej_note = f", {len(items_rejected_horus)} rejeitado(s) pelo Hórus" if items_rejected_horus else ""
+        override_note = (
+            f" | EXCEÇÃO COMERCIAL (VLR_LIQUIDO c/ desconto do pedido autorizado por Supervisor Comercial"
+            f"{f' — operador: {supervisor_authorized_by}' if supervisor_authorized_by else ''})"
+            if use_order_discount
+            else ""
+        )
         log_horus = OrderLog(
             order_id=order.id,
             old_status=old_status,
             new_status=new_status,
-            note=f"Integrado ao Hórus: #{horus_ped_venda} ({items_sent} itens enviados, {items_skipped_policy} cortados pela política{rej_note})"
+            note=f"Integrado ao Hórus: #{horus_ped_venda} ({items_sent} itens enviados, {items_skipped_policy} cortados pela política{rej_note}){override_note}"
         )
         db.add(log_horus)
         db.commit()
@@ -293,6 +318,7 @@ async def send_order_to_horus(order: Order, db: Session) -> dict:
             "is_horus": True,
             "horus_id": order.horus_pedido_venda,
             "items_sent": items_sent,
+            "used_order_discount": bool(use_order_discount),
             "items_skipped_policy": items_skipped_policy,
             "items_rejected_horus": items_rejected_horus,
             "alt_status_message": alt_status_msg,

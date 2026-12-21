@@ -17,6 +17,10 @@ from app.models.order_log import OrderLog
 from app.integrators.horus_products import HorusProducts
 from app.integrators.horus_clients import HorusClients
 from app.core.security import get_password_hash
+from app.core.commercial_supervisor import (
+    has_commercial_supervisor_password,
+    verify_commercial_supervisor_password,
+)
 
 # Garante que todos os modelos referenciados por Company estejam carregados
 # (evita SQLAlchemy InvalidRequestError ao resolver relationships como User, PrintPoint, SysEmailTemplate)
@@ -657,6 +661,7 @@ async def get_order_detail(
                 "bookinfo_check_existing_consign_balance": cmp_settings.bookinfo_check_existing_consign_balance if cmp_settings else False,
                 "bookinfo_max_consign_client_units": cmp_settings.bookinfo_max_consign_client_units if cmp_settings else None,
                 "bookinfo_allow_partial_fulfill": cmp_settings.bookinfo_allow_partial_fulfill if cmp_settings and cmp_settings.bookinfo_allow_partial_fulfill is not None else True,
+                "has_commercial_supervisor_password": has_commercial_supervisor_password(cmp_settings),
             }
 
             return {
@@ -1249,14 +1254,23 @@ async def evaluate_submit(
             raise HTTPException(status_code=502, detail=f"Falha ao contatar servidor Bookinfo: {str(e)}")
 
 
+class SendHorusRequest(BaseModel):
+    use_order_discount: bool = False
+    supervisor_password: Optional[str] = None
+
+
 @router.post("/orders/{order_id}/send-horus")
 async def send_bookinfo_order_to_horus(
     order_id: str,
+    payload: Optional[SendHorusRequest] = Body(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     Envia o pedido da Bookinfo para o ERP Hórus.
+    - Padrão (`use_order_discount=False`): segue a regra comercial cadastrada no Hórus (sem enviar VLR_LIQUIDO).
+    - Exceção comercial (`use_order_discount=True`): exige obrigatoriamente a Senha de Supervisor Comercial
+      e envia `VLR_LIQUIDO` calculado pelo desconto proposto no pedido Bookinfo.
     No fluxo Pós-Conferência (AFTER_CONFERENCE), garante que a análise preliminar de catálogo
     seja registrada (se ainda não feita) e envia TODOS os itens do pedido na íntegra (sem corte).
     """
@@ -1264,6 +1278,15 @@ async def send_bookinfo_order_to_horus(
 
     if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
         raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    use_order_discount = bool(payload.use_order_discount) if payload else False
+    if use_order_discount:
+        verify_commercial_supervisor_password(
+            db=db,
+            company_id=current_user.company_id,
+            raw_password=payload.supervisor_password if payload else None,
+            action_label="enviar pedido ao Hórus aplicando o desconto do pedido Bookinfo (VLR_LIQUIDO fora da regra do Hórus)",
+        )
 
     local_order = db.query(Order).filter(
         Order.company_id == current_user.company_id,
@@ -1322,29 +1345,41 @@ async def send_bookinfo_order_to_horus(
         except Exception as _e:
             print(f"[send_bookinfo_order_to_horus] Aviso ao buscar REF: {_e}")
 
-    # Se for Pós-Conferência e os itens ainda não tiverem sido analisados no catálogo do Hórus,
-    # executa a análise preliminar automaticamente para registrar classificações iniciais (fora_catalogo, esgotado, etc.)
+    # Garante pré-análise preliminar se Pós-Conferência OU se o envio usar desconto do pedido (precisa de price_gross/partner_discount)
     settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
-    if settings and getattr(settings, "bookinfo_analysis_timing", "BEFORE_CONFERENCE") == "AFTER_CONFERENCE":
-        has_analysed = any(it.partner_situation for it in (local_order.items or []))
-        if not has_analysed:
-            try:
-                await _auto_analyse_items(local_order, settings, db)
-            except Exception as _an_err:
-                print(f"[send_bookinfo_order_to_horus] Aviso ao pré-analisar itens antes do envio: {_an_err}")
+    is_post_conf = bool(settings and getattr(settings, "bookinfo_analysis_timing", "BEFORE_CONFERENCE") == "AFTER_CONFERENCE")
+    needs_price_analysis = use_order_discount and any(float(it.price_gross or 0) <= 0 for it in (local_order.items or []))
+    if (is_post_conf and not any(it.partner_situation for it in (local_order.items or []))) or needs_price_analysis:
+        try:
+            await _auto_analyse_items(local_order, settings, db)
+            db.refresh(local_order)
+        except Exception as _an_err:
+            print(f"[send_bookinfo_order_to_horus] Aviso ao pré-analisar itens antes do envio: {_an_err}")
 
     # Executa o envio para o Hórus
-    res = await send_order_to_horus(local_order, db)
+    supervisor_operator = (current_user.name or current_user.email or "").strip() if use_order_discount else None
+    res = await send_order_to_horus(
+        local_order,
+        db,
+        use_order_discount=use_order_discount,
+        supervisor_authorized_by=supervisor_operator,
+    )
     if not res.get("success"):
         raise HTTPException(
             status_code=400,
             detail=res.get("detail") or "Falha ao enviar pedido ao Hórus ERP."
         )
 
+    suffix_msg = (
+        " aplicando desconto do pedido (VLR_LIQUIDO — autorizado por Supervisor Comercial)"
+        if use_order_discount
+        else ""
+    )
     return {
         "success": True,
         "horus_pedido_venda": local_order.horus_pedido_venda,
-        "message": f"Pedido enviado ao Hórus com sucesso (#{local_order.horus_pedido_venda})!"
+        "used_order_discount": use_order_discount,
+        "message": f"Pedido enviado ao Hórus com sucesso (#{local_order.horus_pedido_venda}){suffix_msg}!"
     }
 
 
