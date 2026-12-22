@@ -574,11 +574,98 @@ async def get_order_detail(
                     local_order.partner_reference = ref_cli
                     db.commit()
 
-                # Busca itens analisados (ord_order_item com partner_situation preenchido)
-                analysed_items_db = db.query(OrderItem).filter(
-                    OrderItem.order_id == local_order.id,
-                    OrderItem.partner_situation.isnot(None)
+                # Sincroniza automaticamente alterações de situação/quantidade vindas da Bookinfo
+                # (ex.: itens rejeitados via API ou diretamente no portal Bookinfo)
+                # Só sincroniza quando o pedido NÃO está em rascunho de reavaliação local não submetida.
+                bk_status_upper = str(bookinfo_data.get("status") or "").strip().upper()
+                bk_items_raw = bookinfo_data.get("itens") or []
+                can_sync_from_bookinfo = (
+                    local_order.validated_items_partner is not False
+                    or bk_status_upper in ("RECUSADO", "CANCELADO", "FATURADO", "CONCLUIDO")
+                )
+
+                all_local_items = db.query(OrderItem).filter(
+                    OrderItem.order_id == local_order.id
                 ).all()
+
+                if can_sync_from_bookinfo and isinstance(bk_items_raw, list) and len(bk_items_raw) > 0:
+                    bk_by_isbn = {}
+                    bk_statuses_seen = []
+                    for bi in bk_items_raw:
+                        b_isbn = str(bi.get("isbn13") or "").strip()
+                        b_stat = str(bi.get("status") or "").strip().lower()
+                        if b_isbn:
+                            bk_by_isbn[b_isbn] = bi
+                        if b_stat:
+                            bk_statuses_seen.append(b_stat)
+
+                    dirty_sync = False
+                    synced_total = 0.0
+                    has_synced_qty_change = False
+
+                    for it in all_local_items:
+                        it_isbn = str(it.ean_isbn or "").strip()
+                        bi = bk_by_isbn.get(it_isbn)
+                        if not bi:
+                            synced_total += float(it.total_price or 0.0)
+                            continue
+
+                        b_stat_raw = str(bi.get("status") or "").strip().lower()
+                        if b_stat_raw:
+                            # Preserva distinção interna sem_cadastro_erp -> item_nao_comercializado
+                            if not (it.partner_situation == "sem_cadastro_erp" and b_stat_raw == "item_nao_comercializado"):
+                                if it.partner_situation != b_stat_raw:
+                                    it.partner_situation = b_stat_raw
+                                    if b_stat_raw == "item_rejeitado":
+                                        it.situation_detail = "Item rejeitado na Bookinfo"
+                                    dirty_sync = True
+
+                        if bi.get("quantidadeEfetiva") is not None:
+                            try:
+                                bk_qty_eff = int(bi.get("quantidadeEfetiva") or 0)
+                            except Exception:
+                                bk_qty_eff = 0
+                            if (it.quantity_fulfilled or 0) != bk_qty_eff or (bk_qty_eff == 0 and (it.quantity or 0) != 0):
+                                it.quantity_fulfilled = bk_qty_eff
+                                it.quantity = bk_qty_eff
+                                it.total_price = round(float(it.unit_price or 0.0) * bk_qty_eff, 2)
+                                dirty_sync = True
+                                has_synced_qty_change = True
+
+                        synced_total += float(it.total_price or 0.0)
+
+                    all_items_rejected_on_bk = (
+                        len(bk_statuses_seen) > 0
+                        and len(bk_statuses_seen) == len(bk_items_raw)
+                        and all(s == "item_rejeitado" for s in bk_statuses_seen)
+                    )
+                    if bk_status_upper in ("RECUSADO", "CANCELADO") or all_items_rejected_on_bk:
+                        if local_order.status != "CANCELLED":
+                            old_st = local_order.status
+                            local_order.status = "CANCELLED"
+                            local_order.subtotal = 0.0
+                            local_order.total = 0.0
+                            db.add(
+                                OrderLog(
+                                    order_id=local_order.id,
+                                    old_status=old_st,
+                                    new_status="CANCELLED",
+                                    note=(
+                                        "Status e itens sincronizados automaticamente com a Bookinfo "
+                                        "(todos os itens como ITEM_REJEITADO / pedido recusado)."
+                                    ),
+                                )
+                            )
+                            dirty_sync = True
+                    elif has_synced_qty_change:
+                        local_order.subtotal = round(synced_total, 2)
+                        local_order.total = round(synced_total, 2)
+
+                    if dirty_sync:
+                        db.commit()
+
+                # Busca itens analisados (ord_order_item com partner_situation preenchido)
+                analysed_items_db = [it for it in all_local_items if it.partner_situation is not None]
 
                 analysed_items_list = [
                     {
@@ -1477,6 +1564,10 @@ async def cancel_bookinfo_order(
             return resp_obj.text
 
     reject_payload: List[Dict[str, Any]] = []
+    bk_initial_status = ""
+    header_refused = False
+    header_refuse_note = None
+    bookinfo_final_status = "RECUSADO"
 
     async with get_bookinfo_client(current_user.company_id, db) as client:
         try:
@@ -1486,8 +1577,10 @@ async def cancel_bookinfo_order(
                 get_resp = await client.get(f"/pedido/{order_id}")
                 if get_resp.status_code == 200:
                     bk_data = get_resp.json()
-                    if isinstance(bk_data, dict) and isinstance(bk_data.get("itens"), list):
-                        bk_order_items = bk_data.get("itens") or []
+                    if isinstance(bk_data, dict):
+                        bk_initial_status = str(bk_data.get("status") or "").strip().upper()
+                        if isinstance(bk_data.get("itens"), list):
+                            bk_order_items = bk_data.get("itens") or []
             except Exception as e_get:
                 logger.warning(f"[BOOKINFO CANCEL] Falha ao buscar itens na Bookinfo para {order_id} (usando itens locais): {e_get}")
 
@@ -1501,6 +1594,7 @@ async def cancel_bookinfo_order(
                 preco_capa = float(
                     (loc_it.price_gross if loc_it and (loc_it.price_gross or 0) > 0 else None)
                     or bk_it.get("precoCapa")
+                    or bk_it.get("precoEfetivo")
                     or (loc_it.unit_price if loc_it and (loc_it.unit_price or 0) > 0 else 0.0)
                     or 0.0
                 )
@@ -1545,17 +1639,47 @@ async def cancel_bookinfo_order(
                         ),
                     )
 
-            # 3. Atualiza o status do cabeçalho do pedido na Bookinfo para RECUSADO
+            # Checkpoint imediato: como a Bookinfo já aceitou ITEM_REJEITADO em todos os itens,
+            # atualizamos imediatamente os itens locais no Cronuz B2B para nunca ficar dessincronizado!
+            if local_order:
+                local_order.subtotal = 0.0
+                local_order.total = 0.0
+                local_order.validated_items_partner = True
+                for it in (local_order.items or []):
+                    it.partner_situation = "item_rejeitado"
+                    it.quantity = 0
+                    it.quantity_fulfilled = 0
+                    it.total_price = 0.0
+                    it.sit_manual_change = True
+                    it.situation_detail = "Rejeitado no cancelamento do pedido na Bookinfo"
+                db.commit()
+
+            # 3. Tenta atualizar o status do cabeçalho do pedido na Bookinfo para RECUSADO.
+            # Nota operacional da Bookinfo: para pedidos ainda não processados (NOVO/RECEBIDO/AGUARDANDO_PROCESSAMENTO),
+            # PUT /avaliacao/RECUSADO retorna 200. Para pedidos já PROCESSADO, a Bookinfo aceita a rejeição de todos os
+            # itens via POST /avaliacao (etapa 2), mas retorna HTTP 400 "Ação inválida" no PUT /RECUSADO.
             resp = await client.put(f"/pedido/{order_id}/avaliacao/RECUSADO")
-            if resp.status_code not in (200, 201, 204):
+            if resp.status_code in (200, 201, 204):
+                header_refused = True
+                bookinfo_final_status = "RECUSADO"
+            else:
                 err_txt = _extract_bookinfo_err(resp)
-                raise HTTPException(
-                    status_code=400 if resp.status_code < 500 else 502,
-                    detail=(
-                        f"Itens marcados como ITEM_REJEITADO, mas a Bookinfo recusou o status RECUSADO no pedido "
-                        f"(HTTP {resp.status_code}): {err_txt or 'Verifique o status atual na Bookinfo.'}"
-                    ),
-                )
+                if reject_payload and resp.status_code in (400, 409, 422):
+                    header_refused = False
+                    bookinfo_final_status = bk_initial_status or "PROCESSADO"
+                    header_refuse_note = (
+                        f"Todos os {len(reject_payload)} item(ns) foram atualizados para ITEM_REJEITADO (qtd 0) na Bookinfo "
+                        f"e no Cronuz B2B. A Bookinfo manteve o cabeçalho como {bookinfo_final_status} porque pedidos já "
+                        f"processados não aceitam mudança manual para RECUSADO ({err_txt})."
+                    )
+                else:
+                    raise HTTPException(
+                        status_code=400 if resp.status_code < 500 else 502,
+                        detail=(
+                            f"Itens marcados como ITEM_REJEITADO, mas a Bookinfo recusou o status RECUSADO no pedido "
+                            f"(HTTP {resp.status_code}): {err_txt or 'Verifique o status atual na Bookinfo.'}"
+                        ),
+                    )
         except HTTPException:
             raise
         except Exception as e:
@@ -1568,25 +1692,20 @@ async def cancel_bookinfo_order(
     if local_order:
         old_status = local_order.status
         local_order.status = "CANCELLED"
-        local_order.subtotal = 0.0
-        local_order.total = 0.0
-        for it in (local_order.items or []):
-            it.partner_situation = "item_rejeitado"
-            it.quantity = 0
-            it.quantity_fulfilled = 0
-            it.total_price = 0.0
-            it.sit_manual_change = True
-            it.situation_detail = "Rejeitado no cancelamento do pedido na Bookinfo"
-
         reason_part = f" | Motivo: {reason_clean}" if reason_clean else ""
+        header_part = (
+            "e pedido marcado como RECUSADO"
+            if header_refused
+            else f"(cabeçalho mantido como {bookinfo_final_status} pela regra da Bookinfo)"
+        )
         db.add(
             OrderLog(
                 order_id=local_order.id,
                 old_status=old_status,
                 new_status="CANCELLED",
                 note=(
-                    f"Pedido cancelado/recusado na Bookinfo ({len(reject_payload)} item(ns) marcados como "
-                    f"ITEM_REJEITADO e pedido marcado como RECUSADO) por {operator_tag}{reason_part}"
+                    f"Pedido cancelado na Bookinfo ({len(reject_payload)} item(ns) marcados como "
+                    f"ITEM_REJEITADO {header_part}) por {operator_tag}{reason_part}"
                 ),
             )
         )
@@ -1599,12 +1718,16 @@ async def cancel_bookinfo_order(
 
     return {
         "success": True,
-        "bookinfo_status": "RECUSADO",
+        "bookinfo_status": bookinfo_final_status,
+        "bookinfo_header_refused": header_refused,
+        "bookinfo_note": header_refuse_note,
         "items_rejected": len(reject_payload),
         "horus_warning": horus_warning,
         "message": (
             f"Pedido cancelado na Bookinfo: {len(reject_payload)} item(ns) marcados como ITEM_REJEITADO "
             f"e status do pedido alterado para RECUSADO."
+            if header_refused
+            else f"Cancelamento aplicado: {len(reject_payload)} item(ns) atualizados para ITEM_REJEITADO (qtd 0) na Bookinfo e no Cronuz B2B!"
         ),
     }
 
