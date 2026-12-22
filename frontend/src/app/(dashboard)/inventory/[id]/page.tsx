@@ -273,7 +273,35 @@ export default function InventoryDetailPage() {
   const [syncCronuzMode, setSyncCronuzMode] = useState<'replace_counted' | 'append'>('replace_counted');
   const [syncHorusMode, setSyncHorusMode] = useState<'replace' | 'append'>('replace');
   const [syncingAddresses, setSyncingAddresses] = useState<boolean>(false);
-  const [syncAddressesResult, setSyncAddressesResult] = useState<any | null>(null);
+  const [syncAddressesProgress, setSyncAddressesProgress] = useState<{
+    status: 'idle' | 'running' | 'completed' | 'error';
+    phase?: string;
+    percent: number;
+    completed_safely: boolean;
+    total_skus_counted: number;
+    processed_skus: number;
+    total_shelf_entries: number;
+    branch_name?: string;
+    cod_local_estoque?: string | null;
+    cronuz_inserted: number;
+    cronuz_updated: number;
+    cronuz_synced_from_horus: number;
+    horus_mode?: string;
+    horus_sync?: {
+      attempted: boolean;
+      mode?: string;
+      updated: number;
+      inserted: number;
+      not_found: number;
+      cronuz_synced_from_horus?: number;
+      not_found_sample?: string[];
+      errors?: string[];
+    };
+    finished_at?: string | null;
+    message?: string;
+    error_detail?: string | null;
+  } | null>(null);
+  const [dismissedSyncBanner, setDismissedSyncBanner] = useState<boolean>(false);
 
   // Filtros & Paginação High Performance
   const [searchQuery, setSearchQuery] = useState('');
@@ -584,13 +612,14 @@ export default function InventoryDetailPage() {
       const headers = { Authorization: `Bearer ${token}` };
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
-      const [invRes, sessRes, divRes, skuRes, horusRes, importProgRes] = await Promise.all([
+      const [invRes, sessRes, divRes, skuRes, horusRes, importProgRes, syncProgRes] = await Promise.all([
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sessions-list`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/discrepancies`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sku-summary`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/horus-direct/status`, { headers }),
         fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/import-horus-direct/status`, { headers }),
+        fetch(`${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sync-addresses-progress`, { headers }),
       ]);
 
       let loadedInv: InventoryDetail | null = null;
@@ -608,6 +637,16 @@ export default function InventoryDetailPage() {
           setHorusImportProgress(progData);
           if (progData.status === 'running') {
             setDismissedImportBanner(false);
+          }
+        }
+      }
+
+      if (syncProgRes.ok) {
+        const syncProgData = await syncProgRes.json();
+        if (syncProgData && syncProgData.status && syncProgData.status !== 'idle') {
+          setSyncAddressesProgress(syncProgData);
+          if (syncProgData.status === 'running') {
+            setDismissedSyncBanner(false);
           }
         }
       }
@@ -687,6 +726,42 @@ export default function InventoryDetailPage() {
       clearInterval(timer);
     };
   }, [companyId, inventoryId, horusImportProgress?.status]);
+
+  // Polling em tempo real da barra de progresso da atualização de Endereçamento & Gavetas Horus
+  useEffect(() => {
+    if (!companyId || !inventoryId) return;
+    if (!syncAddressesProgress || syncAddressesProgress.status !== 'running') return;
+
+    let cancelled = false;
+    const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+
+    const timer = setInterval(async () => {
+      try {
+        const token = getToken();
+        const res = await fetch(
+          `${baseUrl}/companies/${companyId}/inventory/${inventoryId}/sync-addresses-progress`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok || cancelled) return;
+        const prog = await res.json();
+        setSyncAddressesProgress(prog);
+
+        if (prog.status === 'completed') {
+          toast.success(prog.message || 'Atualização de Endereços & Gavetas 100% concluída com segurança!');
+          loadData();
+        } else if (prog.status === 'error') {
+          toast.error(prog.error_detail || prog.message || 'Falha durante a atualização de gavetas.');
+        }
+      } catch {
+        // Mantém polling ativo em caso de oscilação momentânea de rede (sem Failed to fetch falso!)
+      }
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [companyId, inventoryId, syncAddressesProgress?.status]);
 
   async function handleUpdateStatus(e: React.FormEvent) {
     e.preventDefault();
@@ -812,7 +887,7 @@ export default function InventoryDetailPage() {
       return;
     }
     setSyncingAddresses(true);
-    setSyncAddressesResult(null);
+    setDismissedSyncBanner(false);
     try {
       const token = getToken();
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
@@ -832,15 +907,16 @@ export default function InventoryDetailPage() {
         }),
       });
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || 'Erro ao sincronizar prateleiras e gavetas.');
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || 'Erro ao iniciar atualização de prateleiras e gavetas.');
       }
       const data = await res.json();
-      setSyncAddressesResult(data);
-      toast.success(data.message || 'Prateleiras e gavetas atualizadas com sucesso!');
-      loadData();
+      if (data.progress) {
+        setSyncAddressesProgress(data.progress);
+      }
+      toast.info(data.message || 'Atualização segura em lotes iniciada! Acompanhe na barra de progresso.');
     } catch (err: any) {
-      toast.error(err.message || 'Falha ao sincronizar prateleiras/gavetas.');
+      toast.error(err.message || 'Falha ao iniciar atualização de prateleiras/gavetas.');
     } finally {
       setSyncingAddresses(false);
     }
@@ -1264,14 +1340,22 @@ export default function InventoryDetailPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    setSyncAddressesResult(null);
                     setShowSyncAddressesModal(true);
                   }}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-sm transition-colors"
                   title="Atualizar Endereçamento Cronuz e subir Gavetas ao Horus"
                 >
-                  <MapPin className="h-4 w-4" />
-                  {horusDirectEnabled ? 'Atualizar Endereços & Gavetas Horus' : 'Atualizar Endereçamento'}
+                  {syncAddressesProgress?.status === 'running' ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Atualizando Gavetas ({Number(syncAddressesProgress.percent || 0).toFixed(0)}%)...
+                    </>
+                  ) : (
+                    <>
+                      <MapPin className="h-4 w-4" />
+                      {horusDirectEnabled ? 'Atualizar Endereços & Gavetas Horus' : 'Atualizar Endereçamento'}
+                    </>
+                  )}
                 </button>
               )}
               <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-semibold border border-slate-200 dark:border-slate-700">
@@ -1282,6 +1366,99 @@ export default function InventoryDetailPage() {
           )}
         </div>
       </div>
+
+      {/* Barra de Progresso & Fechamento Seguro da Atualização de Endereçamento & Gavetas Horus */}
+      {syncAddressesProgress &&
+        syncAddressesProgress.status !== 'idle' &&
+        (syncAddressesProgress.status === 'running' || !dismissedSyncBanner) && (
+          <div
+            className={`rounded-2xl border p-4 sm:p-5 shadow-sm space-y-3 ${
+              syncAddressesProgress.status === 'running'
+                ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/60 dark:bg-indigo-950/30'
+                : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/30'
+                : 'border-rose-300 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                {syncAddressesProgress.status === 'running' ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-indigo-600 dark:text-indigo-400 shrink-0" />
+                ) : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely ? (
+                  <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                )}
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {syncAddressesProgress.status === 'running'
+                      ? 'Atualizando Endereços & Gavetas Horus (Em Lotes Seguros)'
+                      : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                      ? 'Endereços & Gavetas 100% Atualizados com Segurança'
+                      : 'Falha na Atualização de Endereços & Gavetas'}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                    {syncAddressesProgress.message}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-sm font-bold text-slate-900 dark:text-white">
+                  {Number(syncAddressesProgress.percent || 0).toFixed(1)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowSyncAddressesModal(true)}
+                  className="px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-50"
+                >
+                  Detalhes
+                </button>
+                {syncAddressesProgress.status !== 'running' && (
+                  <button
+                    type="button"
+                    onClick={() => setDismissedSyncBanner(true)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                    title="Fechar aviso"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="w-full h-3 rounded-full bg-slate-200/90 dark:bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                    ? 'bg-emerald-500'
+                    : syncAddressesProgress.status === 'error'
+                    ? 'bg-rose-500'
+                    : 'bg-indigo-600'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(2, Number(syncAddressesProgress.percent || 0)))}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+              <span>
+                SKUs: <strong>{(syncAddressesProgress.processed_skus || 0).toLocaleString('pt-BR')}</strong> /{' '}
+                <strong>{(syncAddressesProgress.total_skus_counted || 0).toLocaleString('pt-BR')}</strong>
+              </span>
+              {syncAddressesProgress.horus_sync?.attempted && (
+                <span>
+                  Horus: <strong>{(syncAddressesProgress.horus_sync.updated || 0).toLocaleString('pt-BR')}</strong> atualizados ·{' '}
+                  <strong>{(syncAddressesProgress.horus_sync.inserted || 0).toLocaleString('pt-BR')}</strong> criados ·{' '}
+                  <strong>{(syncAddressesProgress.horus_sync.not_found || 0).toLocaleString('pt-BR')}</strong> não encontrados
+                </span>
+              )}
+              <span>
+                Cronuz: <strong>{(syncAddressesProgress.cronuz_inserted || 0).toLocaleString('pt-BR')}</strong> inseridos ·{' '}
+                <strong>{(syncAddressesProgress.cronuz_updated || 0).toLocaleString('pt-BR')}</strong> atualizados
+              </span>
+            </div>
+          </div>
+        )}
 
       {/* Barra de Progresso & Fechamento Seguro da Carga em Lotes */}
       {horusImportProgress &&
@@ -2828,7 +3005,7 @@ export default function InventoryDetailPage() {
                       Atualizar Endereçamento &amp; Gavetas Horus
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Grava as prateleiras contadas no Endereçamento e envia a gaveta padrão ao Horus Direct
+                      Grava as prateleiras contadas no Endereçamento e envia as gavetas concatenadas ao Horus Direct em lotes seguros
                     </p>
                   </div>
                 </div>
@@ -3020,24 +3197,93 @@ export default function InventoryDetailPage() {
                   </div>
                 )}
 
-                {syncAddressesResult && (
-                  <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs space-y-1.5">
-                    <div className="font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
-                      <CheckCircle2 className="h-4 w-4" />
-                      Sincronização Concluída
+                {syncAddressesProgress && syncAddressesProgress.status !== 'idle' && (
+                  <div
+                    className={`p-3.5 rounded-xl border text-xs space-y-2.5 ${
+                      syncAddressesProgress.status === 'running'
+                        ? 'bg-indigo-50/70 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800'
+                        : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800'
+                        : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div
+                        className={`font-bold flex items-center gap-1.5 ${
+                          syncAddressesProgress.status === 'running'
+                            ? 'text-indigo-800 dark:text-indigo-200'
+                            : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                            ? 'text-emerald-800 dark:text-emerald-300'
+                            : 'text-rose-800 dark:text-rose-300'
+                        }`}
+                      >
+                        {syncAddressesProgress.status === 'running' ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely ? (
+                          <CheckCircle2 className="h-4 w-4" />
+                        ) : (
+                          <AlertTriangle className="h-4 w-4" />
+                        )}
+                        {syncAddressesProgress.status === 'running'
+                          ? 'Atualização Segura em Lotes em Andamento...'
+                          : syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                          ? 'Atualização 100% Concluída com Segurança!'
+                          : 'Falha na Atualização'}
+                      </div>
+                      <span className="font-mono font-bold text-slate-900 dark:text-white">
+                        {Number(syncAddressesProgress.percent || 0).toFixed(1)}%
+                      </span>
                     </div>
-                    <p className="text-emerald-900/90 dark:text-emerald-200">
-                      • SKUs contados: <strong>{syncAddressesResult.total_skus_counted}</strong> ({syncAddressesResult.total_shelf_entries} posições físicas)
-                    </p>
-                    <p className="text-emerald-900/90 dark:text-emerald-200">
-                      • Cronuz Endereçamento: <strong>{syncAddressesResult.cronuz_inserted}</strong> inserido(s), <strong>{syncAddressesResult.cronuz_updated}</strong> atualizado(s)
-                      {syncAddressesResult.cronuz_synced_from_horus > 0 && (
-                        <> · <strong>{syncAddressesResult.cronuz_synced_from_horus}</strong> gaveta(s) anterior(es) do Horus incorporada(s)</>
-                      )}
-                    </p>
-                    {syncAddressesResult.horus_sync?.attempted && (
-                      <p className="text-emerald-900/90 dark:text-emerald-200">
-                        • Horus Direct ({syncAddressesResult.horus_mode === 'append' ? 'Concatenar' : 'Substituir'}): <strong>{syncAddressesResult.horus_sync.updated}</strong> atualizado(s), <strong>{syncAddressesResult.horus_sync.inserted}</strong> criado(s), <strong>{syncAddressesResult.horus_sync.not_found}</strong> não encontrado(s) no Horus
+
+                    <div className="w-full h-2.5 rounded-full bg-slate-200/90 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely
+                            ? 'bg-emerald-500'
+                            : syncAddressesProgress.status === 'error'
+                            ? 'bg-rose-500'
+                            : 'bg-indigo-600'
+                        }`}
+                        style={{
+                          width: `${Math.min(100, Math.max(2, Number(syncAddressesProgress.percent || 0)))}%`,
+                        }}
+                      />
+                    </div>
+
+                    {syncAddressesProgress.message && (
+                      <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                        {syncAddressesProgress.message}
+                      </p>
+                    )}
+
+                    {syncAddressesProgress.status === 'running' && (
+                      <p className="text-indigo-700/90 dark:text-indigo-300/90">
+                        Processando com segurança no servidor — você pode aguardar aqui até 100% ou fechar este modal sem interromper.
+                      </p>
+                    )}
+
+                    {syncAddressesProgress.status === 'completed' && syncAddressesProgress.completed_safely && (
+                      <div className="space-y-1 pt-1 border-t border-emerald-200/70 dark:border-emerald-800/70">
+                        <p className="text-emerald-900/90 dark:text-emerald-200">
+                          • SKUs contados: <strong>{(syncAddressesProgress.total_skus_counted || 0).toLocaleString('pt-BR')}</strong> ({(syncAddressesProgress.total_shelf_entries || 0).toLocaleString('pt-BR')} posições físicas)
+                        </p>
+                        <p className="text-emerald-900/90 dark:text-emerald-200">
+                          • Cronuz Endereçamento: <strong>{(syncAddressesProgress.cronuz_inserted || 0).toLocaleString('pt-BR')}</strong> inserido(s), <strong>{(syncAddressesProgress.cronuz_updated || 0).toLocaleString('pt-BR')}</strong> atualizado(s)
+                          {(syncAddressesProgress.cronuz_synced_from_horus || 0) > 0 && (
+                            <> · <strong>{syncAddressesProgress.cronuz_synced_from_horus.toLocaleString('pt-BR')}</strong> gaveta(s) anterior(es) do Horus incorporada(s)</>
+                          )}
+                        </p>
+                        {syncAddressesProgress.horus_sync?.attempted && (
+                          <p className="text-emerald-900/90 dark:text-emerald-200">
+                            • Horus Direct ({syncAddressesProgress.horus_mode === 'append' ? 'Concatenar' : 'Substituir'}): <strong>{(syncAddressesProgress.horus_sync.updated || 0).toLocaleString('pt-BR')}</strong> atualizado(s), <strong>{(syncAddressesProgress.horus_sync.inserted || 0).toLocaleString('pt-BR')}</strong> criado(s), <strong>{(syncAddressesProgress.horus_sync.not_found || 0).toLocaleString('pt-BR')}</strong> não encontrado(s) no Horus
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {syncAddressesProgress.status === 'error' && syncAddressesProgress.error_detail && (
+                      <p className="text-rose-700 dark:text-rose-300 font-medium">
+                        {syncAddressesProgress.error_detail}
                       </p>
                     )}
                   </div>
@@ -3053,11 +3299,19 @@ export default function InventoryDetailPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={syncingAddresses || !syncBranchId}
+                    disabled={syncingAddresses || syncAddressesProgress?.status === 'running' || !syncBranchId}
                     className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
                   >
-                    {syncingAddresses ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />}
-                    {syncingAddresses ? 'Sincronizando...' : 'Confirmar Atualização'}
+                    {syncingAddresses || syncAddressesProgress?.status === 'running' ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Database className="h-4 w-4" />
+                    )}
+                    {syncAddressesProgress?.status === 'running'
+                      ? `Sincronizando (${Number(syncAddressesProgress.percent || 0).toFixed(0)}%)...`
+                      : syncingAddresses
+                      ? 'Iniciando...'
+                      : 'Confirmar Atualização'}
                   </button>
                 </div>
               </form>

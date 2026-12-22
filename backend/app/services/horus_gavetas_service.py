@@ -19,7 +19,7 @@ ARQUITETURA HORUS ERP (SQL Server):
 import logging
 import re
 from datetime import datetime
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy import func
@@ -735,6 +735,7 @@ def push_gavetas_to_horus(
     items: List[Dict[str, Any]],
     operator_user: str = "CRONUZ",
     horus_mode: str = "replace",
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """
     Atualiza/Insere o campo NOM_GAVETA na tabela ITENS_LOCAL do Horus ERP (SQL Server)
@@ -862,12 +863,29 @@ def push_gavetas_to_horus(
                     ),
                 )
 
+            def _emit(payload_prog: Dict[str, Any]) -> None:
+                if on_progress is not None:
+                    try:
+                        on_progress(payload_prog)
+                    except Exception:
+                        pass
+
             # 2. Resolve COD_ITEM no Horus (primeiro valida hints numéricos, depois busca ISBNs restantes)
             resolved_cod_by_isbn: Dict[str, int] = {}
             hint_to_isbns: Dict[int, List[str]] = {}
             for isbn_k, payload in dedup_by_isbn.items():
                 if payload["cod_item_hint"] is not None:
                     hint_to_isbns.setdefault(payload["cod_item_hint"], []).append(isbn_k)
+
+            total_input_isbns = len(dedup_by_isbn)
+            _emit({
+                "stage": "resolving",
+                "processed": 0,
+                "total": total_input_isbns,
+                "updated": 0,
+                "inserted": 0,
+                "not_found": 0,
+            })
 
             hint_ids = list(hint_to_isbns.keys())
             for i in range(0, len(hint_ids), 400):
@@ -881,8 +899,17 @@ def push_gavetas_to_horus(
                     ci = int(row["COD_ITEM"])
                     for isbn_k in hint_to_isbns.get(ci, []):
                         resolved_cod_by_isbn[isbn_k] = ci
+                _emit({
+                    "stage": "resolving",
+                    "processed": len(resolved_cod_by_isbn),
+                    "total": total_input_isbns,
+                    "updated": 0,
+                    "inserted": 0,
+                    "not_found": 0,
+                })
 
             missing_isbns = [k for k in dedup_by_isbn.keys() if k not in resolved_cod_by_isbn]
+            checked_missing = 0
             for i in range(0, len(missing_isbns), 300):
                 chunk = missing_isbns[i:i + 300]
                 ph = ",".join(["%s"] * len(chunk))
@@ -906,6 +933,15 @@ def push_gavetas_to_horus(
                         cand = normalize_isbn(row.get(field))
                         if cand and cand in dedup_by_isbn and cand not in resolved_cod_by_isbn:
                             resolved_cod_by_isbn[cand] = ci
+                checked_missing += len(chunk)
+                _emit({
+                    "stage": "resolving",
+                    "processed": min(total_input_isbns, len(resolved_cod_by_isbn) + checked_missing),
+                    "total": total_input_isbns,
+                    "updated": 0,
+                    "inserted": 0,
+                    "not_found": 0,
+                })
 
             not_found_isbns = [k for k in dedup_by_isbn.keys() if k not in resolved_cod_by_isbn]
 
@@ -956,47 +992,80 @@ def push_gavetas_to_horus(
                 )
                 for row in cur.fetchall():
                     existing_gaveta_by_cod[int(row["COD_ITEM"])] = _clean_text(row.get("NOM_GAVETA"), 50)
+                _emit({
+                    "stage": "reading_horus",
+                    "processed": min(len(all_cod_items), i + len(chunk)),
+                    "total": len(all_cod_items),
+                    "updated": 0,
+                    "inserted": 0,
+                    "not_found": len(not_found_isbns),
+                })
 
             to_update = [ci for ci in all_cod_items if ci in existing_gaveta_by_cod]
             to_insert = [ci for ci in all_cod_items if ci not in existing_gaveta_by_cod]
+            total_to_write = len(to_update) + len(to_insert)
 
             updated_count = 0
             inserted_count = 0
             final_gaveta_by_isbn: Dict[str, str] = {}
             prior_horus_gavetas_by_isbn: Dict[str, List[str]] = {}
 
-            # 4. UPDATE nos itens que já existem em ITENS_LOCAL
-            for ci in to_update:
-                info = target_by_cod_item[ci]
-                incoming_list = info["addresses"]
-                prior_parts = split_horus_gaveta_string(existing_gaveta_by_cod.get(ci))
+            # 4. UPDATE em lotes de 200 (1 round-trip por lote + commit rápido sem travar o Horus)
+            update_chunk_size = 200
+            for i in range(0, len(to_update), update_chunk_size):
+                chunk_cis = to_update[i:i + update_chunk_size]
+                values_placeholders = []
+                params_list: List[Any] = [clean_user]
+                for ci in chunk_cis:
+                    info = target_by_cod_item[ci]
+                    incoming_list = info["addresses"]
+                    prior_parts = split_horus_gaveta_string(existing_gaveta_by_cod.get(ci))
 
-                if clean_mode == "append" and prior_parts:
-                    final_gaveta = format_horus_gaveta_list(prior_parts + incoming_list, max_len=50)
-                else:
-                    final_gaveta = format_horus_gaveta_list(incoming_list, max_len=50)
-
-                cur.execute(
-                    """
-                    UPDATE ITENS_LOCAL
-                    SET NOM_GAVETA = %s,
-                        NOM_USU = %s,
-                        DAT_ULT_ATL = GETDATE()
-                    WHERE COD_EMPRESA = %s
-                      AND COD_FILIAL = %s
-                      AND COD_LOCAL = %s
-                      AND COD_ITEM = %s
-                    """,
-                    (final_gaveta, clean_user, cod_emp, cod_fil, cod_loc, ci),
-                )
-                updated_count += 1
-                for isbn_k in info["isbns"]:
-                    final_gaveta_by_isbn[isbn_k] = final_gaveta
                     if clean_mode == "append" and prior_parts:
-                        prior_horus_gavetas_by_isbn[isbn_k] = prior_parts
+                        final_gaveta = format_horus_gaveta_list(prior_parts + incoming_list, max_len=50)
+                    else:
+                        final_gaveta = format_horus_gaveta_list(incoming_list, max_len=50)
 
-            # 5. INSERT nos itens que ainda não possuem registro em ITENS_LOCAL (padrão nativo Horus)
-            if to_insert:
+                    values_placeholders.append("(%s, %s)")
+                    params_list.append(int(ci))
+                    params_list.append(final_gaveta)
+
+                    for isbn_k in info["isbns"]:
+                        final_gaveta_by_isbn[isbn_k] = final_gaveta
+                        if clean_mode == "append" and prior_parts:
+                            prior_horus_gavetas_by_isbn[isbn_k] = prior_parts
+
+                params_list.extend([cod_emp, cod_fil, cod_loc])
+                cur.execute(
+                    f"""
+                    UPDATE T
+                    SET T.NOM_GAVETA = V.NOM_GAVETA,
+                        T.NOM_USU = %s,
+                        T.DAT_ULT_ATL = GETDATE()
+                    FROM ITENS_LOCAL T
+                    INNER JOIN (VALUES {", ".join(values_placeholders)}) AS V(COD_ITEM, NOM_GAVETA)
+                        ON T.COD_ITEM = V.COD_ITEM
+                    WHERE T.COD_EMPRESA = %s
+                      AND T.COD_FILIAL = %s
+                      AND T.COD_LOCAL = %s
+                    """,
+                    tuple(params_list),
+                )
+                conn.commit()
+                updated_count += len(chunk_cis)
+                _emit({
+                    "stage": "writing_horus",
+                    "processed": updated_count + inserted_count,
+                    "total": total_to_write,
+                    "updated": updated_count,
+                    "inserted": inserted_count,
+                    "not_found": len(not_found_isbns),
+                })
+
+            # 5. INSERT em lotes de 150 (1 round-trip por lote com UPDLOCK curto por lote)
+            insert_chunk_size = 150
+            for i in range(0, len(to_insert), insert_chunk_size):
+                chunk_cis = to_insert[i:i + insert_chunk_size]
                 cur.execute(
                     """
                     SELECT ISNULL(MAX(COD_GAVETA), 0) AS MAX_GAV
@@ -1008,24 +1077,44 @@ def push_gavetas_to_horus(
                 max_row = cur.fetchone()
                 next_cod_gaveta = int((max_row or {}).get("MAX_GAV") or 0) + 1
 
-                for ci in to_insert:
+                values_placeholders = []
+                params_list = []
+                for ci in chunk_cis:
                     info = target_by_cod_item[ci]
                     final_gaveta = format_horus_gaveta_list(info["addresses"], max_len=50)
-                    cur.execute(
-                        """
-                        INSERT INTO ITENS_LOCAL
-                            (COD_EMPRESA, COD_FILIAL, COD_LOCAL, COD_ITEM, COD_GAVETA, NOM_GAVETA, NOM_USU, DAT_ULT_ATL)
-                        VALUES
-                            (%s, %s, %s, %s, %s, %s, %s, GETDATE())
-                        """,
-                        (cod_emp, cod_fil, cod_loc, ci, next_cod_gaveta, final_gaveta, clean_user),
-                    )
+                    values_placeholders.append("(%s, %s, %s, %s, %s, %s, %s, GETDATE())")
+                    params_list.extend([
+                        cod_emp,
+                        cod_fil,
+                        cod_loc,
+                        int(ci),
+                        next_cod_gaveta,
+                        final_gaveta,
+                        clean_user,
+                    ])
                     next_cod_gaveta += 1
-                    inserted_count += 1
                     for isbn_k in info["isbns"]:
                         final_gaveta_by_isbn[isbn_k] = final_gaveta
 
-        conn.commit()
+                cur.execute(
+                    f"""
+                    INSERT INTO ITENS_LOCAL
+                        (COD_EMPRESA, COD_FILIAL, COD_LOCAL, COD_ITEM, COD_GAVETA, NOM_GAVETA, NOM_USU, DAT_ULT_ATL)
+                    VALUES {", ".join(values_placeholders)}
+                    """,
+                    tuple(params_list),
+                )
+                conn.commit()
+                inserted_count += len(chunk_cis)
+                _emit({
+                    "stage": "writing_horus",
+                    "processed": updated_count + inserted_count,
+                    "total": total_to_write,
+                    "updated": updated_count,
+                    "inserted": inserted_count,
+                    "not_found": len(not_found_isbns),
+                })
+
         synced_isbns = list(resolved_cod_by_isbn.keys())
         cod_item_by_isbn = {k: str(v) for k, v in resolved_cod_by_isbn.items()}
         logger.info(
