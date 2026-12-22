@@ -1260,7 +1260,7 @@ export default function InventoryDetailPage() {
             </>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
-              {inventory.status === 'FINALIZADO' && (
+              {(inventory.status === 'FINALIZADO' || inventory.status === 'AUDITANDO') && (
                 <button
                   type="button"
                   onClick={() => {

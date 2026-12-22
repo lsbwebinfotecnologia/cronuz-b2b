@@ -165,6 +165,240 @@ def get_inventory_horus_direct_status(
     return get_horus_direct_status(db, company_id)
 
 
+@router.get("/search-isbn")
+def search_isbn_across_inventories(
+    company_id: int,
+    isbn: str = Query(..., min_length=1),
+    status_filter: str = Query("ALL"),
+    db: Session = Depends(get_db),
+    current_user: user_models.User = Depends(dependencies.get_current_user),
+):
+    """
+    Pesquisa rápida e indexada por ISBN em todos os inventários da empresa
+    filtrados pelo status selecionado (EM_ANDAMENTO, AUDITANDO, FINALIZADO, CANCELADO ou ALL).
+    Retorna em quais inventários o item foi contado, suas prateleiras e quantidades validadas
+    (respeitando 1ª/2ª/3ª contagem e ignorando sessões canceladas).
+    """
+    _assert_inventory_access(current_user, company_id, db)
+
+    raw_q = (isbn or "").strip()
+    clean_q = normalize_isbn(raw_q)
+    if not clean_q and not raw_q:
+        raise HTTPException(status_code=400, detail="Informe um ISBN para pesquisar.")
+
+    clean_status = (status_filter or "ALL").strip().upper()
+    valid_statuses = {
+        "ALL",
+        InventoryStatus.EM_ANDAMENTO.value,
+        InventoryStatus.AUDITANDO.value,
+        InventoryStatus.FINALIZADO.value,
+        InventoryStatus.CANCELADO.value,
+    }
+    if clean_status not in valid_statuses:
+        clean_status = "ALL"
+
+    inv_query = (
+        db.query(Inventory, SellerBranch.nome.label("branch_name"))
+        .outerjoin(SellerBranch, Inventory.branch_id == SellerBranch.id)
+        .filter(Inventory.company_id == company_id)
+    )
+    if clean_status != "ALL":
+        inv_query = inv_query.filter(Inventory.status == clean_status)
+
+    inv_rows = inv_query.order_by(desc(Inventory.created_at)).all()
+    if not inv_rows:
+        return {
+            "query": raw_q,
+            "normalized_isbn": clean_q,
+            "status_filter": clean_status,
+            "searched_inventories_count": 0,
+            "total_inventories_found": 0,
+            "total_shelves": 0,
+            "total_quantity": 0,
+            "item": None,
+            "inventories": [],
+        }
+
+    inv_ids = [inv.id for inv, _ in inv_rows]
+    inv_meta_map: Dict[int, Dict[str, Any]] = {}
+    for inv, branch_name in inv_rows:
+        inv_meta_map[inv.id] = {
+            "inventory_id": inv.id,
+            "code": inv.code,
+            "name": inv.name,
+            "status": inv.status,
+            "branch_name": branch_name,
+            "cod_local_estoque": getattr(inv, "cod_local_estoque", None),
+            "created_at": inv.created_at,
+            "finalized_at": inv.finalized_at,
+        }
+
+    isbn_candidates = list({c for c in (raw_q, clean_q) if c})
+
+    # 1. Busca exata usando o índice composto idx_inv_scan_isbn_inventory (alta performance)
+    exact_sql = text("""
+        SELECT
+            sc.inventory_id,
+            sc.isbn,
+            s.location,
+            SUM(CASE WHEN s.round_number = 1 THEN sc.quantity ELSE 0 END) AS c1,
+            SUM(CASE WHEN s.round_number = 2 THEN sc.quantity ELSE 0 END) AS c2,
+            SUM(CASE WHEN s.round_number >= 3 THEN sc.quantity ELSE 0 END) AS c3,
+            MAX(CASE WHEN s.round_number >= 3 THEN 1 ELSE 0 END) AS has_c3,
+            MAX(sc.scanned_at) AS last_scanned_at,
+            STRING_AGG(DISTINCT COALESCE(NULLIF(TRIM(s.operator_name), ''), 'Operador'), ', ') AS operators
+        FROM inv_inventory_scan sc
+        JOIN inv_inventory_session s ON sc.session_id = s.id
+        WHERE sc.inventory_id = ANY(:inv_ids)
+          AND sc.isbn = ANY(:isbns)
+          AND s.status != 'CANCELADA'
+        GROUP BY sc.inventory_id, sc.isbn, s.location
+    """)
+    scan_rows = db.execute(exact_sql, {"inv_ids": inv_ids, "isbns": isbn_candidates}).fetchall()
+
+    # 2. Fallback controlado por trecho do ISBN (se busca exata não encontrou e termo >= 5 chars)
+    if not scan_rows and len(clean_q) >= 5:
+        partial_sql = text("""
+            SELECT
+                sc.inventory_id,
+                sc.isbn,
+                s.location,
+                SUM(CASE WHEN s.round_number = 1 THEN sc.quantity ELSE 0 END) AS c1,
+                SUM(CASE WHEN s.round_number = 2 THEN sc.quantity ELSE 0 END) AS c2,
+                SUM(CASE WHEN s.round_number >= 3 THEN sc.quantity ELSE 0 END) AS c3,
+                MAX(CASE WHEN s.round_number >= 3 THEN 1 ELSE 0 END) AS has_c3,
+                MAX(sc.scanned_at) AS last_scanned_at,
+                STRING_AGG(DISTINCT COALESCE(NULLIF(TRIM(s.operator_name), ''), 'Operador'), ', ') AS operators
+            FROM inv_inventory_scan sc
+            JOIN inv_inventory_session s ON sc.session_id = s.id
+            WHERE sc.inventory_id = ANY(:inv_ids)
+              AND sc.isbn ILIKE :pattern
+              AND s.status != 'CANCELADA'
+            GROUP BY sc.inventory_id, sc.isbn, s.location
+            LIMIT 200
+        """)
+        scan_rows = db.execute(
+            partial_sql, {"inv_ids": inv_ids, "pattern": f"%{clean_q}%"}
+        ).fetchall()
+
+    # Agrupa por inventário respeitando contagem validada (3ª > 2ª > 1ª)
+    grouped_by_inv: Dict[int, List[Dict[str, Any]]] = {}
+    matched_isbns = set()
+    matched_inv_ids = set()
+
+    for r in scan_rows:
+        inv_id_r = int(r[0])
+        isbn_r = str(r[1])
+        loc_r = str(r[2])
+        c1, c2, c3, has_c3 = int(r[3] or 0), int(r[4] or 0), int(r[5] or 0), int(r[6] or 0)
+        last_scanned = r[7]
+        operators = r[8]
+
+        val_qty = c3 if (c3 > 0 or has_c3 == 1) else (c2 if c2 > 0 else c1)
+        if val_qty <= 0:
+            continue
+
+        has_div = (c2 > 0 and c1 != c2 and has_c3 == 0)
+        matched_isbns.add(isbn_r)
+        matched_inv_ids.add(inv_id_r)
+
+        grouped_by_inv.setdefault(inv_id_r, []).append({
+            "isbn": isbn_r,
+            "location": loc_r,
+            "quantity": val_qty,
+            "count_1": c1,
+            "count_2": c2,
+            "count_3": c3,
+            "has_divergence": has_div,
+            "operators": operators,
+            "last_scanned_at": last_scanned.isoformat() if last_scanned else None,
+        })
+
+    # Busca metadados (título, editora, categoria) na base de itens (indexado)
+    item_meta = None
+    item_meta_by_isbn: Dict[str, Dict[str, Any]] = {}
+    lookup_inv_ids = list(matched_inv_ids) if matched_inv_ids else inv_ids
+    lookup_isbns = list(matched_isbns) if matched_isbns else isbn_candidates
+
+    meta_rows = (
+        db.query(
+            InventoryItem.isbn,
+            InventoryItem.title,
+            InventoryItem.publisher,
+            InventoryItem.category,
+        )
+        .filter(
+            InventoryItem.inventory_id.in_(lookup_inv_ids),
+            InventoryItem.isbn.in_(lookup_isbns),
+        )
+        .limit(50)
+        .all()
+    )
+    for m_isbn, m_title, m_pub, m_cat in meta_rows:
+        if m_isbn not in item_meta_by_isbn and m_title:
+            item_meta_by_isbn[m_isbn] = {
+                "isbn": m_isbn,
+                "title": m_title,
+                "publisher": m_pub,
+                "category": m_cat,
+            }
+    if item_meta_by_isbn:
+        first_key = next(iter(item_meta_by_isbn))
+        item_meta = item_meta_by_isbn[first_key]
+    elif matched_isbns:
+        first_isbn = sorted(matched_isbns)[0]
+        item_meta = {"isbn": first_isbn, "title": f"Item {first_isbn}", "publisher": None, "category": None}
+
+    inventories_out: List[Dict[str, Any]] = []
+    grand_total_qty = 0
+    grand_total_shelves = 0
+
+    # Preserva ordenação por data de abertura (mais recente primeiro)
+    for inv, _ in inv_rows:
+        shelves = grouped_by_inv.get(inv.id)
+        if not shelves:
+            continue
+        shelves.sort(key=lambda x: (-x["quantity"], x["location"]))
+        inv_qty = sum(s["quantity"] for s in shelves)
+        grand_total_qty += inv_qty
+        grand_total_shelves += len(shelves)
+
+        meta = inv_meta_map[inv.id]
+        inventories_out.append({
+            "inventory_id": meta["inventory_id"],
+            "code": meta["code"],
+            "name": meta["name"],
+            "status": meta["status"],
+            "branch_name": meta["branch_name"],
+            "cod_local_estoque": meta["cod_local_estoque"],
+            "created_at": meta["created_at"].isoformat() if meta["created_at"] else None,
+            "finalized_at": meta["finalized_at"].isoformat() if meta["finalized_at"] else None,
+            "total_quantity": inv_qty,
+            "shelves_count": len(shelves),
+            "has_divergence": any(s["has_divergence"] for s in shelves),
+            "shelves": [
+                {
+                    **s,
+                    "title": (item_meta_by_isbn.get(s["isbn"]) or {}).get("title"),
+                }
+                for s in shelves
+            ],
+        })
+
+    return {
+        "query": raw_q,
+        "normalized_isbn": clean_q,
+        "status_filter": clean_status,
+        "searched_inventories_count": len(inv_rows),
+        "total_inventories_found": len(inventories_out),
+        "total_shelves": grand_total_shelves,
+        "total_quantity": grand_total_qty,
+        "matched_isbns": sorted(matched_isbns),
+        "item": item_meta,
+        "inventories": inventories_out,
+    }
+
+
 @router.post("", response_model=inv_schemas.InventoryResponse)
 def create_inventory(
     company_id: int,
@@ -823,12 +1057,12 @@ def sync_inventory_shelves_to_addresses_and_horus(
     if not inv:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventário não encontrado.")
 
-    if inv.status != InventoryStatus.FINALIZADO.value:
+    if inv.status not in (InventoryStatus.FINALIZADO.value, InventoryStatus.AUDITANDO.value):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                f"Para atualizar o Endereçamento e subir as gavetas ao Horus, finalize primeiro o inventário "
-                f"(Status atual: '{inv.status}')."
+                f"Para atualizar o Endereçamento e subir as gavetas ao Horus, o inventário precisa estar em "
+                f"Auditando ou Finalizado (Status atual: '{inv.status}')."
             ),
         )
 

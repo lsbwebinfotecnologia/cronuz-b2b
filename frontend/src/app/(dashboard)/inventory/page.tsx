@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
 import {
@@ -16,6 +16,10 @@ import {
   Building2,
   Ban,
   ShieldCheck,
+  MapPin,
+  X,
+  ArrowUpRight,
+  AlertTriangle,
 } from 'lucide-react';
 import { getToken, getUser } from '@/lib/auth';
 import { toast } from 'sonner';
@@ -40,14 +44,139 @@ interface InventoryItem {
   finalized_at?: string;
 }
 
+interface IsbnShelfMatch {
+  isbn: string;
+  location: string;
+  quantity: number;
+  count_1: number;
+  count_2: number;
+  count_3: number;
+  has_divergence: boolean;
+  operators?: string | null;
+  last_scanned_at?: string | null;
+  title?: string | null;
+}
+
+interface IsbnInventoryMatch {
+  inventory_id: number;
+  code: string;
+  name: string;
+  status: InventoryStatusType;
+  branch_name?: string | null;
+  cod_local_estoque?: string | null;
+  created_at?: string | null;
+  finalized_at?: string | null;
+  total_quantity: number;
+  shelves_count: number;
+  has_divergence: boolean;
+  shelves: IsbnShelfMatch[];
+}
+
+interface IsbnSearchResponse {
+  query: string;
+  normalized_isbn: string;
+  status_filter: string;
+  searched_inventories_count: number;
+  total_inventories_found: number;
+  total_shelves: number;
+  total_quantity: number;
+  matched_isbns?: string[];
+  item?: {
+    isbn: string;
+    title: string;
+    publisher?: string | null;
+    category?: string | null;
+  } | null;
+  inventories: IsbnInventoryMatch[];
+}
+
 export default function InventoryListPage() {
   const [inventories, setInventories] = useState<InventoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   // Padrão: exibe somente os inventários em andamento
   const [statusFilter, setStatusFilter] = useState<StatusFilterType>('EM_ANDAMENTO');
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Pesquisa rápida de ISBN nos inventários do status filtrado
+  const [isbnInput, setIsbnInput] = useState('');
+  const [activeIsbnQuery, setActiveIsbnQuery] = useState('');
+  const [searchingIsbn, setSearchingIsbn] = useState(false);
+  const [isbnResult, setIsbnResult] = useState<IsbnSearchResponse | null>(null);
+
   const user = getUser();
   const companyId = user?.company_id;
+
+  const runIsbnSearch = useCallback(
+    async (isbnTerm: string, targetStatus: StatusFilterType) => {
+      const cleanTerm = isbnTerm.trim();
+      if (!companyId || !cleanTerm) return;
+      setSearchingIsbn(true);
+      try {
+        const token = getToken();
+        const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+        const params = new URLSearchParams({
+          isbn: cleanTerm,
+          status_filter: targetStatus,
+        });
+        const res = await fetch(
+          `${baseUrl}/companies/${companyId}/inventory/search-isbn?${params.toString()}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || 'Erro ao pesquisar ISBN nos inventários.');
+        }
+        const data: IsbnSearchResponse = await res.json();
+        setIsbnResult(data);
+        setActiveIsbnQuery(cleanTerm);
+      } catch (err: any) {
+        toast.error(err.message || 'Falha ao consultar ISBN.');
+      } finally {
+        setSearchingIsbn(false);
+      }
+    },
+    [companyId]
+  );
+
+  // Atualiza automaticamente a pesquisa de ISBN quando o usuário troca a aba de status
+  useEffect(() => {
+    if (activeIsbnQuery) {
+      runIsbnSearch(activeIsbnQuery, statusFilter);
+    }
+  }, [statusFilter, activeIsbnQuery, runIsbnSearch]);
+
+  function handleIsbnSearchSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const clean = isbnInput.trim();
+    if (!clean) {
+      toast.info('Digite ou bipe um ISBN para pesquisar.');
+      return;
+    }
+    runIsbnSearch(clean, statusFilter);
+  }
+
+  function handleClearIsbnSearch() {
+    setIsbnInput('');
+    setActiveIsbnQuery('');
+    setIsbnResult(null);
+  }
+
+  const statusFilterLabel = useMemo(() => {
+    switch (statusFilter) {
+      case 'EM_ANDAMENTO':
+        return 'Em Andamento';
+      case 'FINALIZADO':
+        return 'Finalizados';
+      case 'AUDITANDO':
+        return 'Auditando';
+      case 'CANCELADO':
+        return 'Cancelados';
+      default:
+        return 'Todos';
+    }
+  }, [statusFilter]);
 
   useEffect(() => {
     async function fetchInventories() {
@@ -297,6 +426,210 @@ export default function InventoryListPage() {
             className="w-full pl-9 pr-3 py-2 text-[13px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-500"
           />
         </div>
+      </div>
+
+      {/* Pesquisa Rápida por ISBN nos Inventários Filtrados */}
+      <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        <form
+          onSubmit={handleIsbnSearchSubmit}
+          className="p-3 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 bg-indigo-50/40 dark:bg-indigo-950/20"
+        >
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="p-2 rounded-xl bg-indigo-600/10 text-indigo-600 dark:text-indigo-400">
+              <ScanBarcode className="h-4 w-4" />
+            </div>
+            <div className="leading-tight">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                Rastrear ISBN
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Em: <strong className="text-indigo-600 dark:text-indigo-400">{statusFilterLabel}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative flex-1">
+            <input
+              type="text"
+              value={isbnInput}
+              onChange={(e) => setIsbnInput(e.target.value)}
+              placeholder="Digite ou bipe o ISBN para ver em quais inventários, prateleiras e quantidades foi contado..."
+              className="w-full pl-3.5 pr-9 py-2.5 text-[13px] font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            {(isbnInput || isbnResult) && (
+              <button
+                type="button"
+                onClick={handleClearIsbnSearch}
+                title="Limpar pesquisa de ISBN"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={searchingIsbn || !isbnInput.trim()}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[13px] font-semibold shadow-xs transition-colors shrink-0"
+          >
+            {searchingIsbn ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Search className="h-4 w-4" />
+            )}
+            <span>{searchingIsbn ? 'Buscando...' : 'Pesquisar ISBN'}</span>
+          </button>
+        </form>
+
+        {/* Resultados da Pesquisa de ISBN */}
+        {isbnResult && (
+          <div className="p-4 border-t border-indigo-100 dark:border-slate-800 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
+                    ISBN: {isbnResult.item?.isbn || isbnResult.normalized_isbn}
+                  </span>
+                  <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">
+                    Filtro: {statusFilterLabel} ({isbnResult.searched_inventories_count} inventário{isbnResult.searched_inventories_count === 1 ? '' : 's'})
+                  </span>
+                </div>
+                {isbnResult.item?.title && (
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white mt-1.5">
+                    {isbnResult.item.title}
+                  </h3>
+                )}
+                {isbnResult.item?.publisher && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {isbnResult.item.publisher}
+                    {isbnResult.item.category ? ` · ${isbnResult.item.category}` : ''}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 sm:gap-3 flex-wrap shrink-0">
+                <div className="px-3.5 py-2 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200/70 dark:border-teal-800 text-center">
+                  <div className="text-xs font-semibold text-teal-700 dark:text-teal-300">Total Contado</div>
+                  <div className="text-base font-bold text-teal-900 dark:text-teal-100">
+                    {isbnResult.total_quantity.toLocaleString('pt-BR')} un.
+                  </div>
+                </div>
+                <div className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center">
+                  <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Inventários</div>
+                  <div className="text-base font-bold text-slate-900 dark:text-white">
+                    {isbnResult.total_inventories_found}
+                  </div>
+                </div>
+                <div className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center">
+                  <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Prateleiras</div>
+                  <div className="text-base font-bold text-slate-900 dark:text-white">
+                    {isbnResult.total_shelves}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {isbnResult.inventories.length === 0 ? (
+              <div className="py-5 px-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-dashed border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-[13px] text-slate-600 dark:text-slate-300">
+                  Nenhuma contagem encontrada para o ISBN{' '}
+                  <strong className="font-mono text-slate-900 dark:text-white">
+                    {isbnResult.normalized_isbn || isbnResult.query}
+                  </strong>{' '}
+                  nos inventários com status <strong>{statusFilterLabel}</strong>.
+                </div>
+                {statusFilter !== 'ALL' && (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('ALL')}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 text-xs font-bold whitespace-nowrap transition-colors"
+                  >
+                    Pesquisar em Todos os Inventários
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {isbnResult.inventories.map((invMatch) => {
+                  const stMeta = getStatusMeta(invMatch.status);
+                  return (
+                    <div
+                      key={invMatch.inventory_id}
+                      className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 space-y-2.5"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-mono font-bold text-teal-700 dark:text-teal-400 bg-teal-500/10 px-2 py-0.5 rounded-md">
+                            {invMatch.code}
+                          </span>
+                          <span className="text-sm font-bold text-slate-900 dark:text-white">
+                            {invMatch.name}
+                          </span>
+                          {invMatch.branch_name && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded-md">
+                              <Building2 className="h-3 w-3" />
+                              {invMatch.branch_name}
+                              {invMatch.cod_local_estoque ? ` · L${invMatch.cod_local_estoque}` : ''}
+                            </span>
+                          )}
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold ${stMeta.className}`}
+                          >
+                            {stMeta.label}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="text-sm font-bold text-teal-700 dark:text-teal-400">
+                            {invMatch.total_quantity.toLocaleString('pt-BR')} un.
+                          </span>
+                          <Link
+                            href={`/inventory/${invMatch.inventory_id}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 text-xs font-semibold text-indigo-600 dark:text-indigo-400 transition-colors"
+                          >
+                            <span>Abrir</span>
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          </Link>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {invMatch.shelves.map((sh, sIdx) => (
+                          <div
+                            key={`${invMatch.inventory_id}-${sh.isbn}-${sh.location}-${sIdx}`}
+                            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-[13px] ${
+                              sh.has_divergence
+                                ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <MapPin className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                            <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
+                              {sh.location}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-teal-500/10 text-teal-700 dark:text-teal-300 font-bold text-xs">
+                              {sh.quantity.toLocaleString('pt-BR')} un.
+                            </span>
+                            {sh.has_divergence && (
+                              <span
+                                title={`Divergência entre contagens (1ª: ${sh.count_1}, 2ª: ${sh.count_2})`}
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 dark:text-amber-400"
+                              >
+                                <AlertTriangle className="h-3.5 w-3.5" />
+                                Div.
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Lista de Inventários */}
