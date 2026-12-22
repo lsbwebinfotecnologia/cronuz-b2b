@@ -9,11 +9,12 @@ import {
   Sparkles, RefreshCw, Lock, Clock, ArrowUpDown,
   Search, ArrowUp, ArrowDown, SlidersHorizontal, FileSpreadsheet,
   Send, Check, X, ExternalLink, RotateCcw, XCircle, FileText, Download,
-  ShieldCheck, Eye, EyeOff
+  ShieldCheck, Eye, EyeOff, CloudDownload, Truck, Landmark
 } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
+import { CurrencyInput } from '@/components/CurrencyInput';
 
 // ─── Helpers & Constantes ───────────────────────────────────────────────────
 
@@ -143,10 +144,52 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const [cancelBookinfoReason, setCancelBookinfoReason] = useState('');
   const [cancelBookinfoError, setCancelBookinfoError] = useState<string | null>(null);
 
+  // Modal: Condições Comerciais Padrão no Horus Direct (UCadCliPoliticaDesc)
+  const [showHorusPolicyModal, setShowHorusPolicyModal] = useState(false);
+  const [loadingHorusPolicy, setLoadingHorusPolicy] = useState(false);
+  const [savingHorusPolicy, setSavingHorusPolicy] = useState(false);
+  const [horusPolicyError, setHorusPolicyError] = useState<string | null>(null);
+  const [horusPolicyMeta, setHorusPolicyMeta] = useState<{ found: boolean; cod_cli?: number; nom_cli?: string } | null>(null);
+  const [horusPolicyOptions, setHorusPolicyOptions] = useState<{
+    formas_pagto: { cod_forma: number; nom_forma: string }[];
+    transportadoras: { cod_transp: number; nom_transp: string }[];
+    condicoes_prazo: { code: string; label: string }[];
+    tipos_frete: { code: string; label: string }[];
+  }>({
+    formas_pagto: [],
+    transportadoras: [],
+    condicoes_prazo: [
+      { code: 'DD', label: 'DD — Dias Diretos' },
+      { code: 'DF', label: 'DF — Dias Fora' },
+      { code: 'FS', label: 'FS — Fora a Semana' },
+      { code: 'FD', label: 'FD — Fora a Dezena' },
+      { code: 'FQ', label: 'FQ — Fora a Quinzena' },
+      { code: 'FM', label: 'FM — Fora o Mês' },
+    ],
+    tipos_frete: [
+      { code: 'E', label: 'Emitente' },
+      { code: 'D', label: 'Destinatário' },
+      { code: '', label: 'Informar Manualmente' },
+    ],
+  });
+  const [horusPolicyForm, setHorusPolicyForm] = useState({
+    vlr_desc_cli: 0,
+    cod_forma: '' as string,
+    prazo_vencimentos: '',
+    condicao_pagamento: 'DD',
+    desc_banco: '',
+    desc_agencia: '',
+    desc_contac: '',
+    cod_transp: '' as string,
+    tipo_frete: '',
+  });
+  const [transpSearch, setTranspSearch] = useState('');
+
   // Estados de loading por ação
   const [isAnalysing,         setIsAnalysing]         = useState(false);
   const [isAnalysingPost,     setIsAnalysingPost]     = useState(false);
   const [isAcknowledging,     setIsAcknowledging]     = useState(false);
+  const [isSyncingCustomer,   setIsSyncingCustomer]   = useState(false);
   const [isSubmitting,        setIsSubmitting]        = useState(false);
   const [isSendingHorus,      setIsSendingHorus]      = useState(false);
   const [isCancellingBookinfo, setIsCancellingBookinfo] = useState(false);
@@ -249,6 +292,128 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     }
   };
 
+  // ── Vincular / Sincronizar Cliente do ERP Hórus ──────────────────────────
+  const syncCustomerFromErp = async () => {
+    const rawCnpj = String(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador || '').replace(/\D/g, '');
+    if (!rawCnpj) {
+      toast.error('CNPJ do cliente não encontrado neste pedido.');
+      return;
+    }
+    setIsSyncingCustomer(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/customers/sync`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          cnpj: rawCnpj,
+          fallback_name: orderData?.bookinfo_api?.nomeComprador || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || data.message || 'Erro ao vincular cliente no ERP Hórus.');
+      toast.success(data.message || 'Cliente vinculado ao ERP Hórus com sucesso!');
+      await fetchOrderDetails(true);
+    } catch (err: any) {
+      toast.error(err.message || 'Falha ao vincular cliente com o Hórus.');
+    } finally {
+      setIsSyncingCustomer(false);
+    }
+  };
+
+  // ── Abrir Modal: Condições Comerciais Padrão no Horus Direct ─────────────
+  const handleOpenHorusPolicyModal = async () => {
+    const rawCnpj = String(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador || '').replace(/\D/g, '');
+    if (!rawCnpj) {
+      toast.error('CNPJ do cliente não disponível neste pedido.');
+      return;
+    }
+    setShowHorusPolicyModal(true);
+    setLoadingHorusPolicy(true);
+    setHorusPolicyError(null);
+    setTranspSearch('');
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/customers/${rawCnpj}/horus-policy`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Falha ao consultar condições no Horus Direct.');
+
+      if (data.options) {
+        setHorusPolicyOptions(data.options);
+      }
+      if (data.found && data.policy) {
+        const p = data.policy;
+        setHorusPolicyMeta({ found: true, cod_cli: p.cod_cli, nom_cli: p.nom_cli });
+        setHorusPolicyForm({
+          vlr_desc_cli: Number(p.vlr_desc_cli ?? 0),
+          cod_forma: p.cod_forma != null ? String(p.cod_forma) : '',
+          prazo_vencimentos: p.prazo_vencimentos || '',
+          condicao_pagamento: p.condicao_pagamento || 'DD',
+          desc_banco: p.desc_banco || '',
+          desc_agencia: p.desc_agencia || '',
+          desc_contac: p.desc_contac || '',
+          cod_transp: p.cod_transp != null ? String(p.cod_transp) : '',
+          tipo_frete: p.tipo_frete || '',
+        });
+      } else {
+        setHorusPolicyMeta({ found: false });
+        setHorusPolicyError(data.message || 'Cliente não encontrado na tabela CLIENTES do Horus Direct.');
+      }
+    } catch (err: any) {
+      setHorusPolicyMeta({ found: false });
+      setHorusPolicyError(err?.message || 'Erro de comunicação com o Horus Direct.');
+    } finally {
+      setLoadingHorusPolicy(false);
+    }
+  };
+
+  const saveHorusPolicy = async () => {
+    const rawCnpj = String(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador || '').replace(/\D/g, '');
+    if (!rawCnpj) return;
+    setSavingHorusPolicy(true);
+    setHorusPolicyError(null);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/customers/${rawCnpj}/horus-policy`, {
+        method: 'PUT',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          vlr_desc_cli: Number(horusPolicyForm.vlr_desc_cli || 0),
+          cod_forma: horusPolicyForm.cod_forma ? Number(horusPolicyForm.cod_forma) : null,
+          prazo_vencimentos: horusPolicyForm.prazo_vencimentos.trim() || null,
+          condicao_pagamento: horusPolicyForm.condicao_pagamento.trim() || null,
+          desc_banco: horusPolicyForm.desc_banco.trim() || null,
+          desc_agencia: horusPolicyForm.desc_agencia.trim() || null,
+          desc_contac: horusPolicyForm.desc_contac.trim() || null,
+          cod_transp: horusPolicyForm.cod_transp ? Number(horusPolicyForm.cod_transp) : null,
+          tipo_frete: horusPolicyForm.tipo_frete || '',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Falha ao salvar condições no Horus Direct.');
+      toast.success(
+        data.message || 'Condições padrão atualizadas no Horus Direct! Se alterou o desconto, clique em Reavaliar Itens.',
+        { duration: 7000 }
+      );
+      setShowHorusPolicyModal(false);
+      await fetchOrderDetails(true);
+    } catch (err: any) {
+      const msg = err?.message || 'Erro ao gravar no Horus Direct.';
+      setHorusPolicyError(msg);
+      toast.error(msg);
+    } finally {
+      setSavingHorusPolicy(false);
+    }
+  };
+
   // ── Receber Pedido ────────────────────────────────────────────────────────
   const acknowledgeOrder = async () => {
     setIsAcknowledging(true);
@@ -258,8 +423,9 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       });
-      if (!res.ok) throw new Error('Não foi possível registrar o recebimento');
-      toast.success('Pedido marcado como Recebido!');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível registrar o recebimento');
+      toast.success(data.message || 'Pedido marcado como Recebido!');
       await fetchOrderDetails(true);
     } catch (err: any) {
       toast.error(err.message);
@@ -697,6 +863,10 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const canCancelOnBookinfo   = !isCancelledOnBookinfo && !isOrderFullyConcluded && !['FATURADO', 'FINALIZADO', 'ENTREGUE'].includes(orderStatus);
   const horusSendAudit        = orderInternal.horus_send_audit || null;
   const hasAnalysedItems      = analysedItems.length > 0;
+  const customerCnpjRaw       = String(customer.document || order.cnpjComprador || '').replace(/\D/g, '');
+  const isCustomerLinked      = Boolean(customer.id);
+  const needsAcknowledge      = !isCancelledOnBookinfo && ['NOVO', 'AGUARDANDO_PROCESSAMENTO'].includes(orderStatus);
+  const hasHorusDirect        = Boolean(orderSettings.horus_sql_enabled);
 
   // No fluxo de pré-conferência, se o usuário revalidou os itens e ainda não enviou ao Hórus,
   // permitimos reprocessar na Bookinfo com as novas quantidades/situações!
@@ -719,6 +889,12 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     workflowStepDescription = horusPedidoVenda
       ? `Este pedido foi marcado como RECUSADO na Bookinfo e cancelado no Cronuz. Atenção: há o pedido #${horusPedidoVenda} integrado no Hórus ERP — verifique no Hórus caso ainda esteja em aberto.`
       : 'Este pedido foi cancelado/recusado na plataforma Bookinfo e encerrado no Cronuz.';
+  } else if (!isCustomerLinked && customerCnpjRaw) {
+    workflowStepTitle = 'Etapa Inicial: Vincular Cliente ao ERP Hórus';
+    workflowStepDescription = `O CNPJ ${customerCnpjRaw} ainda não está vinculado no Cronuz B2B. Clique em "Vincular Cliente ERP" para importar o cadastro do Hórus e liberar o recebimento e a análise dos itens.`;
+  } else if (needsAcknowledge && !hasAnalysedItems) {
+    workflowStepTitle = 'Etapa 1: Receber Pedido na Bookinfo & Analisar Itens';
+    workflowStepDescription = 'Confirme o recebimento do pedido na Bookinfo (muda para RECEBIDO e espelha no Cronuz) e em seguida clique em "Analisar Itens do Pedido" para consultar estoque e política comercial no Hórus.';
   } else if (isCompletedOnBookinfo) {
     if (!horusPedidoVenda) {
       canSendHorus = true;
@@ -913,16 +1089,16 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
             )}
           </button>
 
-          {/* Botão Marcar como Recebido (se pendente) */}
-          {order.status === 'NOVO' && !isCancelledOnBookinfo && (
+          {/* Botão Condições Padrão Horus (exclusivo para clientes com Horus Direct ativo) */}
+          {hasHorusDirect && customerCnpjRaw.length >= 11 && (
             <button
               type="button"
-              onClick={acknowledgeOrder}
-              disabled={isAcknowledging}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition shadow-sm disabled:opacity-50 cursor-pointer"
+              onClick={handleOpenHorusPolicyModal}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800 text-xs font-bold transition shadow-sm cursor-pointer"
+              title="Visualizar e alterar a Política de Desconto e Condições de Pagamento deste cliente diretamente no Horus Direct"
             >
-              <Check className="w-4 h-4" />
-              <span>{isAcknowledging ? 'Confirmando...' : 'Confirmar Recebimento'}</span>
+              <SlidersHorizontal className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>Condições Horus</span>
             </button>
           )}
 
@@ -964,6 +1140,19 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
             <p className="font-mono text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               CNPJ: {customer.document || order.cnpjComprador || '—'}
             </p>
+            <div className="mt-2">
+              {isCustomerLinked ? (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                  Cliente Vinculado (Hórus)
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-xs font-semibold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
+                  Pendente de Vínculo ERP
+                </span>
+              )}
+            </div>
           </div>
           <div className="mt-3 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs text-slate-500">
             <span>Fornecedor:</span>
@@ -1046,22 +1235,6 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                     {horusSendAudit.note || 'Autorizado por Supervisor Comercial fora da regra padrão do Hórus.'}
                   </p>
                 </div>
-              </div>
-            )}
-
-            {/* BOTÃO REAVALIAR ITENS (Pré-Conferência sem Pedido ERP) */}
-            {!isCancelledOnBookinfo && !isPostConference && !horusPedidoVenda && (
-              <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={analyseItems}
-                  disabled={isAnalysing}
-                  className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-xs font-bold transition shadow-xs active:scale-95 disabled:opacity-50 cursor-pointer"
-                  title="Reconsultar estoque atualizado no Hórus e reavaliar itens do pedido"
-                >
-                  <RotateCcw className={`w-3.5 h-3.5 ${isAnalysing ? 'animate-spin' : ''}`} />
-                  <span>{isAnalysing ? 'Consultando Hórus...' : 'Reavaliar Itens'}</span>
-                </button>
               </div>
             )}
           </div>
@@ -1166,23 +1339,61 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           </div>
         </div>
 
-        {/* Botões Operacionais (Mobile First) */}
+        {/* Botões Operacionais (Mobile First — Centralizados sem duplicação) */}
         {!isCancelledOnBookinfo && (
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+
+          {/* BOTÃO 0A: VINCULAR CLIENTE ERP (se CNPJ ainda não estiver vinculado no Cronuz) */}
+          {!isCustomerLinked && customerCnpjRaw && (
+            <button
+              type="button"
+              onClick={syncCustomerFromErp}
+              disabled={isSyncingCustomer}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-[13px] font-bold transition shadow-md disabled:opacity-50 cursor-pointer"
+              title="Importar e vincular este cliente a partir do cadastro no ERP Hórus"
+            >
+              <CloudDownload className={`w-4 h-4 ${isSyncingCustomer ? 'animate-pulse' : ''}`} />
+              <span>{isSyncingCustomer ? 'Vinculando ERP...' : 'Vincular Cliente ERP'}</span>
+            </button>
+          )}
+
+          {/* BOTÃO 0B: RECEBER PEDIDO NA BOOKINFO (NOVO ou AGUARDANDO_PROCESSAMENTO) */}
+          {needsAcknowledge && (
+            <button
+              type="button"
+              onClick={acknowledgeOrder}
+              disabled={isAcknowledging || !isCustomerLinked}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-bold transition shadow-sm ${
+                isCustomerLinked
+                  ? 'bg-sky-600 hover:bg-sky-700 active:scale-95 text-white cursor-pointer'
+                  : 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed border border-slate-300/40 dark:border-slate-700/40'
+              }`}
+              title={
+                !isCustomerLinked
+                  ? 'Vincule o cliente no ERP primeiro para receber o pedido.'
+                  : 'Marcar pedido como RECEBIDO na Bookinfo e espelhar no Cronuz'
+              }
+            >
+              <Check className="w-4 h-4" />
+              <span>{isAcknowledging ? 'Recebendo...' : 'Receber Pedido'}</span>
+            </button>
+          )}
 
           {/* BOTÃO 1: ANALISAR ITENS (1ª vez) OU REAVALIAR ITENS (se já analisado) */}
           {(!isCompletedOnBookinfo || (!isPostConference && !horusPedidoVenda)) && (
             <button
               type="button"
               onClick={analyseItems}
-              disabled={isAnalysing || (isPostConference && !!horusPedidoVenda)}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition shadow-sm active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              disabled={isAnalysing || !isCustomerLinked || (isPostConference && !!horusPedidoVenda)}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-bold transition shadow-sm active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 !hasAnalysedItems
                   ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
                   : 'bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800'
               }`}
               title={
-                isPostConference && !!horusPedidoVenda
+                !isCustomerLinked
+                  ? 'Vincule o cliente ao ERP Hórus antes de analisar os itens.'
+                  : isPostConference && !!horusPedidoVenda
                   ? 'O pedido já está no Hórus. Use o botão "Confrontar Conferência Hórus".'
                   : hasAnalysedItems
                   ? 'Reconsultar estoque atualizado no Hórus e reavaliar itens'
@@ -2328,6 +2539,281 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                       : 'Confirmar e Enviar ao Hórus'}
                   </span>
                 </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal: Condições Comerciais Padrão no Horus Direct (UCadCliPoliticaDesc) */}
+      {showHorusPolicyModal && (() => {
+        const filteredTransp = horusPolicyOptions.transportadoras.filter((t) => {
+          const q = transpSearch.trim().toLowerCase();
+          if (!q) return true;
+          return (
+            t.nom_transp.toLowerCase().includes(q) ||
+            String(t.cod_transp).includes(q)
+          );
+        });
+        const condicaoCodes = horusPolicyOptions.condicoes_prazo.map((c) => c.code);
+        const condicaoOptions =
+          horusPolicyForm.condicao_pagamento && !condicaoCodes.includes(horusPolicyForm.condicao_pagamento)
+            ? [
+                { code: horusPolicyForm.condicao_pagamento, label: `${horusPolicyForm.condicao_pagamento} (Atual no Horus)` },
+                ...horusPolicyOptions.condicoes_prazo,
+              ]
+            : horusPolicyOptions.condicoes_prazo;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-emerald-50/70 dark:bg-emerald-950/25">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300">
+                    <SlidersHorizontal className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      Política de Desconto & Condições de Pagamento (Horus Direct)
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      {horusPolicyMeta?.found
+                        ? `Cód. Horus #${horusPolicyMeta.cod_cli} • ${horusPolicyMeta.nom_cli}`
+                        : `CNPJ: ${customerCnpjRaw}`}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingHorusPolicy}
+                  onClick={() => setShowHorusPolicyModal(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto space-y-5 flex-1">
+                {loadingHorusPolicy ? (
+                  <div className="py-12 flex flex-col items-center justify-center gap-3 text-slate-500">
+                    <RefreshCw className="w-6 h-6 animate-spin text-emerald-600" />
+                    <span className="text-[13px] font-medium">Consultando cadastro do cliente no Horus Direct...</span>
+                  </div>
+                ) : !horusPolicyMeta?.found ? (
+                  <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 flex items-start gap-2.5 text-[13px] text-amber-900 dark:text-amber-200">
+                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <span>{horusPolicyError || 'Cliente não localizado na tabela CLIENTES do Horus Direct.'}</span>
+                  </div>
+                ) : (
+                  <>
+                    {/* Bloco 1: Desconto, Forma de Pagamento e Prazo */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                      <div className="sm:col-span-3">
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Desconto Autorizado
+                        </label>
+                        <CurrencyInput
+                          value={horusPolicyForm.vlr_desc_cli}
+                          onChangeValue={(val) => setHorusPolicyForm((prev) => ({ ...prev, vlr_desc_cli: val }))}
+                          suffixStr="%"
+                          max={100}
+                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-5">
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Forma de Pagamento
+                        </label>
+                        <select
+                          value={horusPolicyForm.cod_forma}
+                          onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, cod_forma: e.target.value }))}
+                          className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                        >
+                          <option value="">— Não definida —</option>
+                          {horusPolicyOptions.formas_pagto.map((f) => (
+                            <option key={f.cod_forma} value={String(f.cod_forma)}>
+                              {f.nom_forma} (#{f.cod_forma})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                          Prazo Autorizado (Ex.: 30/60/90)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            maxLength={100}
+                            value={horusPolicyForm.prazo_vencimentos}
+                            onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, prazo_vencimentos: e.target.value }))}
+                            placeholder="60"
+                            className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                          <select
+                            value={horusPolicyForm.condicao_pagamento}
+                            onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, condicao_pagamento: e.target.value }))}
+                            title="Tipo de contagem do prazo"
+                            className="w-24 shrink-0 px-2 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                          >
+                            <option value="">—</option>
+                            {condicaoOptions.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {c.code}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Bloco 2: Informações Bancárias */}
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-4 space-y-3">
+                      <p className="text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <Landmark className="w-3.5 h-3.5 text-slate-500" />
+                        Informações Bancárias
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Banco</label>
+                          <input
+                            type="text"
+                            maxLength={50}
+                            value={horusPolicyForm.desc_banco}
+                            onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, desc_banco: e.target.value }))}
+                            placeholder="Ex.: Itaú / Bradesco"
+                            className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Agência</label>
+                          <input
+                            type="text"
+                            maxLength={50}
+                            value={horusPolicyForm.desc_agencia}
+                            onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, desc_agencia: e.target.value }))}
+                            placeholder="Agência"
+                            className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Conta Nro.</label>
+                          <input
+                            type="text"
+                            maxLength={50}
+                            value={horusPolicyForm.desc_contac}
+                            onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, desc_contac: e.target.value }))}
+                            placeholder="Conta"
+                            className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Bloco 3: Transportadora de Preferência e Frete Padrão */}
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-4 space-y-3.5">
+                      <p className="text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <Truck className="w-3.5 h-3.5 text-slate-500" />
+                        Logística & Frete Padrão
+                      </p>
+
+                      <div className="space-y-2">
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
+                          Transportadora de Preferência
+                        </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <div className="sm:col-span-5 relative">
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={transpSearch}
+                              onChange={(e) => setTranspSearch(e.target.value)}
+                              placeholder="Filtrar transportadora..."
+                              className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                            />
+                          </div>
+                          <div className="sm:col-span-7">
+                            <select
+                              value={horusPolicyForm.cod_transp}
+                              onChange={(e) => setHorusPolicyForm((prev) => ({ ...prev, cod_transp: e.target.value }))}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                            >
+                              <option value="">— Nenhuma transportadora padrão —</option>
+                              {filteredTransp.map((t) => (
+                                <option key={t.cod_transp} value={String(t.cod_transp)}>
+                                  {t.nom_transp} (#{t.cod_transp})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-2">
+                          Frete Padrão
+                        </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          {horusPolicyOptions.tipos_frete.map((opt) => {
+                            const selected = horusPolicyForm.tipo_frete === opt.code;
+                            return (
+                              <button
+                                key={opt.code || 'manual'}
+                                type="button"
+                                onClick={() => setHorusPolicyForm((prev) => ({ ...prev, tipo_frete: opt.code }))}
+                                className={`px-3 py-2.5 rounded-xl border text-[13px] font-semibold flex items-center gap-2 transition cursor-pointer ${
+                                  selected
+                                    ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-500/20'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300'
+                                }`}
+                              >
+                                <span
+                                  className={`w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                    selected ? 'border-emerald-600 bg-emerald-600' : 'border-slate-300 dark:border-slate-600'
+                                  }`}
+                                >
+                                  {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                                </span>
+                                <span>{opt.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {horusPolicyError && (
+                      <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 flex items-start gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <span>{horusPolicyError}</span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={savingHorusPolicy}
+                  onClick={() => setShowHorusPolicyModal(false)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                >
+                  Fechar
+                </button>
+                {horusPolicyMeta?.found && (
+                  <button
+                    type="button"
+                    disabled={savingHorusPolicy || loadingHorusPolicy}
+                    onClick={saveHorusPolicy}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13px] font-bold flex items-center justify-center gap-2 transition shadow-sm cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{savingHorusPolicy ? 'Salvando no Horus...' : 'Confirmar e Salvar no Horus'}</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>

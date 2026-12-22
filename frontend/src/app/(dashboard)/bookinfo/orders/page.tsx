@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { getToken } from '@/lib/auth';
-import { Layers, Search, Eye, Calendar, Filter, ArchiveX, CloudDownload, Loader2, DollarSign, Users, ShoppingBag, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Globe, X, RefreshCw } from 'lucide-react';
+import { Layers, Search, Eye, Calendar, Filter, ArchiveX, CloudDownload, Loader2, DollarSign, Users, ShoppingBag, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Globe, X, RefreshCw, ArrowUpDown } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
 
@@ -44,6 +44,7 @@ export default function BookinfoOrdersPage() {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [orderDir, setOrderDir] = useState<'desc' | 'asc'>('desc');
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
   const [totalElements, setTotalElements] = useState(0);
@@ -58,7 +59,8 @@ export default function BookinfoOrdersPage() {
     targetPageSize = pageSize,
     targetStatus = statusFilter,
     targetApiQuery = activeApiQuery,
-    forceRefresh = false
+    forceRefresh = false,
+    targetOrderDir = orderDir
   ) => {
     setLoading(true);
     setError(null);
@@ -67,6 +69,7 @@ export default function BookinfoOrdersPage() {
       const params = new URLSearchParams({
         pagina: String(targetPage),
         tamanho: String(targetPageSize),
+        order_dir: targetOrderDir,
       });
       if (targetStatus && targetStatus !== 'ALL') {
         params.set('status', targetStatus);
@@ -77,9 +80,9 @@ export default function BookinfoOrdersPage() {
         } else {
           params.set('pedido_cliente', targetApiQuery.value);
         }
-        if (forceRefresh) {
-          params.set('refresh', 'true');
-        }
+      }
+      if (forceRefresh) {
+        params.set('refresh', 'true');
       }
 
       const url = `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/bookinfo/orders?${params.toString()}`;
@@ -118,8 +121,8 @@ export default function BookinfoOrdersPage() {
   };
 
   useEffect(() => {
-    fetchOrders(page, pageSize, statusFilter, activeApiQuery);
-  }, [page, pageSize, statusFilter, activeApiQuery]);
+    fetchOrders(page, pageSize, statusFilter, activeApiQuery, false, orderDir);
+  }, [page, pageSize, statusFilter, activeApiQuery, orderDir]);
 
   const handleTriggerApiSearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -140,7 +143,7 @@ export default function BookinfoOrdersPage() {
     setPage(0);
     // Se já era a mesma busca ativa, força refresh direto na API
     if (activeApiQuery && activeApiQuery.mode === nextQuery.mode && activeApiQuery.value === nextQuery.value) {
-      fetchOrders(0, pageSize, statusFilter, nextQuery, true);
+      fetchOrders(0, pageSize, statusFilter, nextQuery, true, orderDir);
     } else {
       setActiveApiQuery(nextQuery);
     }
@@ -346,7 +349,7 @@ export default function BookinfoOrdersPage() {
                   )}
                 </div>
 
-                <div className="relative sm:w-52 shrink-0">
+                <div className="relative sm:w-48 shrink-0">
                   <Filter className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                   <select
                     value={statusFilter}
@@ -364,6 +367,22 @@ export default function BookinfoOrdersPage() {
                     <option value="FATURADO">Faturado</option>
                     <option value="CONCLUIDO">Concluído</option>
                     <option value="RECUSADO">Recusado</option>
+                  </select>
+                </div>
+
+                <div className="relative sm:w-48 shrink-0">
+                  <ArrowUpDown className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                  <select
+                    value={orderDir}
+                    onChange={(e) => {
+                      setOrderDir(e.target.value as 'desc' | 'asc');
+                      setPage(0);
+                    }}
+                    title="Ordenação dos pedidos por data de criação"
+                    className="w-full pl-9 pr-8 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-[13px] appearance-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all dark:text-white cursor-pointer"
+                  >
+                    <option value="desc">Mais recentes primeiro</option>
+                    <option value="asc">Mais antigos primeiro</option>
                   </select>
                 </div>
 
