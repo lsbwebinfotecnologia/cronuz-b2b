@@ -55,6 +55,49 @@ def normalize_gaveta(raw: Optional[str]) -> str:
     return str(raw).replace("\x00", "").strip().upper()[:50]
 
 
+def split_horus_gaveta_string(raw: Optional[str]) -> List[str]:
+    """
+    Divide uma string de gaveta do Horus no formato 'GAVETA1 | GAVETA2' em lista limpa,
+    normalizada em CAIXA ALTA e sem duplicidades preservando a ordem.
+    """
+    if not raw:
+        return []
+    parts: List[str] = []
+    seen = set()
+    for token in str(raw).replace("\x00", "").split("|"):
+        clean = token.strip().upper()[:50]
+        if clean and clean not in seen:
+            seen.add(clean)
+            parts.append(clean)
+    return parts
+
+
+def format_horus_gaveta_list(addresses: List[str], max_len: int = 50) -> str:
+    """
+    Concatena múltiplas gavetas no padrão oficial 'GAVETA1 | GAVETA2 ...' em CAIXA ALTA,
+    sem duplicidades e respeitando o limite físico de 50 caracteres de ITENS_LOCAL.NOM_GAVETA.
+    """
+    ordered: List[str] = []
+    seen = set()
+    for raw in addresses or []:
+        for part in split_horus_gaveta_string(raw):
+            if part not in seen:
+                seen.add(part)
+                ordered.append(part)
+
+    if not ordered:
+        return ""
+
+    result = ordered[0][:max_len]
+    for extra in ordered[1:]:
+        candidate = f"{result} | {extra}"
+        if len(candidate) <= max_len:
+            result = candidate
+        else:
+            break
+    return result
+
+
 def get_horus_direct_status(db: Session, company_id: int) -> Dict[str, Any]:
     """Retorna se o seller tem Horus SQL Direct habilitado e configurado + lista de filiais ativas."""
     settings = (
@@ -651,8 +694,8 @@ def fetch_horus_gavetas_for_local(
                     break
                 for row in batch:
                     isbn = normalize_isbn(row.get("ISBN"))
-                    gav = normalize_gaveta(row.get("GAVETA"))
-                    if not isbn or not gav:
+                    parts = split_horus_gaveta_string(row.get("GAVETA"))
+                    if not isbn or not parts:
                         continue
                     qty_raw = row.get("SALDO_LOCAL") or 0
                     try:
@@ -662,8 +705,9 @@ def fetch_horus_gavetas_for_local(
                     results.append({
                         "horus_cod_item": str(row.get("COD_ITEM")),
                         "isbn": isbn[:32],
-                        "title": str(row.get("TITULO") or "").strip()[:255] or None,
-                        "address": gav,
+                        "title": _clean_text(row.get("TITULO"), 255) or None,
+                        "address": parts[0],
+                        "addresses": parts,
                         "quantity": qty_int,
                     })
             return results
@@ -690,6 +734,7 @@ def push_gavetas_to_horus(
     cod_local_estoque: Optional[str],
     items: List[Dict[str, Any]],
     operator_user: str = "CRONUZ",
+    horus_mode: str = "replace",
 ) -> Dict[str, Any]:
     """
     Atualiza/Insere o campo NOM_GAVETA na tabela ITENS_LOCAL do Horus ERP (SQL Server)
@@ -697,20 +742,32 @@ def push_gavetas_to_horus(
 
     Cada item em `items` deve conter:
       - isbn: str
-      - address: str (será normalizado em CAIXA ALTA e truncado a 50 chars)
+      - addresses: List[str] (ou address: str) — múltiplas gavetas serão concatenadas como 'GAVETA1 | GAVETA2'
       - horus_cod_item: Optional[str] (se informado e numérico, acelera lookup)
+
+    `horus_mode`:
+      - 'replace': substitui NOM_GAVETA no Horus pelas gavetas informadas ('GAV1 | GAV2')
+      - 'append': lê o NOM_GAVETA já cadastrado no Horus e concatena sem duplicar ('GAV_HORUS | GAV1 | GAV2'),
+                  retornando também prior_horus_gavetas_by_isbn para sincronização automática no Cronuz.
 
     Execução transacional segura (dedicada, autocommit=False) com chunks em lote.
     """
+    clean_mode = (horus_mode or "replace").strip().lower()
+    if clean_mode not in ("replace", "append"):
+        clean_mode = "replace"
+
     if not items:
         return {
             "attempted": True,
+            "mode": clean_mode,
             "updated": 0,
             "inserted": 0,
             "not_found": 0,
             "not_found_sample": [],
             "synced_isbns": [],
             "cod_item_by_isbn": {},
+            "final_gaveta_by_isbn": {},
+            "prior_horus_gavetas_by_isbn": {},
             "errors": [],
         }
 
@@ -726,30 +783,59 @@ def push_gavetas_to_horus(
             detail=f"Horus Direct não disponível para sincronização de gavetas: {str(exc)}",
         )
 
-    # Deduplica por ISBN (mantendo a última/preferencial gaveta do lote)
+    # Agrupa e deduplica gavetas por ISBN preservando a ordem (padrão/maior qtd primeiro)
     dedup_by_isbn: Dict[str, Dict[str, Any]] = {}
     for it in items:
         clean_isbn = normalize_isbn(it.get("isbn"))
-        clean_addr = normalize_gaveta(it.get("address"))
-        if not clean_isbn or not clean_addr:
+        if not clean_isbn:
             continue
+        raw_addrs = it.get("addresses")
+        incoming_parts: List[str] = []
+        if isinstance(raw_addrs, list):
+            for a in raw_addrs:
+                incoming_parts.extend(split_horus_gaveta_string(a))
+        if it.get("address"):
+            incoming_parts.extend(split_horus_gaveta_string(it.get("address")))
+
+        # Deduplica mantendo ordem
+        clean_parts: List[str] = []
+        seen_p = set()
+        for p in incoming_parts:
+            if p not in seen_p:
+                seen_p.add(p)
+                clean_parts.append(p)
+        if not clean_parts:
+            continue
+
         raw_cod = str(it.get("horus_cod_item") or "").strip()
         cod_int = int(raw_cod) if raw_cod.isdigit() else None
-        dedup_by_isbn[clean_isbn] = {
-            "isbn": clean_isbn,
-            "address": clean_addr,
-            "cod_item_hint": cod_int,
-        }
+
+        if clean_isbn not in dedup_by_isbn:
+            dedup_by_isbn[clean_isbn] = {
+                "isbn": clean_isbn,
+                "addresses": clean_parts,
+                "cod_item_hint": cod_int,
+            }
+        else:
+            existing_list = dedup_by_isbn[clean_isbn]["addresses"]
+            for p in clean_parts:
+                if p not in existing_list:
+                    existing_list.append(p)
+            if cod_int is not None and dedup_by_isbn[clean_isbn]["cod_item_hint"] is None:
+                dedup_by_isbn[clean_isbn]["cod_item_hint"] = cod_int
 
     if not dedup_by_isbn:
         return {
             "attempted": True,
+            "mode": clean_mode,
             "updated": 0,
             "inserted": 0,
             "not_found": 0,
             "not_found_sample": [],
             "synced_isbns": [],
             "cod_item_by_isbn": {},
+            "final_gaveta_by_isbn": {},
+            "prior_horus_gavetas_by_isbn": {},
             "errors": [],
         }
 
@@ -823,33 +909,45 @@ def push_gavetas_to_horus(
 
             not_found_isbns = [k for k in dedup_by_isbn.keys() if k not in resolved_cod_by_isbn]
 
-            # Mapeia por COD_ITEM final (caso dois ISBNs apontem para o mesmo COD_ITEM, último vence)
-            target_by_cod_item: Dict[int, Tuple[str, str]] = {}
+            # Agrupa por COD_ITEM final (caso dois ISBNs apontem para o mesmo COD_ITEM, unifica gavetas sem duplicar)
+            target_by_cod_item: Dict[int, Dict[str, Any]] = {}
             for isbn_k, ci in resolved_cod_by_isbn.items():
-                target_by_cod_item[ci] = (isbn_k, dedup_by_isbn[isbn_k]["address"])
+                if ci not in target_by_cod_item:
+                    target_by_cod_item[ci] = {
+                        "isbns": [isbn_k],
+                        "addresses": list(dedup_by_isbn[isbn_k]["addresses"]),
+                    }
+                else:
+                    target_by_cod_item[ci]["isbns"].append(isbn_k)
+                    for a in dedup_by_isbn[isbn_k]["addresses"]:
+                        if a not in target_by_cod_item[ci]["addresses"]:
+                            target_by_cod_item[ci]["addresses"].append(a)
 
             if not target_by_cod_item:
                 conn.rollback()
                 return {
                     "attempted": True,
+                    "mode": clean_mode,
                     "updated": 0,
                     "inserted": 0,
                     "not_found": len(not_found_isbns),
                     "not_found_sample": not_found_isbns[:30],
                     "synced_isbns": [],
                     "cod_item_by_isbn": {},
+                    "final_gaveta_by_isbn": {},
+                    "prior_horus_gavetas_by_isbn": {},
                     "errors": [],
                 }
 
-            # 3. Descobre quais COD_ITEM já possuem linha em ITENS_LOCAL para este (Emp, Fil, Loc)
+            # 3. Consulta COD_ITEM existentes em ITENS_LOCAL já trazendo o NOM_GAVETA atual do Horus
             all_cod_items = list(target_by_cod_item.keys())
-            existing_cod_items = set()
+            existing_gaveta_by_cod: Dict[int, str] = {}
             for i in range(0, len(all_cod_items), 400):
                 chunk = all_cod_items[i:i + 400]
                 ph = ",".join(["%s"] * len(chunk))
                 cur.execute(
                     f"""
-                    SELECT COD_ITEM
+                    SELECT COD_ITEM, CAST(ISNULL(NOM_GAVETA, '') AS NVARCHAR(50)) AS NOM_GAVETA
                     FROM ITENS_LOCAL WITH (NOLOCK)
                     WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
                       AND COD_ITEM IN ({ph})
@@ -857,17 +955,27 @@ def push_gavetas_to_horus(
                     (cod_emp, cod_fil, cod_loc) + tuple(chunk),
                 )
                 for row in cur.fetchall():
-                    existing_cod_items.add(int(row["COD_ITEM"]))
+                    existing_gaveta_by_cod[int(row["COD_ITEM"])] = _clean_text(row.get("NOM_GAVETA"), 50)
 
-            to_update = [ci for ci in all_cod_items if ci in existing_cod_items]
-            to_insert = [ci for ci in all_cod_items if ci not in existing_cod_items]
+            to_update = [ci for ci in all_cod_items if ci in existing_gaveta_by_cod]
+            to_insert = [ci for ci in all_cod_items if ci not in existing_gaveta_by_cod]
 
             updated_count = 0
             inserted_count = 0
+            final_gaveta_by_isbn: Dict[str, str] = {}
+            prior_horus_gavetas_by_isbn: Dict[str, List[str]] = {}
 
             # 4. UPDATE nos itens que já existem em ITENS_LOCAL
             for ci in to_update:
-                _, gaveta = target_by_cod_item[ci]
+                info = target_by_cod_item[ci]
+                incoming_list = info["addresses"]
+                prior_parts = split_horus_gaveta_string(existing_gaveta_by_cod.get(ci))
+
+                if clean_mode == "append" and prior_parts:
+                    final_gaveta = format_horus_gaveta_list(prior_parts + incoming_list, max_len=50)
+                else:
+                    final_gaveta = format_horus_gaveta_list(incoming_list, max_len=50)
+
                 cur.execute(
                     """
                     UPDATE ITENS_LOCAL
@@ -879,9 +987,13 @@ def push_gavetas_to_horus(
                       AND COD_LOCAL = %s
                       AND COD_ITEM = %s
                     """,
-                    (gaveta, clean_user, cod_emp, cod_fil, cod_loc, ci),
+                    (final_gaveta, clean_user, cod_emp, cod_fil, cod_loc, ci),
                 )
                 updated_count += 1
+                for isbn_k in info["isbns"]:
+                    final_gaveta_by_isbn[isbn_k] = final_gaveta
+                    if clean_mode == "append" and prior_parts:
+                        prior_horus_gavetas_by_isbn[isbn_k] = prior_parts
 
             # 5. INSERT nos itens que ainda não possuem registro em ITENS_LOCAL (padrão nativo Horus)
             if to_insert:
@@ -897,7 +1009,8 @@ def push_gavetas_to_horus(
                 next_cod_gaveta = int((max_row or {}).get("MAX_GAV") or 0) + 1
 
                 for ci in to_insert:
-                    _, gaveta = target_by_cod_item[ci]
+                    info = target_by_cod_item[ci]
+                    final_gaveta = format_horus_gaveta_list(info["addresses"], max_len=50)
                     cur.execute(
                         """
                         INSERT INTO ITENS_LOCAL
@@ -905,26 +1018,31 @@ def push_gavetas_to_horus(
                         VALUES
                             (%s, %s, %s, %s, %s, %s, %s, GETDATE())
                         """,
-                        (cod_emp, cod_fil, cod_loc, ci, next_cod_gaveta, gaveta, clean_user),
+                        (cod_emp, cod_fil, cod_loc, ci, next_cod_gaveta, final_gaveta, clean_user),
                     )
                     next_cod_gaveta += 1
                     inserted_count += 1
+                    for isbn_k in info["isbns"]:
+                        final_gaveta_by_isbn[isbn_k] = final_gaveta
 
         conn.commit()
         synced_isbns = list(resolved_cod_by_isbn.keys())
         cod_item_by_isbn = {k: str(v) for k, v in resolved_cod_by_isbn.items()}
         logger.info(
-            f"[HorusGavetas] Sync concluído company={company_id} emp={cod_emp} fil={cod_fil} loc={cod_loc}: "
+            f"[HorusGavetas] Sync ({clean_mode}) concluído company={company_id} emp={cod_emp} fil={cod_fil} loc={cod_loc}: "
             f"updated={updated_count}, inserted={inserted_count}, not_found={len(not_found_isbns)}"
         )
         return {
             "attempted": True,
+            "mode": clean_mode,
             "updated": updated_count,
             "inserted": inserted_count,
             "not_found": len(not_found_isbns),
             "not_found_sample": not_found_isbns[:30],
             "synced_isbns": synced_isbns,
             "cod_item_by_isbn": cod_item_by_isbn,
+            "final_gaveta_by_isbn": final_gaveta_by_isbn,
+            "prior_horus_gavetas_by_isbn": prior_horus_gavetas_by_isbn,
             "errors": [],
         }
     except HTTPException:

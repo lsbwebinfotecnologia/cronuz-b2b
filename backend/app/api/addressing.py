@@ -33,6 +33,7 @@ from app.services.horus_gavetas_service import (
     normalize_isbn,
     push_gavetas_to_horus,
     resolve_branch_and_local,
+    split_horus_gaveta_string,
 )
 
 router = APIRouter(prefix="/addressing", tags=["addressing"])
@@ -74,25 +75,29 @@ def _parse_bool_flag(raw: Optional[str]) -> Optional[bool]:
     return None
 
 
-def _sync_default_records_to_horus(
+def _sync_isbn_groups_to_horus(
     db: Session,
     company_id: int,
-    records: List[ProductAddress],
+    groups: List[Tuple[int, Optional[str], str]],
     current_user: User,
+    horus_mode: str = "replace",
 ) -> HorusSyncResult:
     """
-    Recebe uma lista de ProductAddress marcados como padrão (is_default=True),
-    agrupa por (branch_id, cod_local_estoque) e envia diretamente para ITENS_LOCAL.NOM_GAVETA no Horus.
-    Marca horus_synced_at e preenche horus_cod_item nos registros sincronizados com sucesso.
+    Recebe grupos (branch_id, cod_local_estoque, isbn), busca TODOS os endereços
+    cadastrados no Cronuz para cada ISBN (ordenados por padrão/maior quantidade primeiro),
+    envia concatenados como 'GAVETA1 | GAVETA2 ...' ao Horus Direct no modo escolhido
+    ('replace' ou 'append') e, no modo 'append', incorpora automaticamente no Cronuz
+    quaisquer gavetas anteriores que já estavam cadastradas no Horus.
     """
-    if not records:
-        return HorusSyncResult(attempted=True)
+    clean_mode = (horus_mode or "replace").strip().lower()
+    if clean_mode not in ("replace", "append"):
+        clean_mode = "replace"
 
-    grouped: Dict[Tuple[int, str], List[ProductAddress]] = {}
+    if not groups:
+        return HorusSyncResult(attempted=True, mode=clean_mode)
+
     errors: List[str] = []
-
-    # Cache de locais padrão das filiais caso cod_local_estoque esteja vazio no registro
-    branch_ids = list({r.branch_id for r in records})
+    branch_ids = list({g[0] for g in groups})
     branches_map = {
         b.id: b
         for b in db.query(SellerBranch).filter(
@@ -101,10 +106,14 @@ def _sync_default_records_to_horus(
         ).all()
     }
 
-    for rec in records:
-        local_val = (rec.cod_local_estoque or "").strip()
+    by_branch_local: Dict[Tuple[int, str], set] = {}
+    for b_id, raw_loc, raw_isbn in groups:
+        clean_isbn = normalize_isbn(raw_isbn)[:32]
+        if not clean_isbn:
+            continue
+        local_val = (raw_loc or "").strip()
         if not local_val:
-            br = branches_map.get(rec.branch_id)
+            br = branches_map.get(b_id)
             if br:
                 if br.cod_local and str(br.cod_local).strip():
                     local_val = str(br.cod_local).strip()
@@ -112,27 +121,65 @@ def _sync_default_records_to_horus(
                     local_val = str(br.cod_local_estoque[0]).strip()
         if not local_val:
             errors.append(
-                f"ISBN {rec.isbn} (Filial #{rec.branch_id}): sem Local de Estoque configurado para atualizar no Horus."
+                f"ISBN {clean_isbn} (Filial #{b_id}): sem Local de Estoque configurado para atualizar no Horus."
             )
             continue
-        grouped.setdefault((rec.branch_id, local_val), []).append(rec)
+        by_branch_local.setdefault((b_id, local_val), set()).add(clean_isbn)
 
     op_user = (getattr(current_user, "name", None) or "CRONUZ").split()[0].upper()[:20]
     total_updated = 0
     total_inserted = 0
     total_not_found = 0
+    total_cronuz_from_horus = 0
     not_found_sample: List[str] = []
     now = datetime.utcnow()
 
-    for (b_id, loc_str), group_recs in grouped.items():
-        payload_items = [
-            {
-                "isbn": r.isbn,
-                "horus_cod_item": r.horus_cod_item,
-                "address": r.address,
-            }
-            for r in group_recs
-        ]
+    for (b_id, loc_str), isbn_set in by_branch_local.items():
+        isbn_list = list(isbn_set)
+        all_rows: List[ProductAddress] = []
+        for idx in range(0, len(isbn_list), 1000):
+            chunk = isbn_list[idx:idx + 1000]
+            rows = (
+                db.query(ProductAddress)
+                .filter(
+                    ProductAddress.company_id == company_id,
+                    ProductAddress.branch_id == b_id,
+                    or_(
+                        ProductAddress.cod_local_estoque == loc_str,
+                        ProductAddress.cod_local_estoque.is_(None),
+                        ProductAddress.cod_local_estoque == "",
+                    ),
+                    ProductAddress.isbn.in_(chunk),
+                )
+                .order_by(
+                    ProductAddress.is_default.desc(),
+                    ProductAddress.quantity.desc(),
+                    ProductAddress.address.asc(),
+                )
+                .all()
+            )
+            all_rows.extend(rows)
+
+        rows_by_isbn: Dict[str, List[ProductAddress]] = {}
+        for r in all_rows:
+            norm_i = normalize_isbn(r.isbn)
+            rows_by_isbn.setdefault(norm_i, []).append(r)
+
+        payload_items = []
+        for norm_i, recs in rows_by_isbn.items():
+            addrs = [r.address for r in recs if r.address]
+            if not addrs:
+                continue
+            cod_hint = next((r.horus_cod_item for r in recs if r.horus_cod_item), None)
+            payload_items.append({
+                "isbn": norm_i,
+                "horus_cod_item": cod_hint,
+                "addresses": addrs,
+            })
+
+        if not payload_items:
+            continue
+
         res = push_gavetas_to_horus(
             db=db,
             company_id=company_id,
@@ -140,6 +187,7 @@ def _sync_default_records_to_horus(
             cod_local_estoque=loc_str,
             items=payload_items,
             operator_user=op_user,
+            horus_mode=clean_mode,
         )
         total_updated += int(res.get("updated") or 0)
         total_inserted += int(res.get("inserted") or 0)
@@ -150,21 +198,64 @@ def _sync_default_records_to_horus(
 
         synced_set = set(res.get("synced_isbns", []))
         cod_map = res.get("cod_item_by_isbn", {})
-        for r in group_recs:
-            norm_i = normalize_isbn(r.isbn)
-            if norm_i in synced_set:
+        prior_horus_map = res.get("prior_horus_gavetas_by_isbn", {})
+
+        for norm_i, recs in rows_by_isbn.items():
+            if norm_i not in synced_set:
+                continue
+            cod_val = cod_map.get(norm_i)
+            existing_addrs = set()
+            ref_title = None
+            for r in recs:
                 r.horus_synced_at = now
                 if not r.cod_local_estoque:
                     r.cod_local_estoque = loc_str
-                if cod_map.get(norm_i) and not r.horus_cod_item:
-                    r.horus_cod_item = cod_map[norm_i]
+                if cod_val and not r.horus_cod_item:
+                    r.horus_cod_item = cod_val
+                existing_addrs.add(normalize_gaveta(r.address))
+                if not ref_title and r.title:
+                    ref_title = r.title
+
+            # No modo concatenar, incorpora no Cronuz quaisquer gavetas anteriores que estavam no Horus
+            if clean_mode == "append" and prior_horus_map.get(norm_i):
+                added_any = False
+                for prior_gav in prior_horus_map[norm_i]:
+                    clean_pg = normalize_gaveta(prior_gav)
+                    if not clean_pg or clean_pg in existing_addrs:
+                        continue
+                    db.add(
+                        ProductAddress(
+                            company_id=company_id,
+                            branch_id=b_id,
+                            cod_local_estoque=loc_str,
+                            isbn=norm_i[:32],
+                            horus_cod_item=cod_val or next((r.horus_cod_item for r in recs if r.horus_cod_item), None),
+                            title=ref_title,
+                            address=clean_pg[:100],
+                            quantity=0,
+                            is_default=False,
+                            horus_synced_at=now,
+                            notes="Sincronizado do Horus (Concatenado)",
+                            created_by_user_id=current_user.id,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    existing_addrs.add(clean_pg)
+                    total_cronuz_from_horus += 1
+                    added_any = True
+                if added_any:
+                    db.flush()
+                    ensure_default_address_invariant(db, company_id, b_id, loc_str, norm_i[:32])
 
     db.commit()
     return HorusSyncResult(
         attempted=True,
+        mode=clean_mode,
         updated=total_updated,
         inserted=total_inserted,
         not_found=total_not_found,
+        cronuz_synced_from_horus=total_cronuz_from_horus,
         not_found_sample=not_found_sample,
         errors=errors[:30],
     )
@@ -465,7 +556,13 @@ def create_address(
 
     horus_sync = None
     if data.sync_horus and default_rec is not None:
-        horus_sync = _sync_default_records_to_horus(db, company_id, [default_rec], current_user)
+        horus_sync = _sync_isbn_groups_to_horus(
+            db,
+            company_id,
+            [(data.branch_id, clean_local, clean_isbn)],
+            current_user,
+            horus_mode=data.horus_mode,
+        )
 
     return {
         "message": "Endereço cadastrado com sucesso." if created_flag else "Endereço atualizado com sucesso.",
@@ -541,7 +638,13 @@ def update_address(
 
     horus_sync = None
     if data.sync_horus and default_rec is not None:
-        horus_sync = _sync_default_records_to_horus(db, company_id, [default_rec], current_user)
+        horus_sync = _sync_isbn_groups_to_horus(
+            db,
+            company_id,
+            [(addr.branch_id, addr.cod_local_estoque, addr.isbn)],
+            current_user,
+            horus_mode=data.horus_mode,
+        )
 
     return {
         "message": "Endereço atualizado com sucesso.",
@@ -582,11 +685,18 @@ def set_default_address(
     db.commit()
 
     sync_horus = payload.sync_horus if payload is not None else True
+    horus_mode = payload.horus_mode if payload is not None else "replace"
     horus_sync = None
     if sync_horus and default_rec is not None:
         h_status = get_horus_direct_status(db, company_id)
         if h_status["horus_sql_enabled"]:
-            horus_sync = _sync_default_records_to_horus(db, company_id, [default_rec], current_user)
+            horus_sync = _sync_isbn_groups_to_horus(
+                db,
+                company_id,
+                [(addr.branch_id, addr.cod_local_estoque, addr.isbn)],
+                current_user,
+                horus_mode=horus_mode,
+            )
 
     return {
         "message": f"Endereço '{addr.address}' definido como Padrão (Gaveta Horus) para o ISBN {addr.isbn}.",
@@ -602,8 +712,9 @@ def sync_default_addresses_to_horus(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Sincroniza em lote todos os Endereços Padrão (is_default=True) de uma Filial + Local de Estoque
-    diretamente para ITENS_LOCAL.NOM_GAVETA no Horus Direct.
+    Sincroniza em lote todos os endereços cadastrados de uma Filial + Local de Estoque
+    para o Horus Direct, concatenando múltiplas gavetas do mesmo ISBN como 'GAVETA1 | GAVETA2 ...'.
+    Suporta modo 'replace' (substituir no Horus) e 'append' (concatenar com o Horus e atualizar o Cronuz).
     """
     company_id = _get_user_company_id(current_user)
     branch, cod_emp, cod_fil, cod_loc = resolve_branch_and_local(
@@ -611,8 +722,7 @@ def sync_default_addresses_to_horus(
     )
     clean_local = str(cod_loc)
 
-    # Garante que os produtos desta filial/local tenham ao menos 1 default antes de sincronizar
-    q = db.query(ProductAddress).filter(
+    q = db.query(ProductAddress.isbn).filter(
         ProductAddress.company_id == company_id,
         ProductAddress.branch_id == branch.id,
         or_(
@@ -620,62 +730,43 @@ def sync_default_addresses_to_horus(
             ProductAddress.cod_local_estoque.is_(None),
             ProductAddress.cod_local_estoque == "",
         ),
-        ProductAddress.is_default == True,
     )
     if payload.only_unsynced:
         q = q.filter(ProductAddress.horus_synced_at.is_(None))
 
-    defaults = q.all()
-    if not defaults:
+    distinct_isbns = [row[0] for row in q.distinct().all() if row[0]]
+    if not distinct_isbns:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Nenhum endereço padrão encontrado na filial '{branch.nome}' (Local {clean_local}) "
+                f"Nenhum endereço encontrado na filial '{branch.nome}' (Local {clean_local}) "
                 "para sincronizar com o Horus."
             ),
         )
 
-    # Garante o local selecionado para envio
-    op_user = (getattr(current_user, "name", None) or "CRONUZ").split()[0].upper()[:20]
-    items_payload = [
-        {"isbn": r.isbn, "horus_cod_item": r.horus_cod_item, "address": r.address}
-        for r in defaults
-    ]
-    res = push_gavetas_to_horus(
+    groups = [(branch.id, clean_local, isbn_k) for isbn_k in distinct_isbns]
+    horus_res = _sync_isbn_groups_to_horus(
         db=db,
         company_id=company_id,
-        branch_id=branch.id,
-        cod_local_estoque=clean_local,
-        items=items_payload,
-        operator_user=op_user,
+        groups=groups,
+        current_user=current_user,
+        horus_mode=payload.horus_mode,
     )
 
-    now = datetime.utcnow()
-    synced_set = set(res.get("synced_isbns", []))
-    cod_map = res.get("cod_item_by_isbn", {})
-    for r in defaults:
-        norm_i = normalize_isbn(r.isbn)
-        if norm_i in synced_set:
-            r.horus_synced_at = now
-            if not r.cod_local_estoque:
-                r.cod_local_estoque = clean_local
-            if cod_map.get(norm_i) and not r.horus_cod_item:
-                r.horus_cod_item = cod_map[norm_i]
-    db.commit()
+    mode_lbl = "Concatenar" if horus_res.mode == "append" else "Substituir"
+    extra_cronuz = (
+        f", {horus_res.cronuz_synced_from_horus} gaveta(s) anterior(es) incorporada(s) no Cronuz"
+        if horus_res.cronuz_synced_from_horus > 0
+        else ""
+    )
 
     return {
         "message": (
-            f"Gavetas sincronizadas no Horus Direct ({branch.nome} · Emp {cod_emp} / Fil {cod_fil} / Local {cod_loc}): "
-            f"{res['updated']} atualizada(s), {res['inserted']} criada(s), {res['not_found']} ISBN(s) não encontrado(s) no Horus."
+            f"Gavetas sincronizadas no Horus Direct ({branch.nome} · Local {cod_loc} · {mode_lbl}): "
+            f"{horus_res.updated} atualizada(s), {horus_res.inserted} criada(s), "
+            f"{horus_res.not_found} ISBN(s) não encontrado(s){extra_cronuz}."
         ),
-        "horus_sync": HorusSyncResult(
-            attempted=True,
-            updated=res["updated"],
-            inserted=res["inserted"],
-            not_found=res["not_found"],
-            not_found_sample=res["not_found_sample"],
-            errors=res["errors"],
-        ).model_dump(),
+        "horus_sync": horus_res.model_dump(),
     }
 
 
@@ -686,8 +777,9 @@ def import_gavetas_from_horus(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Importa as gavetas já cadastradas em ITENS_LOCAL.NOM_GAVETA no Horus Direct
-    para o módulo de Endereçamento do Cronuz (com saldo do local e marcação is_default=True).
+    Importa as gavetas já cadastradas no Horus Direct para o módulo de Endereçamento do Cronuz.
+    Se no Horus houver múltiplas gavetas concatenadas ('GAV1 | GAV2'), divide automaticamente
+    em registros individuais estruturados no Cronuz.
     """
     company_id = _get_user_company_id(current_user)
     branch, cod_emp, cod_fil, cod_loc = resolve_branch_and_local(
@@ -699,8 +791,8 @@ def import_gavetas_from_horus(
     if not horus_rows:
         return {
             "message": (
-                f"Nenhuma gaveta (NOM_GAVETA) preenchida encontrada no Horus para "
-                f"'{branch.nome}' (Emp {cod_emp} / Fil {cod_fil} / Local {cod_loc})."
+                f"Nenhuma gaveta preenchida encontrada no Horus para "
+                f"'{branch.nome}' (Local {cod_loc})."
             ),
             "total_found": 0,
             "inserted": 0,
@@ -735,43 +827,48 @@ def import_gavetas_from_horus(
     inserted = 0
     updated = 0
     to_insert = []
+    queued_keys = set()
 
     for h in horus_rows:
-        key = (h["isbn"], h["address"])
-        ex = existing_by_key.get(key)
-        if ex:
-            if h["title"] and not ex.title:
-                ex.title = h["title"]
-            if h["horus_cod_item"]:
-                ex.horus_cod_item = h["horus_cod_item"]
-            if ex.quantity == 0 and h["quantity"] > 0:
-                ex.quantity = h["quantity"]
-            ex.horus_synced_at = now
-            ex.updated_at = now
-            updated += 1
-        else:
-            is_def = h["isbn"] not in has_default_isbn
-            if is_def:
-                has_default_isbn.add(h["isbn"])
-            to_insert.append(
-                ProductAddress(
-                    company_id=company_id,
-                    branch_id=branch.id,
-                    cod_local_estoque=clean_local,
-                    isbn=h["isbn"],
-                    horus_cod_item=h["horus_cod_item"],
-                    title=h["title"],
-                    address=h["address"],
-                    quantity=h["quantity"],
-                    is_default=is_def,
-                    horus_synced_at=now,
-                    notes="Importado do Horus (ITENS_LOCAL)",
-                    created_by_user_id=current_user.id,
-                    created_at=now,
-                    updated_at=now,
+        addr_list = h.get("addresses") or [h["address"]]
+        for idx_addr, addr_name in enumerate(addr_list):
+            key = (h["isbn"], addr_name)
+            ex = existing_by_key.get(key)
+            row_qty = h["quantity"] if idx_addr == 0 else 0
+            if ex:
+                if h["title"] and not ex.title:
+                    ex.title = h["title"]
+                if h["horus_cod_item"]:
+                    ex.horus_cod_item = h["horus_cod_item"]
+                if ex.quantity == 0 and row_qty > 0:
+                    ex.quantity = row_qty
+                ex.horus_synced_at = now
+                ex.updated_at = now
+                updated += 1
+            elif key not in queued_keys:
+                queued_keys.add(key)
+                is_def = h["isbn"] not in has_default_isbn
+                if is_def:
+                    has_default_isbn.add(h["isbn"])
+                to_insert.append(
+                    ProductAddress(
+                        company_id=company_id,
+                        branch_id=branch.id,
+                        cod_local_estoque=clean_local,
+                        isbn=h["isbn"],
+                        horus_cod_item=h["horus_cod_item"],
+                        title=h["title"],
+                        address=addr_name,
+                        quantity=row_qty,
+                        is_default=is_def,
+                        horus_synced_at=now,
+                        notes="Importado do Horus Direct",
+                        created_by_user_id=current_user.id,
+                        created_at=now,
+                        updated_at=now,
+                    )
                 )
-            )
-            inserted += 1
+                inserted += 1
 
     for idx in range(0, len(to_insert), 2000):
         db.bulk_save_objects(to_insert[idx:idx + 2000])
@@ -974,20 +1071,21 @@ def sync_batch_addresses(
         except Exception as e:
             errors.append(f"ISBN {agg['isbn']}: {str(e)}")
 
-    default_records_to_sync: List[ProductAddress] = []
     for (b_id, loc_str, isbn_k), pref_id in touched_groups.items():
-        def_rec = ensure_default_address_invariant(
+        ensure_default_address_invariant(
             db, company_id, b_id, loc_str, isbn_k, preferred_id=pref_id
         )
-        if def_rec is not None:
-            default_records_to_sync.append(def_rec)
 
     db.commit()
 
     horus_sync_res = None
-    if payload.sync_horus and default_records_to_sync:
-        horus_sync_res = _sync_default_records_to_horus(
-            db, company_id, default_records_to_sync, current_user
+    if payload.sync_horus and touched_groups:
+        horus_sync_res = _sync_isbn_groups_to_horus(
+            db,
+            company_id,
+            list(touched_groups.keys()),
+            current_user,
+            horus_mode=payload.horus_mode,
         )
 
     return ProductAddressSyncBatchResponse(
@@ -1047,6 +1145,7 @@ async def upload_addressing_sheet(
     cod_local_estoque: Optional[str] = Form(None),
     mode: str = Form("append"),  # "append" ou "replace"
     sync_horus: bool = Form(False),
+    horus_mode: str = Form("replace"),  # "replace" ou "append"
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1161,8 +1260,8 @@ async def upload_addressing_sheet(
             continue
 
         clean_isbn = normalize_isbn(raw_isbn)[:32]
-        clean_addr = normalize_gaveta(raw_addr)
-        if not clean_isbn or not clean_addr:
+        addr_parts = split_horus_gaveta_string(raw_addr)
+        if not clean_isbn or not addr_parts:
             skipped += 1
             continue
 
@@ -1187,71 +1286,76 @@ async def upload_addressing_sheet(
         raw_notes = _find_field(r, notes_keys)
         clean_notes = raw_notes.strip()[:255] if raw_notes else None
 
-        existing = (
-            db.query(ProductAddress)
-            .filter(
-                ProductAddress.company_id == company_id,
-                ProductAddress.branch_id == branch_id,
-                func.coalesce(ProductAddress.cod_local_estoque, "") == (row_local or ""),
-                ProductAddress.isbn == clean_isbn,
-                ProductAddress.address == clean_addr,
-            )
-            .first()
-        )
-
-        if existing:
-            if clean_notes:
-                existing.notes = clean_notes
-            if clean_title:
-                existing.title = clean_title
-            if clean_cod_item:
-                existing.horus_cod_item = clean_cod_item
-            if qty_val is not None:
-                existing.quantity = qty_val
-            existing.updated_at = now
-            rec_id = existing.id
-            updated += 1
-        else:
-            new_record = ProductAddress(
-                company_id=company_id,
-                branch_id=branch_id,
-                cod_local_estoque=row_local,
-                isbn=clean_isbn,
-                horus_cod_item=clean_cod_item,
-                title=clean_title,
-                address=clean_addr,
-                quantity=qty_val if qty_val is not None else 0,
-                is_default=bool(is_def_flag),
-                notes=clean_notes,
-                created_by_user_id=current_user.id,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(new_record)
-            db.flush()
-            rec_id = new_record.id
-            inserted += 1
-
         g_key = (branch_id, row_local or "", clean_isbn)
-        if is_def_flag is True:
-            touched_groups[g_key] = rec_id
-        elif g_key not in touched_groups:
-            touched_groups[g_key] = None
+        for idx_part, clean_addr in enumerate(addr_parts):
+            part_qty = qty_val if idx_part == 0 else (0 if qty_val is not None else None)
+            part_def = bool(is_def_flag) if idx_part == 0 else False
 
-    default_records_to_sync: List[ProductAddress] = []
+            existing = (
+                db.query(ProductAddress)
+                .filter(
+                    ProductAddress.company_id == company_id,
+                    ProductAddress.branch_id == branch_id,
+                    func.coalesce(ProductAddress.cod_local_estoque, "") == (row_local or ""),
+                    ProductAddress.isbn == clean_isbn,
+                    ProductAddress.address == clean_addr,
+                )
+                .first()
+            )
+
+            if existing:
+                if clean_notes:
+                    existing.notes = clean_notes
+                if clean_title:
+                    existing.title = clean_title
+                if clean_cod_item:
+                    existing.horus_cod_item = clean_cod_item
+                if part_qty is not None:
+                    existing.quantity = part_qty
+                existing.updated_at = now
+                rec_id = existing.id
+                updated += 1
+            else:
+                new_record = ProductAddress(
+                    company_id=company_id,
+                    branch_id=branch_id,
+                    cod_local_estoque=row_local,
+                    isbn=clean_isbn,
+                    horus_cod_item=clean_cod_item,
+                    title=clean_title,
+                    address=clean_addr,
+                    quantity=part_qty if part_qty is not None else 0,
+                    is_default=part_def,
+                    notes=clean_notes,
+                    created_by_user_id=current_user.id,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(new_record)
+                db.flush()
+                rec_id = new_record.id
+                inserted += 1
+
+            if part_def and is_def_flag is True:
+                touched_groups[g_key] = rec_id
+            elif g_key not in touched_groups:
+                touched_groups[g_key] = None
+
     for (b_id, loc_str, isbn_k), pref_id in touched_groups.items():
-        def_rec = ensure_default_address_invariant(
+        ensure_default_address_invariant(
             db, company_id, b_id, loc_str, isbn_k, preferred_id=pref_id
         )
-        if def_rec is not None:
-            default_records_to_sync.append(def_rec)
 
     db.commit()
 
     horus_sync_res = None
-    if sync_horus and default_records_to_sync:
-        horus_sync_res = _sync_default_records_to_horus(
-            db, company_id, default_records_to_sync, current_user
+    if sync_horus and touched_groups:
+        horus_sync_res = _sync_isbn_groups_to_horus(
+            db,
+            company_id,
+            list(touched_groups.keys()),
+            current_user,
+            horus_mode=horus_mode,
         )
 
     return ProductAddressUploadSummary(

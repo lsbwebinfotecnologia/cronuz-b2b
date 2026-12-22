@@ -15,6 +15,7 @@ class ProductAddressBase(BaseModel):
 
 class ProductAddressCreate(ProductAddressBase):
     sync_horus: bool = False
+    horus_mode: str = "replace"  # "replace" ou "append"
 
 class ProductAddressUpdate(BaseModel):
     branch_id: Optional[int] = None
@@ -27,6 +28,7 @@ class ProductAddressUpdate(BaseModel):
     is_default: Optional[bool] = None
     notes: Optional[str] = None
     sync_horus: bool = False
+    horus_mode: str = "replace"  # "replace" ou "append"
 
 class ProductAddressResponse(ProductAddressBase):
     id: int
@@ -59,12 +61,15 @@ class ProductAddressSyncBatchRequest(BaseModel):
     items: List[ProductAddressSyncItem]
     mode: Optional[str] = "append"  # "append" (default) or "replace"
     sync_horus: bool = False
+    horus_mode: str = "replace"  # "replace" ou "append"
 
 class HorusSyncResult(BaseModel):
     attempted: bool = False
+    mode: str = "replace"
     updated: int = 0
     inserted: int = 0
     not_found: int = 0
+    cronuz_synced_from_horus: int = 0
     not_found_sample: List[str] = []
     errors: List[str] = []
 
@@ -87,6 +92,7 @@ class ProductAddressHorusSyncRequest(BaseModel):
     branch_id: int
     cod_local_estoque: str
     only_unsynced: bool = False
+    horus_mode: str = "replace"  # "replace" ou "append"
 
 class ProductAddressHorusImportRequest(BaseModel):
     branch_id: int
@@ -95,3 +101,4 @@ class ProductAddressHorusImportRequest(BaseModel):
 
 class ProductAddressSetDefaultRequest(BaseModel):
     sync_horus: bool = True
+    horus_mode: str = "replace"  # "replace" ou "append"

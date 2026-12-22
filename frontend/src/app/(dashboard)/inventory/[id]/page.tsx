@@ -271,6 +271,7 @@ export default function InventoryDetailPage() {
   const [syncCronuzFlag, setSyncCronuzFlag] = useState<boolean>(true);
   const [syncHorusFlag, setSyncHorusFlag] = useState<boolean>(true);
   const [syncCronuzMode, setSyncCronuzMode] = useState<'replace_counted' | 'append'>('replace_counted');
+  const [syncHorusMode, setSyncHorusMode] = useState<'replace' | 'append'>('replace');
   const [syncingAddresses, setSyncingAddresses] = useState<boolean>(false);
   const [syncAddressesResult, setSyncAddressesResult] = useState<any | null>(null);
 
@@ -827,6 +828,7 @@ export default function InventoryDetailPage() {
           sync_cronuz: syncCronuzFlag,
           sync_horus: syncHorusFlag && horusDirectEnabled,
           cronuz_mode: syncCronuzMode,
+          horus_mode: syncHorusMode,
         }),
       });
       if (!res.ok) {
@@ -2940,9 +2942,9 @@ export default function InventoryDetailPage() {
                   )}
                 </div>
 
-                {/* Destino 2: Horus Direct ITENS_LOCAL.NOM_GAVETA */}
+                {/* Destino 2: Horus Direct */}
                 {horusDirectEnabled && (
-                  <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 space-y-2">
+                  <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 space-y-2.5">
                     <label className="flex items-start gap-2.5 cursor-pointer">
                       <input
                         type="checkbox"
@@ -2956,10 +2958,65 @@ export default function InventoryDetailPage() {
                           Atualizar Gavetas no Horus Direct
                         </span>
                         <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
-                          Como o Horus aceita 1 gaveta por local, o sistema adota automaticamente a prateleira com <strong>maior quantidade contada</strong> como Endereço Padrão.
+                          Itens contados em mais de uma prateleira são concatenados no formato <strong>GAVETA1 | GAVETA2</strong> (até 50 caracteres, começando pela prateleira de maior quantidade).
                         </p>
                       </div>
                     </label>
+
+                    {syncHorusFlag && (
+                      <div className="pl-6 grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        <label
+                          className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                            syncHorusMode === 'replace'
+                              ? 'border-indigo-500 bg-white dark:bg-slate-900 shadow-xs'
+                              : 'border-indigo-200/70 dark:border-indigo-800/70 bg-white/50 dark:bg-slate-900/40'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="syncHorusMode"
+                            checked={syncHorusMode === 'replace'}
+                            onChange={() => setSyncHorusMode('replace')}
+                            className="mt-0.5 text-indigo-600"
+                          />
+                          <div className="text-xs">
+                            <div className="font-bold text-slate-800 dark:text-slate-100">
+                              Substituir no Horus
+                            </div>
+                            <p className="text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                              Grava apenas as prateleiras contadas neste inventário.
+                            </p>
+                          </div>
+                        </label>
+
+                        <label
+                          className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                            syncHorusMode === 'append'
+                              ? 'border-indigo-500 bg-white dark:bg-slate-900 shadow-xs'
+                              : 'border-indigo-200/70 dark:border-indigo-800/70 bg-white/50 dark:bg-slate-900/40'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="syncHorusMode"
+                            checked={syncHorusMode === 'append'}
+                            onChange={() => {
+                              setSyncHorusMode('append');
+                              setSyncCronuzMode('append');
+                            }}
+                            className="mt-0.5 text-indigo-600"
+                          />
+                          <div className="text-xs">
+                            <div className="font-bold text-slate-800 dark:text-slate-100">
+                              Concatenar com o Horus
+                            </div>
+                            <p className="text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                              Mantém o que já está no Horus (<strong>GAV_ATUAL | NOVA</strong>) e atualiza o Cronuz automaticamente.
+                            </p>
+                          </div>
+                        </label>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2974,10 +3031,13 @@ export default function InventoryDetailPage() {
                     </p>
                     <p className="text-emerald-900/90 dark:text-emerald-200">
                       • Cronuz Endereçamento: <strong>{syncAddressesResult.cronuz_inserted}</strong> inserido(s), <strong>{syncAddressesResult.cronuz_updated}</strong> atualizado(s)
+                      {syncAddressesResult.cronuz_synced_from_horus > 0 && (
+                        <> · <strong>{syncAddressesResult.cronuz_synced_from_horus}</strong> gaveta(s) anterior(es) do Horus incorporada(s)</>
+                      )}
                     </p>
                     {syncAddressesResult.horus_sync?.attempted && (
                       <p className="text-emerald-900/90 dark:text-emerald-200">
-                        • Horus Direct (Gavetas): <strong>{syncAddressesResult.horus_sync.updated}</strong> atualizado(s), <strong>{syncAddressesResult.horus_sync.inserted}</strong> criado(s), <strong>{syncAddressesResult.horus_sync.not_found}</strong> não encontrado(s) no Horus
+                        • Horus Direct ({syncAddressesResult.horus_mode === 'append' ? 'Concatenar' : 'Substituir'}): <strong>{syncAddressesResult.horus_sync.updated}</strong> atualizado(s), <strong>{syncAddressesResult.horus_sync.inserted}</strong> criado(s), <strong>{syncAddressesResult.horus_sync.not_found}</strong> não encontrado(s) no Horus
                       </p>
                     )}
                   </div>

@@ -63,6 +63,7 @@ class InventorySyncAddressesRequest(BaseModel):
     sync_cronuz: bool = True
     sync_horus: bool = False
     cronuz_mode: str = "replace_counted"  # "replace_counted" ou "append"
+    horus_mode: str = "replace"  # "replace" (substituir) ou "append" (concatenar com o Horus)
 
 class PinVerifyRequest(BaseModel):
     pin: str

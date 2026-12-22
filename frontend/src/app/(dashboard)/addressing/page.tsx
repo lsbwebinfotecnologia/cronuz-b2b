@@ -75,9 +75,11 @@ interface ProductAddressItem {
 
 interface HorusSyncSummary {
   attempted: boolean;
+  mode?: string;
   updated: number;
   inserted: number;
   not_found: number;
+  cronuz_synced_from_horus?: number;
   not_found_sample: string[];
   errors: string[];
 }
@@ -142,13 +144,15 @@ export default function AddressingPage() {
   const [modalQuantity, setModalQuantity] = useState<number>(0);
   const [modalIsDefault, setModalIsDefault] = useState<boolean>(true);
   const [modalSyncHorus, setModalSyncHorus] = useState<boolean>(true);
+  const [modalHorusMode, setModalHorusMode] = useState<'replace' | 'append'>('replace');
   const [modalNotes, setModalNotes] = useState<string>('');
   const [savingAddress, setSavingAddress] = useState(false);
 
-  // Modal Horus Direct (Importar Gavetas / Subir Padrões -> Horus)
+  // Modal Horus Direct (Importar Gavetas / Subir Gavetas -> Horus)
   const [horusActionModal, setHorusActionModal] = useState<'push' | 'import' | null>(null);
   const [horusActionBranchId, setHorusActionBranchId] = useState<string>('');
   const [horusActionLocal, setHorusActionLocal] = useState<string>('');
+  const [horusActionMode, setHorusActionMode] = useState<'replace' | 'append'>('replace');
   const [horusImportOverwrite, setHorusImportOverwrite] = useState<boolean>(false);
   const [runningHorusAction, setRunningHorusAction] = useState<boolean>(false);
 
@@ -157,6 +161,7 @@ export default function AddressingPage() {
   const [uploadLocalEstoque, setUploadLocalEstoque] = useState<string>('');
   const [uploadMode, setUploadMode] = useState<'append' | 'replace'>('append');
   const [uploadSyncHorus, setUploadSyncHorus] = useState<boolean>(true);
+  const [uploadHorusMode, setUploadHorusMode] = useState<'replace' | 'append'>('replace');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadSummary, setUploadSummary] = useState<UploadSummary | null>(null);
@@ -169,6 +174,7 @@ export default function AddressingPage() {
   const [collectorQtyInput, setCollectorQtyInput] = useState<number>(1);
   const [collectorIsDefault, setCollectorIsDefault] = useState<boolean>(false);
   const [collectorSyncHorus, setCollectorSyncHorus] = useState<boolean>(true);
+  const [collectorHorusMode, setCollectorHorusMode] = useState<'replace' | 'append'>('replace');
   const [collectorInstantOnline, setCollectorInstantOnline] = useState<boolean>(false);
   const [collectorTitleInput, setCollectorTitleInput] = useState<string>('');
   const [collectorNotesInput, setCollectorNotesInput] = useState<string>('');
@@ -376,6 +382,7 @@ export default function AddressingPage() {
         is_default: modalIsDefault,
         notes: modalNotes.trim() || null,
         sync_horus: horusDirectEnabled && modalSyncHorus,
+        horus_mode: modalHorusMode,
       };
 
       const url = editingItem ? `${apiUrl}/addressing/${editingItem.id}` : `${apiUrl}/addressing`;
@@ -467,6 +474,7 @@ export default function AddressingPage() {
               branch_id: Number(horusActionBranchId),
               cod_local_estoque: horusActionLocal.trim(),
               only_unsynced: false,
+              horus_mode: horusActionMode,
             }
           : {
               branch_id: Number(horusActionBranchId),
@@ -629,6 +637,7 @@ export default function AddressingPage() {
       if (uploadLocalEstoque) formData.append('cod_local_estoque', uploadLocalEstoque);
       formData.append('mode', uploadMode);
       formData.append('sync_horus', String(horusDirectEnabled && uploadSyncHorus));
+      formData.append('horus_mode', uploadHorusMode);
 
       const res = await fetch(`${apiUrl}/addressing/upload`, {
         method: 'POST',
@@ -711,6 +720,7 @@ export default function AddressingPage() {
             ],
             mode: 'append',
             sync_horus: horusDirectEnabled && collectorSyncHorus,
+            horus_mode: collectorHorusMode,
           }),
         });
         if (!res.ok) {
@@ -806,6 +816,7 @@ export default function AddressingPage() {
           items: itemsToSync,
           mode: 'append',
           sync_horus: horusDirectEnabled && collectorSyncHorus,
+          horus_mode: collectorHorusMode,
         }),
       });
 
@@ -1091,10 +1102,10 @@ export default function AddressingPage() {
                         setHorusActionModal('push');
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold transition-colors"
-                      title="Enviar todos os Endereços Padrão para as gavetas no Horus"
+                      title="Enviar gavetas concatenadas (GAV1 | GAV2) para o Horus Direct"
                     >
                       <CloudUpload className="w-4 h-4" />
-                      <span>Subir Padrões → Horus</span>
+                      <span>Subir Gavetas → Horus</span>
                     </button>
                   </>
                 )}
@@ -1440,23 +1451,68 @@ export default function AddressingPage() {
 
               {/* Opção Horus Direct */}
               {horusDirectEnabled && (
-                <label className="flex items-start gap-3 p-4 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={uploadSyncHorus}
-                    onChange={(e) => setUploadSyncHorus(e.target.checked)}
-                    className="mt-0.5 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
-                  />
-                  <div className="text-xs">
-                    <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5 text-[13px]">
-                      <Database className="w-4 h-4" />
-                      Atualizar Gavetas direto no Horus
+                <div className="p-4 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/25 space-y-3">
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={uploadSyncHorus}
+                      onChange={(e) => setUploadSyncHorus(e.target.checked)}
+                      className="mt-0.5 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                    />
+                    <div className="text-xs">
+                      <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5 text-[13px]">
+                        <Database className="w-4 h-4" />
+                        Atualizar Gavetas direto no Horus
+                      </div>
+                      <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
+                        Após importar no Cronuz, envia todas as gavetas de cada ISBN concatenadas (<strong>GAVETA1 | GAVETA2</strong>) direto para o Horus.
+                      </p>
                     </div>
-                    <p className="text-indigo-800/80 dark:text-indigo-300/80 mt-0.5">
-                      Após importar no Cronuz, envia automaticamente o <strong>Endereço Padrão</strong> (coluna <code>PADRAO=SIM</code> ou maior quantidade) de cada ISBN direto para as gavetas no Horus.
-                    </p>
-                  </div>
-                </label>
+                  </label>
+
+                  {uploadSyncHorus && (
+                    <div className="pl-7 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label
+                        className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer text-xs ${
+                          uploadHorusMode === 'replace'
+                            ? 'border-indigo-500 bg-white dark:bg-slate-900'
+                            : 'border-indigo-200/70 dark:border-indigo-800/70 bg-white/50 dark:bg-slate-900/40'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="uploadHorusMode"
+                          checked={uploadHorusMode === 'replace'}
+                          onChange={() => setUploadHorusMode('replace')}
+                          className="mt-0.5 text-indigo-600"
+                        />
+                        <div>
+                          <div className="font-bold text-slate-800 dark:text-slate-100">Substituir no Horus</div>
+                          <div className="text-slate-500 dark:text-slate-400">Grava os endereços do Cronuz substituindo o Horus.</div>
+                        </div>
+                      </label>
+                      <label
+                        className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer text-xs ${
+                          uploadHorusMode === 'append'
+                            ? 'border-indigo-500 bg-white dark:bg-slate-900'
+                            : 'border-indigo-200/70 dark:border-indigo-800/70 bg-white/50 dark:bg-slate-900/40'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="uploadHorusMode"
+                          checked={uploadHorusMode === 'append'}
+                          onChange={() => setUploadHorusMode('append')}
+                          className="mt-0.5 text-indigo-600"
+                        />
+                        <div>
+                          <div className="font-bold text-slate-800 dark:text-slate-100">Concatenar com o Horus</div>
+                          <div className="text-slate-500 dark:text-slate-400">Mantém o que já está no Horus e atualiza o Cronuz.</div>
+                        </div>
+                      </label>
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Upload Dropzone */}
@@ -1754,35 +1810,63 @@ export default function AddressingPage() {
               </div>
 
               {/* Toggles Horus Direct & Online Instantâneo */}
-              <div className="flex flex-wrap gap-3">
-                {horusDirectEnabled && (
-                  <label className="flex-1 min-w-[220px] flex items-center gap-2.5 p-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 cursor-pointer">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap gap-3">
+                  {horusDirectEnabled && (
+                    <label className="flex-1 min-w-[220px] flex items-center gap-2.5 p-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={collectorSyncHorus}
+                        onChange={(e) => setCollectorSyncHorus(e.target.checked)}
+                        className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                      />
+                      <span className="text-xs font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                        <Database className="w-3.5 h-3.5 shrink-0" />
+                        Atualizar Gaveta direto no Horus Direct
+                      </span>
+                    </label>
+                  )}
+
+                  <label className="flex-1 min-w-[220px] flex items-center gap-2.5 p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={collectorSyncHorus}
-                      onChange={(e) => setCollectorSyncHorus(e.target.checked)}
-                      className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                      checked={collectorInstantOnline}
+                      onChange={(e) => setCollectorInstantOnline(e.target.checked)}
+                      disabled={!isOnline}
+                      className="rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500 h-4 w-4"
                     />
-                    <span className="text-xs font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
-                      <Database className="w-3.5 h-3.5 shrink-0" />
-                      Atualizar Gaveta direto no Horus Direct
+                    <span className="text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5 shrink-0" />
+                      Envio imediato ao bipar (Online)
                     </span>
                   </label>
-                )}
+                </div>
 
-                <label className="flex-1 min-w-[220px] flex items-center gap-2.5 p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={collectorInstantOnline}
-                    onChange={(e) => setCollectorInstantOnline(e.target.checked)}
-                    disabled={!isOnline}
-                    className="rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500 h-4 w-4"
-                  />
-                  <span className="text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
-                    <Zap className="w-3.5 h-3.5 shrink-0" />
-                    Envio imediato ao bipar (Online)
-                  </span>
-                </label>
+                {horusDirectEnabled && collectorSyncHorus && (
+                  <div className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-xl bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-200/70 dark:border-indigo-800/60 text-xs">
+                    <span className="font-bold text-indigo-900 dark:text-indigo-200">Modo no Horus:</span>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-200">
+                      <input
+                        type="radio"
+                        name="collectorHorusMode"
+                        checked={collectorHorusMode === 'replace'}
+                        onChange={() => setCollectorHorusMode('replace')}
+                        className="text-indigo-600"
+                      />
+                      <span>Substituir (GAV1 | GAV2 do Cronuz)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-200">
+                      <input
+                        type="radio"
+                        name="collectorHorusMode"
+                        checked={collectorHorusMode === 'append'}
+                        onChange={() => setCollectorHorusMode('append')}
+                        className="text-indigo-600"
+                      />
+                      <span>Concatenar com o Horus (+ atualizar Cronuz)</span>
+                    </label>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2080,16 +2164,42 @@ export default function AddressingPage() {
                 </label>
 
                 {horusDirectEnabled && (
-                  <label className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={modalSyncHorus}
-                      onChange={(e) => setModalSyncHorus(e.target.checked)}
-                      className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
-                    />
-                    <Database className="w-3.5 h-3.5" />
-                    <span>Atualizar Gaveta direto no Horus</span>
-                  </label>
+                  <div className="space-y-2">
+                    <label className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={modalSyncHorus}
+                        onChange={(e) => setModalSyncHorus(e.target.checked)}
+                        className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                      />
+                      <Database className="w-3.5 h-3.5" />
+                      <span>Atualizar Gaveta direto no Horus (concatena múltiplas gavetas)</span>
+                    </label>
+                    {modalSyncHorus && (
+                      <div className="pl-6 flex flex-wrap gap-3 text-xs text-slate-600 dark:text-slate-300">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="modalHorusMode"
+                            checked={modalHorusMode === 'replace'}
+                            onChange={() => setModalHorusMode('replace')}
+                            className="text-indigo-600"
+                          />
+                          <span>Substituir no Horus</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="modalHorusMode"
+                            checked={modalHorusMode === 'append'}
+                            onChange={() => setModalHorusMode('append')}
+                            className="text-indigo-600"
+                          />
+                          <span>Concatenar com o Horus</span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -2168,7 +2278,7 @@ export default function AddressingPage() {
                   <CloudDownload className="w-4 h-4 text-teal-600" />
                 )}
                 {horusActionModal === 'push'
-                  ? 'Subir Endereços Padrão → Horus Direct'
+                  ? 'Subir Gavetas → Horus Direct'
                   : 'Importar Gavetas do Horus Direct'}
               </h3>
               <button
@@ -2182,8 +2292,8 @@ export default function AddressingPage() {
             <form onSubmit={handleHorusBatchAction} className="p-4 space-y-4">
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 {horusActionModal === 'push'
-                  ? 'Envia todos os endereços marcados como Padrão Horus (★) da filial e local selecionados diretamente para as gavetas no Horus.'
-                  : 'Consulta todas as gavetas já preenchidas no Horus (junto ao saldo do local) e importa para o Endereçamento do Cronuz.'}
+                  ? 'Envia as prateleiras cadastradas da filial e local selecionados para o Horus. Itens com mais de um endereço são concatenados automaticamente como GAVETA1 | GAVETA2 (até 50 caracteres).'
+                  : 'Consulta todas as gavetas já preenchidas no Horus (junto ao saldo do local) e importa para o Endereçamento do Cronuz, separando automaticamente gavetas concatenadas com "|".'}
               </p>
 
               <div>
@@ -2238,6 +2348,63 @@ export default function AddressingPage() {
                   />
                 )}
               </div>
+
+              {horusActionModal === 'push' && (
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Como atualizar o que já está no Horus?
+                  </label>
+                  <div className="grid grid-cols-1 gap-2">
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer text-xs transition-colors ${
+                        horusActionMode === 'replace'
+                          ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="horusActionMode"
+                        checked={horusActionMode === 'replace'}
+                        onChange={() => setHorusActionMode('replace')}
+                        className="mt-0.5 text-indigo-600"
+                      />
+                      <div>
+                        <div className="font-bold text-slate-800 dark:text-slate-100">
+                          Substituir no Horus
+                        </div>
+                        <div className="text-slate-500 dark:text-slate-400 mt-0.5">
+                          Grava no Horus exatamente as prateleiras cadastradas no Cronuz (ex.: <strong>GAV1 | GAV2</strong>).
+                        </div>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer text-xs transition-colors ${
+                        horusActionMode === 'append'
+                          ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="horusActionMode"
+                        checked={horusActionMode === 'append'}
+                        onChange={() => setHorusActionMode('append')}
+                        className="mt-0.5 text-indigo-600"
+                      />
+                      <div>
+                        <div className="font-bold text-slate-800 dark:text-slate-100">
+                          Concatenar com o que já está no Horus
+                        </div>
+                        <div className="text-slate-500 dark:text-slate-400 mt-0.5">
+                          Mantém as gavetas atuais do Horus e acrescenta as novas (<strong>GAV_HORUS | NOVA</strong>), incorporando as anteriores automaticamente no Cronuz.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              )}
 
               {horusActionModal === 'import' && (
                 <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
