@@ -1,6 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from sqlalchemy.orm import Session
 from typing import Optional, List, Dict, Any
+import asyncio
+import time
 import httpx
 from datetime import datetime
 from pydantic import BaseModel
@@ -410,42 +412,64 @@ def __upsert_bookinfo_order_local(db: Session, company_id: int, customer_id: int
     return new_order
 
 
-async def _get_customer_financial_summary(db: Session, company_id: int, customer: Any, settings: Optional[Any]) -> dict:
+_CONSIGN_SUMMARY_CACHE: Dict[tuple, tuple] = {}
+_CONSIGN_SUMMARY_TTL_SECONDS = 180.0
+
+
+async def _get_customer_financial_summary(
+    db: Session,
+    company_id: int,
+    customer: Any,
+    settings: Optional[Any],
+    company: Optional[Any] = None,
+) -> dict:
     if not customer:
         return {}
     consign_items = 0
     consign_val = 0.0
-    try:
-        from app.integrators.horus_clients import HorusClients
-        company = db.query(Company).filter(Company.id == company_id).first()
-        id_guid = getattr(customer, "id_guid", None) or (getattr(settings, "horus_default_b2b_guid", None) if settings else "")
-        if id_guid and company and company.document and customer.document:
-            h_client = HorusClients(db, company_id)
-            res_consign = await h_client.get_consignment_summary(
-                cnpj_destino=company.document,
-                cnpj_cliente=customer.document,
-                id_guid=id_guid,
-                limit=50
-            )
-            await h_client.close()
-            if isinstance(res_consign, list):
-                for ctr in res_consign:
-                    if isinstance(ctr, dict) and not ctr.get("Falha"):
-                        consign_items += int(ctr.get("SALDO_ITENS", 0) or 0)
-                        val_str = str(ctr.get("VLR_TOTAL_LIQUIDO", 0) or 0).replace(",", ".")
-                        try:
-                            consign_val += float(val_str)
-                        except Exception:
-                            pass
-            elif isinstance(res_consign, dict) and not res_consign.get("Falha"):
-                consign_items = int(res_consign.get("SALDO_ITENS", 0) or 0)
-                val_str = str(res_consign.get("VLR_TOTAL_LIQUIDO", 0) or 0).replace(",", ".")
+    cache_key = (int(company_id), int(getattr(customer, "id", 0) or 0))
+    now_ts = time.monotonic()
+    cached = _CONSIGN_SUMMARY_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < _CONSIGN_SUMMARY_TTL_SECONDS:
+        consign_items, consign_val = cached[1], cached[2]
+    else:
+        try:
+            from app.integrators.horus_clients import HorusClients
+            comp_obj = company or db.query(Company).filter(Company.id == company_id).first()
+            id_guid = getattr(customer, "id_guid", None) or (getattr(settings, "horus_default_b2b_guid", None) if settings else "")
+            if id_guid and comp_obj and comp_obj.document and customer.document:
+                h_client = HorusClients(db, company_id)
                 try:
-                    consign_val = float(val_str)
-                except Exception:
-                    pass
-    except Exception as e:
-        print(f"[_get_customer_financial_summary] Erro ao consultar saldo consignado: {e}")
+                    res_consign = await asyncio.wait_for(
+                        h_client.get_consignment_summary(
+                            cnpj_destino=comp_obj.document,
+                            cnpj_cliente=customer.document,
+                            id_guid=id_guid,
+                            limit=50
+                        ),
+                        timeout=4.0,
+                    )
+                finally:
+                    await h_client.close()
+                if isinstance(res_consign, list):
+                    for ctr in res_consign:
+                        if isinstance(ctr, dict) and not ctr.get("Falha"):
+                            consign_items += int(ctr.get("SALDO_ITENS", 0) or 0)
+                            val_str = str(ctr.get("VLR_TOTAL_LIQUIDO", 0) or 0).replace(",", ".")
+                            try:
+                                consign_val += float(val_str)
+                            except Exception:
+                                pass
+                elif isinstance(res_consign, dict) and not res_consign.get("Falha"):
+                    consign_items = int(res_consign.get("SALDO_ITENS", 0) or 0)
+                    val_str = str(res_consign.get("VLR_TOTAL_LIQUIDO", 0) or 0).replace(",", ".")
+                    try:
+                        consign_val = float(val_str)
+                    except Exception:
+                        pass
+                _CONSIGN_SUMMARY_CACHE[cache_key] = (now_ts, consign_items, consign_val)
+        except Exception as e:
+            print(f"[_get_customer_financial_summary] Aviso/timeout ao consultar saldo consignado: {e}")
 
     credit_limit = float(getattr(customer, "credit_limit", 0.0) or 0.0)
     open_debts = float(getattr(customer, "open_debts", 0.0) or 0.0)
@@ -473,33 +497,76 @@ async def get_order_detail(
 ):
     if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
         raise HTTPException(status_code=403, detail="Acesso restrito.")
-        
+
+    # 1. Carrega registros locais no PostgreSQL (~2ms) ANTES das chamadas externas para paralelizar tudo
+    local_order = db.query(Order).filter(
+        Order.external_id == order_id,
+        Order.company_id == current_user.company_id,
+        Order.origin == "bookinfo"
+    ).first()
+
+    target_company_id = local_order.company_id if local_order else current_user.company_id
+    company = db.query(Company).filter(Company.id == target_company_id).first()
+    cmp_settings = db.query(CompanySettings).filter(CompanySettings.company_id == target_company_id).first()
+    customer = db.query(Customer).filter(Customer.id == local_order.customer_id).first() if local_order else None
+
     async with get_bookinfo_client(current_user.company_id, db) as client:
         try:
-            response = await client.get(f"/pedido/{order_id}")
-            response.raise_for_status()
-            bookinfo_data = response.json()
-            
-            # Fetch local data
-            
-            # First, try to find the local order to get customer and company
-            local_order = db.query(Order).filter(
-                Order.external_id == order_id, 
-                Order.company_id == current_user.company_id,
-                Order.origin == "bookinfo"
-            ).first()
-            
-            customer_data = {}
-            company_data = {}
+            # 2. Executa Bookinfo + status Horus + resumo consignado em PARALELO (reduz latência de ~15s para ~1-2s)
+            async def _fetch_bookinfo_order():
+                resp = await client.get(f"/pedido/{order_id}")
+                resp.raise_for_status()
+                return resp.json()
+
+            async def _fetch_horus_status_order():
+                if not local_order or not local_order.horus_pedido_venda:
+                    return None
+                from app.integrators.horus_orders import HorusOrders
+                horus_client = HorusOrders(db, current_user.company_id)
+                try:
+                    cnpj_dest = (company.document if company and company.document else None) or (cmp_settings.horus_branch if cmp_settings else None)
+                    return await asyncio.wait_for(
+                        horus_client.get_order(
+                            id_doc=customer.document if customer else None,
+                            id_guid=customer.id_guid if customer else None,
+                            cnpj_destino=cnpj_dest,
+                            cod_pedido_origem=None,
+                            cod_ped_venda=local_order.horus_pedido_venda,
+                            ignore_customer_context=True,
+                            include_invoice=not bool(local_order.invoice_xml),
+                        ),
+                        timeout=8.0,
+                    )
+                except Exception as e:
+                    print(f"[get_order_detail] Aviso/timeout ao consultar status Horus #{local_order.horus_pedido_venda}: {e}")
+                    return None
+                finally:
+                    await horus_client.close()
+
+            async def _fetch_fin_summary():
+                if not customer:
+                    return {}
+                return await _get_customer_financial_summary(db, current_user.company_id, customer, cmp_settings, company=company)
+
+            bookinfo_data, h_order, customer_data = await asyncio.gather(
+                _fetch_bookinfo_order(),
+                _fetch_horus_status_order(),
+                _fetch_fin_summary(),
+            )
+
+            company_data = {
+                "name": company.name,
+                "document": company.document
+            } if company else {}
             order_internal = {}
             timeline = []
-            
+
             if local_order:
                 ref_cli = str(
-                    bookinfo_data.get("pedidoCliente") or 
-                    bookinfo_data.get("numero") or 
-                    bookinfo_data.get("idReference") or 
-                    bookinfo_data.get("referencia") or 
+                    bookinfo_data.get("pedidoCliente") or
+                    bookinfo_data.get("numero") or
+                    bookinfo_data.get("idReference") or
+                    bookinfo_data.get("referencia") or
                     ""
                 ).strip()
                 if ref_cli and (not local_order.customer_order_ref or not local_order.partner_reference):
@@ -541,54 +608,55 @@ async def get_order_detail(
                     for it in analysed_items_db
                 ]
 
-                customer = db.query(Customer).filter(Customer.id == local_order.customer_id).first()
-                company = db.query(Company).filter(Company.id == local_order.company_id).first()
-                cmp_settings = db.query(CompanySettings).filter(
-                    CompanySettings.company_id == (local_order.company_id if local_order else current_user.company_id)
-                ).first()
-
                 horus_status = None
                 horus_invoice = local_order.invoice_number or None
-                if local_order.horus_pedido_venda:
-                    try:
-                        from app.integrators.horus_orders import HorusOrders
-                        horus_client = HorusOrders(db, current_user.company_id)
-                        cnpj_dest = (company.document if company and company.document else None) or (cmp_settings.horus_branch if cmp_settings else None)
-                        h_order = await horus_client.get_order(
-                            id_doc=customer.document if customer else None,
-                            id_guid=customer.id_guid if customer else None,
-                            cnpj_destino=cnpj_dest,
-                            cod_pedido_origem=None,
-                            cod_ped_venda=local_order.horus_pedido_venda,
-                            ignore_customer_context=True
-                        )
-                        await horus_client.close()
-                        if h_order:
-                            h_data = h_order[0] if isinstance(h_order, list) else h_order
-                            if isinstance(h_data, dict):
-                                horus_status = (h_data.get("STATUS_PEDIDO_VENDA") or h_data.get("STATUS_PEDIDO") or "").strip().upper()
-                                nf_data = h_data.get("NOTA_FISCAL")
-                                if isinstance(nf_data, dict):
-                                    nro_nf = str(nf_data.get("NRO_NOTA_FISCAL") or "").strip()
-                                    chave_nfe = str(nf_data.get("CHAVE_ACESSO_NFE") or "").strip()
-                                    xml_b64 = nf_data.get("XML_Base64")
-                                    dirty_nf = False
-                                    if nro_nf and local_order.invoice_number != nro_nf:
-                                        local_order.invoice_number = nro_nf
-                                        dirty_nf = True
-                                    if chave_nfe and local_order.invoice_key != chave_nfe:
-                                        local_order.invoice_key = chave_nfe
-                                        dirty_nf = True
-                                    if xml_b64 and not local_order.invoice_xml:
-                                        local_order.invoice_xml = xml_b64
-                                        dirty_nf = True
-                                    if dirty_nf:
-                                        db.commit()
-                                    horus_invoice = nro_nf or local_order.invoice_number or ("Emitida" if xml_b64 else None)
-                                elif nf_data:
-                                    horus_invoice = local_order.invoice_number or str(nf_data)
-                    except Exception as e:
-                        print(f"[get_order_detail] Erro ao consultar status Horus #{local_order.horus_pedido_venda}: {e}")
+                if h_order:
+                    h_data = h_order[0] if isinstance(h_order, list) else h_order
+                    if isinstance(h_data, dict):
+                        horus_status = (h_data.get("STATUS_PEDIDO_VENDA") or h_data.get("STATUS_PEDIDO") or "").strip().upper()
+                        nf_data = h_data.get("NOTA_FISCAL")
+                        if isinstance(nf_data, dict):
+                            nro_nf = str(nf_data.get("NRO_NOTA_FISCAL") or "").strip()
+                            chave_nfe = str(nf_data.get("CHAVE_ACESSO_NFE") or "").strip()
+                            xml_b64 = nf_data.get("XML_Base64")
+                            dirty_nf = False
+                            if nro_nf and local_order.invoice_number != nro_nf:
+                                local_order.invoice_number = nro_nf
+                                dirty_nf = True
+                            if chave_nfe and local_order.invoice_key != chave_nfe:
+                                local_order.invoice_key = chave_nfe
+                                dirty_nf = True
+                            if xml_b64 and not local_order.invoice_xml:
+                                local_order.invoice_xml = xml_b64
+                                dirty_nf = True
+                            if dirty_nf:
+                                db.commit()
+                            horus_invoice = nro_nf or local_order.invoice_number or ("Emitida" if xml_b64 else None)
+                        elif nf_data:
+                            horus_invoice = local_order.invoice_number or str(nf_data)
+
+                logs_q = db.query(OrderLog).filter(OrderLog.order_id == local_order.id).order_by(OrderLog.created_at.asc()).all()
+                timeline = [
+                    {
+                        "id": l.id,
+                        "old_status": l.old_status,
+                        "new_status": l.new_status,
+                        "note": getattr(l, "note", None),
+                        "created_at": l.created_at.isoformat() if l.created_at else None
+                    }
+                    for l in logs_q
+                ]
+
+                horus_send_audit = None
+                for l in reversed(logs_q):
+                    note_txt = str(getattr(l, "note", "") or "")
+                    if "Integrado ao Hórus:" in note_txt:
+                        horus_send_audit = {
+                            "used_order_discount": "EXCEÇÃO COMERCIAL" in note_txt or "VLR_LIQUIDO" in note_txt,
+                            "note": note_txt,
+                            "created_at": l.created_at.isoformat() if l.created_at else None,
+                        }
+                        break
 
                 order_internal = {
                     "id": local_order.id,
@@ -597,6 +665,7 @@ async def get_order_detail(
                     "horus_pedido_venda": local_order.horus_pedido_venda,
                     "horus_status": horus_status,
                     "horus_invoice": horus_invoice,
+                    "horus_send_audit": horus_send_audit,
                     "invoice_number": local_order.invoice_number,
                     "invoice_key": local_order.invoice_key,
                     "has_invoice_xml": bool(local_order.invoice_xml),
@@ -606,32 +675,8 @@ async def get_order_detail(
                     "validated_items_partner": local_order.validated_items_partner,
                     "analysed_items": analysed_items_list,
                 }
-                
-                cmp_settings = db.query(CompanySettings).filter(
-                    CompanySettings.company_id == (local_order.company_id if local_order else current_user.company_id)
-                ).first()
-                if customer:
-                    customer_data = await _get_customer_financial_summary(db, current_user.company_id, customer, cmp_settings)
-                
-                if company:
-                    company_data = {
-                        "name": company.name,
-                        "document": company.document
-                    }
-                    
-                logs_q = db.query(OrderLog).filter(OrderLog.order_id == local_order.id).order_by(OrderLog.created_at.asc()).all()
-                timeline = [
-                    {
-                        "id": l.id,
-                        "old_status": l.old_status,
-                        "new_status": l.new_status,
-                        "created_at": l.created_at.isoformat() if l.created_at else None
-                    }
-                    for l in logs_q
-                ]
             else:
                 # If not locally imported yet, let's at least try to find the customer by CNPJ
-                cmp_settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
                 cnpj_str = bookinfo_data.get("cnpjComprador", "")
                 if cnpj_str:
                     clean_cnpj = "".join(filter(str.isdigit, str(cnpj_str)))
@@ -639,20 +684,9 @@ async def get_order_detail(
                         Customer.document == clean_cnpj,
                         Customer.company_id == current_user.company_id
                     ).first()
-                    
                     if customer:
-                        customer_data = await _get_customer_financial_summary(db, current_user.company_id, customer, cmp_settings)
-                        
-                company = db.query(Company).filter(Company.id == current_user.company_id).first()
-                if company:
-                    company_data = {
-                        "name": company.name,
-                        "document": company.document
-                    }
+                        customer_data = await _get_customer_financial_summary(db, current_user.company_id, customer, cmp_settings, company=company)
 
-            cmp_settings = db.query(CompanySettings).filter(
-                CompanySettings.company_id == (local_order.company_id if local_order else current_user.company_id)
-            ).first()
             settings_data = {
                 "bookinfo_analysis_timing": cmp_settings.bookinfo_analysis_timing if cmp_settings and cmp_settings.bookinfo_analysis_timing else "BEFORE_CONFERENCE",
                 "bookinfo_min_stock_buffer": cmp_settings.bookinfo_min_stock_buffer if cmp_settings else 0,
@@ -1186,12 +1220,16 @@ async def evaluate_submit(
             raise HTTPException(status_code=400, detail="Pedido já integrado ao Horus ERP. Modificações bloqueadas.")
 
     # Sanitiza situações internas para os códigos aceitos pela API Bookinfo
+    # Nota: ITEM_REJEITADO é um enum oficial da Bookinfo; apenas SEM_CADASTRO_ERP é interno do Cronuz.
     sanitized_items = []
     for it in payload.items:
         it_dict = it if isinstance(it, dict) else (it.dict() if hasattr(it, "dict") else dict(it))
         sit = str(it_dict.get("status") or "").upper()
-        if sit in ["SEM_CADASTRO_ERP", "ITEM_REJEITADO"]:
+        if sit == "SEM_CADASTRO_ERP":
             it_dict["status"] = "ITEM_NAO_COMERCIALIZADO"
+            it_dict["quantidadeEfetiva"] = 0
+        elif sit == "ITEM_REJEITADO":
+            it_dict["status"] = "ITEM_REJEITADO"
             it_dict["quantidadeEfetiva"] = 0
         sanitized_items.append(it_dict)
 
@@ -1295,15 +1333,16 @@ async def send_bookinfo_order_to_horus(
     ).first()
 
     # Se ainda não estiver espelhado localmente, busca na Bookinfo e cria
+    bk_data_prefetched: Optional[Dict[str, Any]] = None
     if not local_order:
         async with get_bookinfo_client(current_user.company_id, db) as client:
             resp = await client.get(f"/pedido/{order_id}")
             if resp.status_code != 200:
                 raise HTTPException(status_code=404, detail="Pedido não localizado na Bookinfo.")
-            bk_data = resp.json()
+            bk_data_prefetched = resp.json()
             
             # Localiza ou valida o cliente
-            cnpj_str = bk_data.get("cnpjComprador", "")
+            cnpj_str = bk_data_prefetched.get("cnpjComprador", "")
             clean_cnpj = "".join(filter(str.isdigit, str(cnpj_str)))
             customer = db.query(Customer).filter(
                 Customer.document == clean_cnpj,
@@ -1312,10 +1351,10 @@ async def send_bookinfo_order_to_horus(
             if not customer:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Cliente {bk_data.get('nomeComprador')} (CNPJ: {clean_cnpj}) não encontrado na base Cronuz. Cadastre-o primeiro."
+                    detail=f"Cliente {bk_data_prefetched.get('nomeComprador')} (CNPJ: {clean_cnpj}) não encontrado na base Cronuz. Cadastre-o primeiro."
                 )
 
-            local_order = __upsert_bookinfo_order_local(db, current_user.company_id, customer.id, bk_data)
+            local_order = __upsert_bookinfo_order_local(db, current_user.company_id, customer.id, bk_data_prefetched)
 
     if local_order.horus_pedido_venda:
         return {
@@ -1324,18 +1363,18 @@ async def send_bookinfo_order_to_horus(
             "message": f"Pedido já integrado ao Hórus (#{local_order.horus_pedido_venda})"
         }
 
-    # Garante que a REF (pedidoCliente) esteja preenchida antes do envio ao ERP
-    if not local_order.customer_order_ref:
+    # Garante que a REF (pedidoCliente) esteja preenchida antes do envio ao ERP (sem repetir GET se já buscou)
+    if not local_order.customer_order_ref and bk_data_prefetched is None:
         try:
             async with get_bookinfo_client(current_user.company_id, db) as client:
-                resp = await client.get(f"/pedido/{order_id}")
+                resp = await client.get(f"/pedido/{order_id}", timeout=6.0)
                 if resp.status_code == 200:
-                    bk_data = resp.json()
+                    bk_data_prefetched = resp.json()
                     ref_cli = str(
-                        bk_data.get("pedidoCliente") or 
-                        bk_data.get("numero") or 
-                        bk_data.get("idReference") or 
-                        bk_data.get("referencia") or 
+                        bk_data_prefetched.get("pedidoCliente") or 
+                        bk_data_prefetched.get("numero") or 
+                        bk_data_prefetched.get("idReference") or 
+                        bk_data_prefetched.get("referencia") or 
                         ""
                     ).strip()
                     if ref_cli:
@@ -1345,24 +1384,26 @@ async def send_bookinfo_order_to_horus(
         except Exception as _e:
             print(f"[send_bookinfo_order_to_horus] Aviso ao buscar REF: {_e}")
 
-    # Garante pré-análise preliminar se Pós-Conferência OU se o envio usar desconto do pedido (precisa de price_gross/partner_discount)
+    # Só executa pré-análise automática se o pedido AINDA NÃO foi analisado (evita re-análise lenta desnecessária
+    # quando 1 item sem cadastro no ERP tem price_gross=0)
     settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
     is_post_conf = bool(settings and getattr(settings, "bookinfo_analysis_timing", "BEFORE_CONFERENCE") == "AFTER_CONFERENCE")
-    needs_price_analysis = use_order_discount and any(float(it.price_gross or 0) <= 0 for it in (local_order.items or []))
-    if (is_post_conf and not any(it.partner_situation for it in (local_order.items or []))) or needs_price_analysis:
+    already_analysed = any(it.analysed_at is not None or it.partner_situation for it in (local_order.items or []))
+    if (is_post_conf or use_order_discount) and not already_analysed:
         try:
             await _auto_analyse_items(local_order, settings, db)
             db.refresh(local_order)
         except Exception as _an_err:
             print(f"[send_bookinfo_order_to_horus] Aviso ao pré-analisar itens antes do envio: {_an_err}")
 
-    # Executa o envio para o Hórus
+    # Executa o envio para o Hórus (100% via API REST TServerB2B)
     supervisor_operator = (current_user.name or current_user.email or "").strip() if use_order_discount else None
     res = await send_order_to_horus(
         local_order,
         db,
         use_order_discount=use_order_discount,
         supervisor_authorized_by=supervisor_operator,
+        prefetched_bookinfo_data=bk_data_prefetched,
     )
     if not res.get("success"):
         raise HTTPException(
@@ -1370,8 +1411,10 @@ async def send_bookinfo_order_to_horus(
             detail=res.get("detail") or "Falha ao enviar pedido ao Hórus ERP."
         )
 
+    total_net_sent = res.get("total_net_sent")
+    net_summary = f" — Total líquido enviado: R$ {total_net_sent:.2f}" if (use_order_discount and total_net_sent is not None) else ""
     suffix_msg = (
-        " aplicando desconto do pedido (VLR_LIQUIDO — autorizado por Supervisor Comercial)"
+        f" aplicando desconto do pedido (VLR_LIQUIDO — autorizado por Supervisor Comercial{net_summary})"
         if use_order_discount
         else ""
     )
@@ -1379,7 +1422,190 @@ async def send_bookinfo_order_to_horus(
         "success": True,
         "horus_pedido_venda": local_order.horus_pedido_venda,
         "used_order_discount": use_order_discount,
+        "items_sent": res.get("items_sent"),
+        "total_net_sent": total_net_sent,
+        "sent_items_audit": res.get("sent_items_audit") or [],
         "message": f"Pedido enviado ao Hórus com sucesso (#{local_order.horus_pedido_venda}){suffix_msg}!"
+    }
+
+
+class CancelBookinfoOrderRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+@router.post("/orders/{order_id}/cancel")
+async def cancel_bookinfo_order(
+    order_id: str,
+    payload: Optional[CancelBookinfoOrderRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Cancela / Recusa um pedido diretamente na plataforma Bookinfo via API oficial:
+    1) Marca TODOS os itens do pedido como `ITEM_REJEITADO` (`quantidadeEfetiva = 0`)
+       via `POST /pedido/{id}/avaliacao` (enum oficial do Swagger BookHub Core API);
+    2) Atualiza o status do pedido na Bookinfo para `RECUSADO` via
+       `PUT /pedido/{id}/avaliacao/RECUSADO` (mesmo se já estiver `PROCESSADO`);
+    3) Atualiza todos os itens locais para `item_rejeitado` e o pedido local para `CANCELLED`.
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    reason_clean = (payload.reason or "").strip()[:300] if payload else ""
+    operator_tag = (current_user.name or current_user.email or "Operador").strip()
+
+    local_order = db.query(Order).filter(
+        Order.company_id == current_user.company_id,
+        Order.external_id == order_id,
+        Order.origin == "bookinfo",
+    ).first()
+
+    local_items_by_isbn: Dict[str, OrderItem] = {}
+    if local_order:
+        for it in (local_order.items or []):
+            isbn_key = str(it.ean_isbn or "").strip()
+            if isbn_key:
+                local_items_by_isbn[isbn_key] = it
+
+    def _extract_bookinfo_err(resp_obj) -> str:
+        try:
+            err_json = resp_obj.json()
+            if isinstance(err_json, dict):
+                return str(err_json.get("message") or err_json.get("error") or resp_obj.text)
+            return resp_obj.text
+        except Exception:
+            return resp_obj.text
+
+    reject_payload: List[Dict[str, Any]] = []
+
+    async with get_bookinfo_client(current_user.company_id, db) as client:
+        try:
+            # 1. Busca os itens atuais direto na Bookinfo para garantir que TODOS os ISBNs sejam rejeitados
+            bk_order_items: List[Dict[str, Any]] = []
+            try:
+                get_resp = await client.get(f"/pedido/{order_id}")
+                if get_resp.status_code == 200:
+                    bk_data = get_resp.json()
+                    if isinstance(bk_data, dict) and isinstance(bk_data.get("itens"), list):
+                        bk_order_items = bk_data.get("itens") or []
+            except Exception as e_get:
+                logger.warning(f"[BOOKINFO CANCEL] Falha ao buscar itens na Bookinfo para {order_id} (usando itens locais): {e_get}")
+
+            seen_isbns = set()
+            for bk_it in bk_order_items:
+                isbn = str(bk_it.get("isbn13") or "").strip()
+                if not isbn or isbn in seen_isbns:
+                    continue
+                seen_isbns.add(isbn)
+                loc_it = local_items_by_isbn.get(isbn)
+                preco_capa = float(
+                    (loc_it.price_gross if loc_it and (loc_it.price_gross or 0) > 0 else None)
+                    or bk_it.get("precoCapa")
+                    or (loc_it.unit_price if loc_it and (loc_it.unit_price or 0) > 0 else 0.0)
+                    or 0.0
+                )
+                desconto_efetivo = float(
+                    (loc_it.partner_discount if loc_it and loc_it.partner_discount is not None else None)
+                    or bk_it.get("descontoProposto")
+                    or 0.0
+                )
+                reject_payload.append({
+                    "isbn13": isbn,
+                    "quantidadeEfetiva": 0,
+                    "status": "ITEM_REJEITADO",
+                    "descontoEfetivo": desconto_efetivo,
+                    "precoCapa": round(preco_capa, 2),
+                })
+
+            # Fallback/complemento com itens locais caso GET /pedido/{id} não tenha retornado algum ISBN
+            for isbn, loc_it in local_items_by_isbn.items():
+                if isbn in seen_isbns:
+                    continue
+                seen_isbns.add(isbn)
+                preco_capa = float(loc_it.price_gross or loc_it.unit_price or 0.0)
+                desconto_efetivo = float(loc_it.partner_discount or 0.0)
+                reject_payload.append({
+                    "isbn13": isbn,
+                    "quantidadeEfetiva": 0,
+                    "status": "ITEM_REJEITADO",
+                    "descontoEfetivo": desconto_efetivo,
+                    "precoCapa": round(preco_capa, 2),
+                })
+
+            # 2. Envia a avaliação marcando TODOS os itens como ITEM_REJEITADO (quantidadeEfetiva = 0)
+            if reject_payload:
+                eval_resp = await client.post(f"/pedido/{order_id}/avaliacao", json=reject_payload)
+                if eval_resp.status_code not in (200, 201, 204):
+                    err_txt = _extract_bookinfo_err(eval_resp)
+                    raise HTTPException(
+                        status_code=400 if eval_resp.status_code < 500 else 502,
+                        detail=(
+                            f"A Bookinfo recusou a rejeição dos itens (ITEM_REJEITADO - HTTP {eval_resp.status_code}): "
+                            f"{err_txt or 'Verifique se o pedido já está faturado/concluído na Bookinfo.'}"
+                        ),
+                    )
+
+            # 3. Atualiza o status do cabeçalho do pedido na Bookinfo para RECUSADO
+            resp = await client.put(f"/pedido/{order_id}/avaliacao/RECUSADO")
+            if resp.status_code not in (200, 201, 204):
+                err_txt = _extract_bookinfo_err(resp)
+                raise HTTPException(
+                    status_code=400 if resp.status_code < 500 else 502,
+                    detail=(
+                        f"Itens marcados como ITEM_REJEITADO, mas a Bookinfo recusou o status RECUSADO no pedido "
+                        f"(HTTP {resp.status_code}): {err_txt or 'Verifique o status atual na Bookinfo.'}"
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Falha ao comunicar cancelamento à API da Bookinfo: {str(e)}",
+            )
+
+    horus_warning = None
+    if local_order:
+        old_status = local_order.status
+        local_order.status = "CANCELLED"
+        local_order.subtotal = 0.0
+        local_order.total = 0.0
+        for it in (local_order.items or []):
+            it.partner_situation = "item_rejeitado"
+            it.quantity = 0
+            it.quantity_fulfilled = 0
+            it.total_price = 0.0
+            it.sit_manual_change = True
+            it.situation_detail = "Rejeitado no cancelamento do pedido na Bookinfo"
+
+        reason_part = f" | Motivo: {reason_clean}" if reason_clean else ""
+        db.add(
+            OrderLog(
+                order_id=local_order.id,
+                old_status=old_status,
+                new_status="CANCELLED",
+                note=(
+                    f"Pedido cancelado/recusado na Bookinfo ({len(reject_payload)} item(ns) marcados como "
+                    f"ITEM_REJEITADO e pedido marcado como RECUSADO) por {operator_tag}{reason_part}"
+                ),
+            )
+        )
+        db.commit()
+        if local_order.horus_pedido_venda:
+            horus_warning = (
+                f"Atenção: este pedido já possuía o pedido #{local_order.horus_pedido_venda} no Hórus ERP. "
+                f"Caso ainda esteja em aberto no ERP, cancele-o também no Hórus."
+            )
+
+    return {
+        "success": True,
+        "bookinfo_status": "RECUSADO",
+        "items_rejected": len(reject_payload),
+        "horus_warning": horus_warning,
+        "message": (
+            f"Pedido cancelado na Bookinfo: {len(reject_payload)} item(ns) marcados como ITEM_REJEITADO "
+            f"e status do pedido alterado para RECUSADO."
+        ),
     }
 
 
@@ -3503,7 +3729,7 @@ async def _auto_submit_bookinfo_evaluation(order: Order, db: Session):
         sit = str(it.partner_situation or "sem_estoque").upper()
         if sit in ["SEM_CADASTRO_ERP", "ITEM_REJEITADO", "ESGOTADO", "FORA_CATALOGO", "ITEM_NAO_COMERCIALIZADO", "SEM_ESTOQUE"]:
             effective_qty = 0
-            send_status = "ITEM_NAO_COMERCIALIZADO" if sit in ["SEM_CADASTRO_ERP", "ITEM_REJEITADO"] else sit
+            send_status = "ITEM_NAO_COMERCIALIZADO" if sit == "SEM_CADASTRO_ERP" else sit
         else:
             effective_qty = it.quantity_fulfilled if (it.quantity_fulfilled and it.quantity_fulfilled > 0) else max(0, min(it.quantity_requested, it.available_qty or it.quantity_requested))
             send_status = sit

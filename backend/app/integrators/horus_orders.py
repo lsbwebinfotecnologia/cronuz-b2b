@@ -4,7 +4,17 @@ from app.integrators.horus import HorusClient
 
 class HorusOrders(HorusClient):
     
-    async def get_order(self, id_doc: str, id_guid: str, cnpj_destino: str, cod_pedido_origem: Union[str, int, None] = None, limit: int = 0, cod_ped_venda: Optional[str] = None, ignore_customer_context: bool = False) -> Any:
+    async def get_order(
+        self,
+        id_doc: str,
+        id_guid: str,
+        cnpj_destino: str,
+        cod_pedido_origem: Union[str, int, None] = None,
+        limit: int = 0,
+        cod_ped_venda: Optional[str] = None,
+        ignore_customer_context: bool = False,
+        include_invoice: bool = True,
+    ) -> Any:
         """
         Translates getOrder from HsOrders.php
         """
@@ -83,6 +93,13 @@ class HorusOrders(HorusClient):
                     order_data = sorted_list[0]
                 except Exception:
                     order_data = result[0]
+
+            # Buscar nota fiscal apenas quando solicitado e o status comportar NF emitida
+            order_status_up = str(order_data.get("STATUS_PEDIDO_VENDA") or order_data.get("STATUS_PEDIDO") or "").strip().upper()
+            non_invoiced_statuses = {"NOV", "DIG", "LAP", "LIB", "LEX", "IMP", "CON", "LFT", "CAN"}
+            if not include_invoice or (order_status_up and order_status_up in non_invoiced_statuses):
+                order_data["NOTA_FISCAL"] = None
+                return order_data
 
             # Buscar nota fiscal
             nf_params = {}
