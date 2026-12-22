@@ -354,11 +354,16 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
         const msg = data.detail || 'Falha ao cancelar pedido na Bookinfo.';
         setCancelBookinfoError(msg);
         toast.error(msg);
+        // Garante sincronização da tela caso os itens já tenham sido atualizados na Bookinfo
+        await fetchOrderDetails(true);
         return;
       }
       setShowCancelBookinfoModal(false);
       setCancelBookinfoReason('');
-      toast.success(data.message || 'Pedido cancelado/recusado na Bookinfo com sucesso!');
+      toast.success(data.message || 'Pedido cancelado/recusado na Bookinfo com sucesso!', { duration: 7000 });
+      if (data.bookinfo_note) {
+        toast.info(data.bookinfo_note, { duration: 9000 });
+      }
       if (data.horus_warning) {
         toast.warning(data.horus_warning, { duration: 10000 });
       }
@@ -2374,7 +2379,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                 <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <span>
-                    Este pedido já está como <strong>PROCESSADO</strong> na Bookinfo. A operação forçará a mudança de status para <strong>RECUSADO</strong> junto à Bookinfo.
+                    Este pedido já está como <strong>PROCESSADO</strong> na Bookinfo. Todos os itens serão alterados para <strong>ITEM_REJEITADO (qtd 0)</strong> na Bookinfo e atualizados no Cronuz B2B. Caso a Bookinfo não permita alterar o cabeçalho para RECUSADO após processado, o pedido será encerrado como <strong>Cancelado</strong> no Cronuz com todos os itens rejeitados.
                   </span>
                 </div>
               )}
