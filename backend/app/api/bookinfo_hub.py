@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from sqlalchemy.orm import Session
 from typing import Optional, List, Dict, Any
 import asyncio
+import math
 import time
 import httpx
 from datetime import datetime
@@ -178,29 +179,179 @@ async def get_background_logs(
     result_lines = filtered[-limit:] if filtered else [f"Nenhum log registrado para os filtros selecionados (Empresa: {company_id or 'Todas'})."]
     return {"logs": result_lines}
 
+# Cache curto em memória para varredura paginada da API Bookinfo (busca por CNPJ + status)
+# Limitado a 4 chaves e TTL de 45s para manter baixo consumo de RAM no servidor.
+_BOOKINFO_ORDERS_SCAN_CACHE: Dict[tuple, Dict[str, Any]] = {}
+_BOOKINFO_ORDERS_SCAN_TTL_SECONDS = 45.0
+_BOOKINFO_ORDERS_SCAN_MAX_KEYS = 4
+_BOOKINFO_ORDERS_SCAN_MAX_PAGES = 15  # até 1.500 pedidos por status (15 x 100)
+
+
+def _prune_bookinfo_scan_cache(now_ts: float) -> None:
+    expired = [
+        k for k, v in _BOOKINFO_ORDERS_SCAN_CACHE.items()
+        if (now_ts - float(v.get("ts") or 0)) > _BOOKINFO_ORDERS_SCAN_TTL_SECONDS
+    ]
+    for k in expired:
+        _BOOKINFO_ORDERS_SCAN_CACHE.pop(k, None)
+    while len(_BOOKINFO_ORDERS_SCAN_CACHE) > _BOOKINFO_ORDERS_SCAN_MAX_KEYS:
+        oldest_key = min(
+            _BOOKINFO_ORDERS_SCAN_CACHE.keys(),
+            key=lambda k: float(_BOOKINFO_ORDERS_SCAN_CACHE[k].get("ts") or 0),
+        )
+        _BOOKINFO_ORDERS_SCAN_CACHE.pop(oldest_key, None)
+
+
 @router.get("/orders")
 async def get_orders(
     pagina: int = 0,
     tamanho: int = 50,
     status: Optional[str] = None,
+    cnpj: Optional[str] = None,
+    pedido_cliente: Optional[str] = None,
+    refresh: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     Lista pedidos na Bookinfo e verifica se os CNPJs existem na base de clientes Horus (B2B local).
+    Suporta consulta direta na API Bookinfo por:
+    - `pedido_cliente`: filtro nativo da API Bookinfo (`GET /pedido?pedido_cliente=...&status=...`)
+    - `cnpj`: varredura paginada em paralelo (`tamanho=100`, respeitando o filtro `status`)
+      diretamente na API Bookinfo, superando o limite de 100 itens por página.
     """
     if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
         raise HTTPException(status_code=403, detail="Acesso restrito.")
-        
+
+    safe_tamanho = max(1, min(int(tamanho or 50), 100))
+    safe_pagina = max(0, int(pagina or 0))
+    status_clean = status.strip().upper() if status and status.strip().upper() != "ALL" else None
+    cnpj_digits = "".join(filter(str.isdigit, str(cnpj or "")))
+    pedido_cli_clean = (pedido_cliente or "").strip()
+
     async with get_bookinfo_client(current_user.company_id, db) as client:
-        params = {"pagina": pagina, "tamanho": tamanho}
-        if status and status.upper() != "ALL":
-            params["status"] = status
-            
         try:
-            response = await client.get("/pedido", params=params)
-            response.raise_for_status()
-            data = response.json()
+            if pedido_cli_clean:
+                # 1. Busca direta nativa na API Bookinfo por pedido_cliente (+ status opcional)
+                params = {"pagina": 0, "tamanho": 100, "pedido_cliente": pedido_cli_clean}
+                if status_clean:
+                    params["status"] = status_clean
+                response = await client.get("/pedido", params=params)
+                response.raise_for_status()
+                raw_data = response.json()
+                raw_orders = raw_data.get("itens", []) or []
+                if cnpj_digits:
+                    raw_orders = [
+                        o for o in raw_orders
+                        if cnpj_digits in "".join(filter(str.isdigit, str(o.get("cnpjComprador") or "")))
+                    ]
+                total_matched = len(raw_orders)
+                start_idx = safe_pagina * safe_tamanho
+                orders = [dict(o) for o in raw_orders[start_idx : start_idx + safe_tamanho]]
+                data = {
+                    "itens": orders,
+                    "total": total_matched,
+                    "pagina": safe_pagina,
+                    "tamanho": safe_tamanho,
+                    "search_mode": "api_pedido_cliente",
+                    "api_total_scanned": len(raw_data.get("itens", []) or []),
+                    "api_total_available": int(raw_data.get("total") or raw_data.get("totalElementos") or total_matched),
+                    "api_truncated": False,
+                }
+            elif cnpj_digits:
+                # 2. Busca direta na API Bookinfo por CNPJ (+ status opcional) com varredura paginada paralela
+                now_ts = time.monotonic()
+                _prune_bookinfo_scan_cache(now_ts)
+                cache_key = (current_user.company_id, status_clean or "ALL")
+                cached_entry = None if refresh else _BOOKINFO_ORDERS_SCAN_CACHE.get(cache_key)
+
+                if cached_entry and (now_ts - float(cached_entry.get("ts") or 0)) <= _BOOKINFO_ORDERS_SCAN_TTL_SECONDS:
+                    scanned_all = cached_entry["itens"]
+                    api_total_available = cached_entry["api_total_available"]
+                    api_truncated = cached_entry["api_truncated"]
+                else:
+                    base_params: Dict[str, Any] = {"pagina": 0, "tamanho": 100}
+                    if status_clean:
+                        base_params["status"] = status_clean
+
+                    resp0 = await client.get("/pedido", params=base_params)
+                    resp0.raise_for_status()
+                    d0 = resp0.json()
+                    page0_items = d0.get("itens", []) or []
+                    api_total_available = int(d0.get("total") or d0.get("totalElementos") or len(page0_items))
+                    total_pages_needed = max(1, math.ceil(api_total_available / 100)) if api_total_available > 0 else 1
+                    pages_to_scan = min(total_pages_needed, _BOOKINFO_ORDERS_SCAN_MAX_PAGES)
+                    api_truncated = total_pages_needed > _BOOKINFO_ORDERS_SCAN_MAX_PAGES
+
+                    scanned_pages: List[List[Dict[str, Any]]] = [page0_items]
+                    if pages_to_scan > 1:
+                        sem = asyncio.Semaphore(4)
+
+                        async def _fetch_page(pg_idx: int) -> List[Dict[str, Any]]:
+                            async with sem:
+                                p_params = {"pagina": pg_idx, "tamanho": 100}
+                                if status_clean:
+                                    p_params["status"] = status_clean
+                                r_pg = await client.get("/pedido", params=p_params)
+                                r_pg.raise_for_status()
+                                return r_pg.json().get("itens", []) or []
+
+                        extra_results = await asyncio.gather(
+                            *[_fetch_page(pg) for pg in range(1, pages_to_scan)],
+                            return_exceptions=True,
+                        )
+                        for res_pg in extra_results:
+                            if isinstance(res_pg, list):
+                                scanned_pages.append(res_pg)
+
+                    # Deduplica preservando ordem original da Bookinfo
+                    seen_ids = set()
+                    scanned_all = []
+                    for pg_list in scanned_pages:
+                        for o in pg_list:
+                            oid = str(o.get("id") or "")
+                            if oid and oid in seen_ids:
+                                continue
+                            if oid:
+                                seen_ids.add(oid)
+                            scanned_all.append(o)
+
+                    _BOOKINFO_ORDERS_SCAN_CACHE[cache_key] = {
+                        "ts": time.monotonic(),
+                        "itens": scanned_all,
+                        "api_total_available": api_total_available,
+                        "api_truncated": api_truncated,
+                    }
+                    _prune_bookinfo_scan_cache(time.monotonic())
+
+                matched_all = [
+                    o for o in scanned_all
+                    if cnpj_digits in "".join(filter(str.isdigit, str(o.get("cnpjComprador") or "")))
+                ]
+                total_matched = len(matched_all)
+                start_idx = safe_pagina * safe_tamanho
+                orders = [dict(o) for o in matched_all[start_idx : start_idx + safe_tamanho]]
+                data = {
+                    "itens": orders,
+                    "total": total_matched,
+                    "pagina": safe_pagina,
+                    "tamanho": safe_tamanho,
+                    "search_mode": "api_cnpj",
+                    "api_total_scanned": len(scanned_all),
+                    "api_total_available": api_total_available,
+                    "api_truncated": api_truncated,
+                }
+            else:
+                # 3. Listagem paginada padrão (1 requisição direta à Bookinfo)
+                params = {"pagina": safe_pagina, "tamanho": safe_tamanho}
+                if status_clean:
+                    params["status"] = status_clean
+                response = await client.get("/pedido", params=params)
+                response.raise_for_status()
+                data = response.json()
+                orders = data.get("itens", []) or []
+                data["total"] = int(data.get("total") or data.get("totalElementos") or len(orders))
+                data["search_mode"] = "default"
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 401:
                 raise HTTPException(
@@ -212,8 +363,6 @@ async def get_orders(
             raise
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Erro ao consultar Bookinfo: {str(e)}")
-            
-        orders = data.get("itens", [])
         
         # Collect CNPJs and external IDs
         cnpjs_in_orders = set()
