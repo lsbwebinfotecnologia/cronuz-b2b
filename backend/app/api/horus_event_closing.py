@@ -711,7 +711,7 @@ def _fetch_horus_payment_methods(client: HorusSQLClient) -> List[Dict[str, Any]]
             canonical = "CREDITO"
         elif "debito" in n or "débito" in n:
             canonical = "DEBITO"
-        elif "dinheiro" in n:
+        elif "dinheiro" in n or "especie" in n or "espécie" in n:
             canonical = "DINHEIRO"
         elif "pix" in n:
             canonical = "PIX"

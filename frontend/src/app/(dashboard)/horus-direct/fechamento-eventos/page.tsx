@@ -458,9 +458,12 @@ export default function HorusFechamentoEventosPage() {
     [pdvs, selectedPdveCode]
   );
 
+  // Exibe TODAS as formas cadastradas na FORMA_PAGTO do Horus (com as habilitadas no PDV primeiro),
+  // pois formas nativas como DINHEIRO frequentemente ficam sem flag HABILITA_PDV = 'S' no Horus.
   const pdvPaymentMethods = useMemo(() => {
     const enabled = paymentMethods.filter((m) => m.habilita_pdv);
-    return enabled.length > 0 ? enabled : paymentMethods;
+    const others = paymentMethods.filter((m) => !m.habilita_pdv);
+    return [...enabled, ...others];
   }, [paymentMethods]);
 
   const runWithProgress = async <T,>(steps: { pct: number; label: string }[], fn: () => Promise<T>): Promise<T | undefined> => {
@@ -4251,7 +4254,7 @@ export default function HorusFechamentoEventosPage() {
                           {activeCanonicalPaymentKeys.map((canon) => (
                             <div key={canon}>
                               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                                {canon} → Forma no Horus
+                                {sourceType === 'CRONUZ_POS' ? `${canon} (PDV B2B) → Horus` : `${canon} → Horus`}
                               </label>
                               <select
                                 value={paymentMethodMap[canon] || ''}
@@ -4603,7 +4606,7 @@ export default function HorusFechamentoEventosPage() {
                     </p>
                     {lastHorusSyncAt && (
                       <p className="text-xs text-indigo-800/80 dark:text-indigo-300/80">
-                        Sincronizado ao vivo com Horus e Cronuz às {fmtTimeBR(lastHorusSyncAt)}.
+                        Sincronizado ao vivo com Horus e PDV B2B às {fmtTimeBR(lastHorusSyncAt)}.
                       </p>
                     )}
                   </div>
@@ -4624,13 +4627,13 @@ export default function HorusFechamentoEventosPage() {
                   </div>
                 </div>
 
-                {/* De/Para de Formas de Pagamento (Cronuz -> Horus) direto na Etapa 4 */}
+                {/* De/Para de Formas de Pagamento (PDV B2B -> Horus) direto na Etapa 4 */}
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
                       <CreditCard className="w-4 h-4 text-emerald-600 shrink-0" />
                       <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                        De/Para de Formas de Pagamento (Cronuz → Horus)
+                        De/Para de Formas de Pagamento ({sourceType === 'CRONUZ_POS' ? 'PDV B2B' : 'Evento'} → Horus)
                       </h3>
                       <span className="text-xs text-slate-500">
                         Altera instantaneamente todos os cupons pendentes (não afeta cupons já enviados)
@@ -4651,7 +4654,7 @@ export default function HorusFechamentoEventosPage() {
                     {activeCanonicalPaymentKeys.map((canon) => (
                       <div key={canon}>
                         <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                          {canon} (Cronuz) → Horus
+                          {canon} ({sourceType === 'CRONUZ_POS' ? 'PDV B2B' : 'Origem'}) → Horus
                         </label>
                         <select
                           value={paymentMethodMap[canon] || ''}
