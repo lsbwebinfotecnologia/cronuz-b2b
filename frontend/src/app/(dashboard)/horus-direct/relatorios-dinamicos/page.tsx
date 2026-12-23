@@ -285,6 +285,126 @@ interface ExecutionResult {
   };
 }
 
+interface ErrorGuide {
+  title: string;
+  message: string;
+  possible_causes: string[];
+  suggested_actions: string[];
+  technical_detail?: string;
+}
+
+interface ExportJobState {
+  job_id: string;
+  dataset_id: string;
+  dataset_label: string;
+  format: 'xlsx' | 'csv';
+  status: 'running' | 'completed' | 'error' | 'cancelled';
+  stage: string;
+  stage_label: string;
+  percent: number;
+  rows_processed: number;
+  total_rows: number;
+  completed_safely: boolean;
+  filename: string;
+  file_size_bytes: number;
+  elapsed_seconds: number;
+  error_message?: string | null;
+  error_guide?: ErrorGuide | null;
+}
+
+const ACTIVE_EXPORT_JOB_KEY = 'horus_dynamic_reports_active_export_job';
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function buildClientErrorGuide(
+  rawMsg: string,
+  context: 'consulta' | 'exportacao_xlsx' | 'exportacao_csv',
+  httpStatus?: number
+): ErrorGuide {
+  const low = String(rawMsg || '').toLowerCase();
+  const isNetworkOrTimeout =
+    low.includes('failed to fetch') ||
+    low.includes('networkerror') ||
+    low.includes('network') ||
+    low.includes('load failed') ||
+    low.includes('aborted') ||
+    httpStatus === 504 ||
+    httpStatus === 502 ||
+    httpStatus === 503;
+
+  if (httpStatus === 401) {
+    return {
+      title: 'Sua sessão expirou',
+      message: 'Por segurança, o acesso ao sistema expirou antes de concluir a operação.',
+      possible_causes: ['Tempo prolongado de inatividade ou login encerrado em outra aba.'],
+      suggested_actions: [
+        'Faça login novamente e repita a geração/exportação do relatório.',
+      ],
+    };
+  }
+
+  if (httpStatus === 403) {
+    return {
+      title: 'Permissão insuficiente para este relatório ou filial',
+      message: rawMsg || 'Seu usuário não possui permissão para consultar este assunto ou filial.',
+      possible_causes: [
+        'O assunto ou filial selecionada está restrito no perfil de permissões do seu usuário.',
+      ],
+      suggested_actions: [
+        'Selecione apenas as filiais liberadas para o seu perfil na aba Colunas & Filtros (Alt+2).',
+        'Caso precise de acesso, solicite ao administrador da empresa.',
+      ],
+    };
+  }
+
+  if (isNetworkOrTimeout) {
+    return {
+      title:
+        context === 'consulta'
+          ? 'A consulta demorou mais que o esperado ou houve oscilação de rede'
+          : 'Oscilação de conexão durante a geração da planilha',
+      message:
+        'Não foi possível receber a resposta do servidor dentro do tempo esperado. Isso geralmente acontece em relatórios com volume muito alto ou instabilidade momentânea da internet.',
+      possible_causes: [
+        'Volume muito grande de registros sem filtro (ex.: estoque total incluindo itens zerados ou período muito extenso).',
+        'Oscilação temporária na sua internet ou na comunicação com o servidor do Horus ERP.',
+        'Alta carga momentânea de consultas simultâneas no servidor.',
+      ],
+      suggested_actions: [
+        context === 'exportacao_xlsx'
+          ? 'Para planilhas acima de 100.000 linhas, utilize "CSV Rápido (Excel Brasil)" — gera até 10× mais rápido e abre normalmente no Excel.'
+          : 'Aplique filtros para diminuir o volume (ex.: Saldo > 0, uma filial específica, uma editora ou um período menor).',
+        'Aguarde alguns segundos e clique em Tentar Novamente.',
+        'Se o aviso persistir, verifique sua conexão e informe o suporte.',
+      ],
+    };
+  }
+
+  return {
+    title:
+      context === 'consulta'
+        ? 'Não foi possível gerar o relatório'
+        : 'Não foi possível concluir a exportação da planilha',
+    message:
+      rawMsg && !low.includes('failed to fetch')
+        ? rawMsg
+        : 'Ocorreu um imprevisto ao processar os dados solicitados no Horus Direct.',
+    possible_causes: [
+      'Algum filtro aplicado pode estar com valor inválido (ex.: data fora de ordem ou filial desatualizada).',
+      'Instabilidade momentânea no banco de dados do Horus ERP.',
+    ],
+    suggested_actions: [
+      'Revise os filtros e o período na aba "Colunas & Filtros (Alt+2)".',
+      'Tente novamente em alguns instantes; se persistir, acione o suporte.',
+    ],
+  };
+}
+
 const FALLBACK_SPEC: ReportSpec = {
   dataset_id: 'estoque_produtos',
   group_by: 'NONE',
@@ -795,10 +915,16 @@ export default function HorusRelatoriosDinamicosPage() {
 
   // ── Resultado & Planilha ───────────────────────────────────────────────────
   const [executing, setExecuting] = useState(false);
+  const [executeElapsedSec, setExecuteElapsedSec] = useState(0);
   const [exporting, setExporting] = useState(false);
+  const [exportJob, setExportJob] = useState<ExportJobState | null>(null);
   const [result, setResult] = useState<ExecutionResult | null>(null);
   const [executeError, setExecuteError] = useState<string | null>(null);
+  const [executeErrorGuide, setExecuteErrorGuide] = useState<ErrorGuide | null>(null);
   const [selectedRowIndex, setSelectedRowIndex] = useState<number>(0);
+  const exportPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportPollFailuresRef = useRef<number>(0);
+  const autoDownloadedJobIdRef = useRef<string | null>(null);
 
   // ── Modais & Menus ─────────────────────────────────────────────────────────
   const [showSaveModal, setShowSaveModal] = useState(false);
@@ -945,6 +1071,19 @@ export default function HorusRelatoriosDinamicosPage() {
     await fetchInitialQuestionForSpec(nextSpec);
   };
 
+  // ── Cronômetro ao vivo durante a consulta do relatório ─────────────────────
+  useEffect(() => {
+    if (!executing) {
+      setExecuteElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const id = setInterval(() => {
+      setExecuteElapsedSec(Math.max(1, Math.round((Date.now() - started) / 1000)));
+    }, 500);
+    return () => clearInterval(id);
+  }, [executing]);
+
   // ── Execução do Relatório ──────────────────────────────────────────────────
   const executeReport = useCallback(
     async (targetSpec: ReportSpec = spec, page = 1, pageSize = targetSpec.limit || 100) => {
@@ -952,6 +1091,8 @@ export default function HorusRelatoriosDinamicosPage() {
       if (!token) return;
       setExecuting(true);
       setExecuteError(null);
+      setExecuteErrorGuide(null);
+      setActiveTab(3);
       try {
         const res = await fetch(`${API}/horus-direct/reports/execute`, {
           method: 'POST',
@@ -965,9 +1106,11 @@ export default function HorusRelatoriosDinamicosPage() {
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
-          const detail = err?.detail || `Erro ao executar relatório (HTTP ${res.status}).`;
-          setExecuteError(detail);
-          toast.error(detail);
+          const rawDetail = String(err?.detail || '');
+          const guide = buildClientErrorGuide(rawDetail, 'consulta', res.status);
+          setExecuteError(guide.message);
+          setExecuteErrorGuide(guide);
+          toast.error(guide.title);
           setActiveTab(3);
           return;
         }
@@ -980,9 +1123,10 @@ export default function HorusRelatoriosDinamicosPage() {
           `Relatório carregado: ${formatInt(data.total_rows)} registro(s) em ${(data.applied_rule.duration_ms / 1000).toFixed(2)}s.`
         );
       } catch (err: any) {
-        const msg = `Erro de rede ao consultar o Horus: ${err?.message || err}`;
-        setExecuteError(msg);
-        toast.error(msg);
+        const guide = buildClientErrorGuide(String(err?.message || err || ''), 'consulta');
+        setExecuteError(guide.message);
+        setExecuteErrorGuide(guide);
+        toast.error(guide.title);
       } finally {
         setExecuting(false);
       }
@@ -990,58 +1134,239 @@ export default function HorusRelatoriosDinamicosPage() {
     [spec, activeTemplateId]
   );
 
-  // ── Exportação Streaming (XLSX até 300k | CSV integral sem limite) ─────────
+  // ── Download do arquivo pronto de um Job de Exportação ─────────────────────
+  const downloadExportJobFile = useCallback(async (job: ExportJobState) => {
+    const token = getToken();
+    if (!token) return;
+    try {
+      const res = await fetch(
+        `${API}/horus-direct/reports/export-jobs/${encodeURIComponent(job.job_id)}/download`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const guide = buildClientErrorGuide(
+          String(err?.detail || ''),
+          job.format === 'csv' ? 'exportacao_csv' : 'exportacao_xlsx',
+          res.status
+        );
+        toast.error(guide.title);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = job.filename || `relatorio_horus_${job.dataset_id}.${job.format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(
+        job.format === 'csv'
+          ? `Planilha CSV baixada com segurança (${formatInt(job.rows_processed)} linhas)!`
+          : `Planilha Excel (.xlsx) baixada com segurança (${formatInt(job.rows_processed)} linhas)!`
+      );
+    } catch (err: any) {
+      const guide = buildClientErrorGuide(
+        String(err?.message || err || ''),
+        job.format === 'csv' ? 'exportacao_csv' : 'exportacao_xlsx'
+      );
+      toast.error(guide.title);
+    }
+  }, []);
+
+  // ── Polling resiliente do Job de Exportação (0% → 100%) ────────────────────
+  const pollExportJob = useCallback(
+    async (jobId: string) => {
+      const token = getToken();
+      if (!token) return;
+      if (exportPollTimerRef.current) {
+        clearTimeout(exportPollTimerRef.current);
+        exportPollTimerRef.current = null;
+      }
+      try {
+        const res = await fetch(
+          `${API}/horus-direct/reports/export-jobs/${encodeURIComponent(jobId)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) {
+          if (res.status === 404) {
+            try {
+              sessionStorage.removeItem(ACTIVE_EXPORT_JOB_KEY);
+            } catch {}
+            setExporting(false);
+            return;
+          }
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const job: ExportJobState = await res.json();
+        exportPollFailuresRef.current = 0;
+        setExportJob(job);
+
+        if (job.status === 'running') {
+          setExporting(true);
+          exportPollTimerRef.current = setTimeout(() => pollExportJob(jobId), 1200);
+        } else if (job.status === 'completed' && job.completed_safely) {
+          setExporting(false);
+          try {
+            sessionStorage.removeItem(ACTIVE_EXPORT_JOB_KEY);
+          } catch {}
+          if (autoDownloadedJobIdRef.current !== job.job_id) {
+            autoDownloadedJobIdRef.current = job.job_id;
+            downloadExportJobFile(job);
+          }
+        } else {
+          setExporting(false);
+          try {
+            sessionStorage.removeItem(ACTIVE_EXPORT_JOB_KEY);
+          } catch {}
+          if (job.status === 'error') {
+            toast.error(job.error_guide?.title || 'Não foi possível concluir a exportação.');
+          }
+        }
+      } catch (err: any) {
+        exportPollFailuresRef.current += 1;
+        // Tolera até 5 oscilações momentâneas de rede mantendo o processo ativo no servidor
+        if (exportPollFailuresRef.current <= 5) {
+          exportPollTimerRef.current = setTimeout(() => pollExportJob(jobId), 2000);
+          return;
+        }
+        setExporting(false);
+        const guide = buildClientErrorGuide(String(err?.message || err || ''), 'exportacao_xlsx');
+        setExportJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'error',
+                stage: 'ERROR',
+                stage_label: guide.title,
+                error_message: guide.message,
+                error_guide: guide,
+              }
+            : null
+        );
+        toast.error(guide.title);
+      }
+    },
+    [downloadExportJobFile]
+  );
+
+  // Retoma automaticamente uma exportação em andamento se a página for recarregada
+  useEffect(() => {
+    try {
+      const savedJobId = sessionStorage.getItem(ACTIVE_EXPORT_JOB_KEY);
+      if (savedJobId) {
+        setExporting(true);
+        pollExportJob(savedJobId);
+      }
+    } catch {}
+    return () => {
+      if (exportPollTimerRef.current) {
+        clearTimeout(exportPollTimerRef.current);
+      }
+    };
+  }, [pollExportJob]);
+
+  // ── Exportação 100% Segura via Job em Segundo Plano (Zero Failed to fetch) ─
   const handleExport = useCallback(
     async (format: 'xlsx' | 'csv') => {
       const token = getToken();
       if (!token) return;
       setShowExportMenu(false);
       setExporting(true);
+      exportPollFailuresRef.current = 0;
+      autoDownloadedJobIdRef.current = null;
       try {
-        const endpoint =
-          format === 'csv'
-            ? `${API}/horus-direct/reports/export-csv`
-            : `${API}/horus-direct/reports/export-xlsx`;
-        const res = await fetch(endpoint, {
+        const res = await fetch(`${API}/horus-direct/reports/export-jobs`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({
             spec,
-            page: 1,
-            page_size: 100,
+            format,
             template_id: activeTemplateId,
+            estimated_total_rows: result?.total_rows || 0,
           }),
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
-          toast.error(err?.detail || 'Erro ao gerar arquivo de exportação.');
+          const guide = buildClientErrorGuide(
+            String(err?.detail || ''),
+            format === 'csv' ? 'exportacao_csv' : 'exportacao_xlsx',
+            res.status
+          );
+          setExporting(false);
+          setExportJob({
+            job_id: '',
+            dataset_id: spec.dataset_id,
+            dataset_label: currentDataset?.label || spec.dataset_id,
+            format,
+            status: 'error',
+            stage: 'ERROR',
+            stage_label: guide.title,
+            percent: 0,
+            rows_processed: 0,
+            total_rows: result?.total_rows || 0,
+            completed_safely: false,
+            filename: '',
+            file_size_bytes: 0,
+            elapsed_seconds: 0,
+            error_message: guide.message,
+            error_guide: guide,
+          });
+          toast.error(guide.title);
           return;
         }
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download =
-          format === 'csv'
-            ? `relatorio_horus_${spec.dataset_id}.csv`
-            : `relatorio_horus_${spec.dataset_id}.xlsx`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-        toast.success(
-          format === 'csv'
-            ? 'Planilha CSV (Excel) exportada integralmente!'
-            : 'Planilha Excel (.xlsx) exportada com sucesso!'
-        );
+        const job: ExportJobState = await res.json();
+        setExportJob(job);
+        try {
+          sessionStorage.setItem(ACTIVE_EXPORT_JOB_KEY, job.job_id);
+        } catch {}
+        exportPollTimerRef.current = setTimeout(() => pollExportJob(job.job_id), 900);
       } catch (err: any) {
-        toast.error(`Erro ao exportar: ${err?.message || err}`);
-      } finally {
         setExporting(false);
+        const guide = buildClientErrorGuide(
+          String(err?.message || err || ''),
+          format === 'csv' ? 'exportacao_csv' : 'exportacao_xlsx'
+        );
+        setExportJob({
+          job_id: '',
+          dataset_id: spec.dataset_id,
+          dataset_label: currentDataset?.label || spec.dataset_id,
+          format,
+          status: 'error',
+          stage: 'ERROR',
+          stage_label: guide.title,
+          percent: 0,
+          rows_processed: 0,
+          total_rows: result?.total_rows || 0,
+          completed_safely: false,
+          filename: '',
+          file_size_bytes: 0,
+          elapsed_seconds: 0,
+          error_message: guide.message,
+          error_guide: guide,
+        });
+        toast.error(guide.title);
       }
     },
-    [spec, activeTemplateId]
+    [spec, activeTemplateId, result, currentDataset, pollExportJob]
   );
+
+  const handleCancelExport = useCallback(async () => {
+    if (!exportJob?.job_id) return;
+    const token = getToken();
+    if (!token) return;
+    try {
+      await fetch(`${API}/horus-direct/reports/export-jobs/${encodeURIComponent(exportJob.job_id)}/cancel`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      toast.info('Solicitando cancelamento seguro da exportação...');
+    } catch {
+      // silencioso
+    }
+  }, [exportJob]);
 
   // ── Abrir Detalhes da Nota Fiscal (Cabeçalho + Financeiro + Itens) ─────────
   const openInvoiceDetails = useCallback(async (row: Record<string, any>) => {
@@ -1761,6 +2086,170 @@ export default function HorusRelatoriosDinamicosPage() {
           </div>
         )}
       </div>
+
+      {/* ── BARRA DE PROGRESSO SEGURA DE EXPORTAÇÃO (0% → 100% — REGRA 18 & 19) ─ */}
+      {exportJob && (
+        <div
+          className={`w-full min-w-0 rounded-2xl border p-4 shadow-sm space-y-3 ${
+            exportJob.status === 'completed'
+              ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30'
+              : exportJob.status === 'error'
+              ? 'border-rose-200 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/30'
+              : exportJob.status === 'cancelled'
+              ? 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900'
+              : 'border-indigo-200 dark:border-indigo-900 bg-indigo-50/60 dark:bg-indigo-950/30'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              {exportJob.status === 'running' ? (
+                <Loader2 className="w-5 h-5 animate-spin text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5 sm:mt-0" />
+              ) : exportJob.status === 'completed' ? (
+                <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+              ) : (
+                <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
+              )}
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">
+                  {exportJob.status === 'running'
+                    ? `Gerando planilha ${exportJob.format === 'csv' ? 'CSV (Excel Brasil)' : 'Excel (.xlsx)'} em segundo plano...`
+                    : exportJob.status === 'completed'
+                    ? 'Exportação 100% concluída com segurança!'
+                    : exportJob.status === 'cancelled'
+                    ? 'Exportação cancelada com segurança'
+                    : exportJob.error_guide?.title || 'Não foi possível concluir a exportação'}
+                </p>
+                <p className="text-[13px] text-slate-700 dark:text-slate-300 mt-0.5">
+                  {exportJob.status === 'error'
+                    ? exportJob.error_guide?.message || exportJob.error_message || exportJob.stage_label
+                    : exportJob.stage_label}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {exportJob.status === 'running' && (
+                <>
+                  <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-indigo-200 dark:border-indigo-800 text-xs font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                    {exportJob.percent}% • {Math.round(exportJob.elapsed_seconds)}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCancelExport}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-rose-700 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                </>
+              )}
+              {exportJob.status === 'completed' && exportJob.completed_safely && (
+                <button
+                  type="button"
+                  onClick={() => downloadExportJobFile(exportJob)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Baixar Planilha{exportJob.file_size_bytes > 0 ? ` (${formatFileSize(exportJob.file_size_bytes)})` : ''}
+                </button>
+              )}
+              {exportJob.status === 'error' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleExport(exportJob.format)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Tentar Novamente
+                  </button>
+                  {exportJob.format === 'xlsx' && (
+                    <button
+                      type="button"
+                      onClick={() => handleExport('csv')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 hover:bg-emerald-50 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      Usar CSV Rápido
+                    </button>
+                  )}
+                </>
+              )}
+              {exportJob.status !== 'running' && (
+                <button
+                  type="button"
+                  onClick={() => setExportJob(null)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-white/60 dark:hover:bg-slate-800 cursor-pointer"
+                  title="Fechar aviso"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Barra de progresso real */}
+          {(exportJob.status === 'running' || exportJob.status === 'completed') && (
+            <div className="space-y-1.5">
+              <div className="w-full h-2.5 rounded-full bg-white/80 dark:bg-slate-900/80 overflow-hidden border border-slate-200/80 dark:border-slate-800">
+                <div
+                  style={{ width: `${Math.max(2, Math.min(100, exportJob.percent))}%` }}
+                  className={`h-full rounded-full transition-all duration-500 ${
+                    exportJob.status === 'completed'
+                      ? 'bg-emerald-500'
+                      : 'bg-indigo-600'
+                  }`}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                <span className="font-mono">
+                  {exportJob.rows_processed > 0
+                    ? exportJob.total_rows > 0
+                      ? `${formatInt(exportJob.rows_processed)} de ${formatInt(exportJob.total_rows)} linhas processadas`
+                      : `${formatInt(exportJob.rows_processed)} linhas processadas`
+                    : 'Preparando lotes no servidor (operação segura — sem risco de queda de conexão)...'}
+                </span>
+                {exportJob.status === 'running' &&
+                  exportJob.format === 'xlsx' &&
+                  exportJob.total_rows >= 80000 && (
+                    <span className="text-indigo-700 dark:text-indigo-300 font-medium">
+                      Dica: para {formatInt(exportJob.total_rows)} linhas, o processamento roda com segurança no servidor — aguarde concluir ou prefira CSV Rápido para geração instantânea.
+                    </span>
+                  )}
+              </div>
+            </div>
+          )}
+
+          {/* Guia detalhado de possíveis causas e como corrigir (Regra 19) */}
+          {exportJob.status === 'error' && exportJob.error_guide && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              {exportJob.error_guide.possible_causes?.length > 0 && (
+                <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 border border-rose-200/70 dark:border-rose-900/60 p-3">
+                  <p className="text-xs font-bold uppercase text-rose-700 dark:text-rose-300 mb-1.5">
+                    Possíveis causas
+                  </p>
+                  <ul className="list-disc pl-4 space-y-1 text-[13px] text-slate-700 dark:text-slate-300">
+                    {exportJob.error_guide.possible_causes.map((c, i) => (
+                      <li key={i}>{c}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {exportJob.error_guide.suggested_actions?.length > 0 && (
+                <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 border border-indigo-200/70 dark:border-indigo-900/60 p-3">
+                  <p className="text-xs font-bold uppercase text-indigo-700 dark:text-indigo-300 mb-1.5">
+                    Como ajustar ou corrigir
+                  </p>
+                  <ul className="list-disc pl-4 space-y-1 text-[13px] text-slate-700 dark:text-slate-300">
+                    {exportJob.error_guide.suggested_actions.map((a, i) => (
+                      <li key={i}>{a}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── ABAS DE JORNADA (Alt+1 .. Alt+4) ───────────────────────────────── */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -2807,13 +3296,101 @@ export default function HorusRelatoriosDinamicosPage() {
       {/* ════════════════════════════════════════════════════════════════════ */}
       {activeTab === 3 && (
         <div className="space-y-4 w-full min-w-0 max-w-full">
-          {executeError && (
-            <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/30 p-4 flex items-start gap-3 text-[13px] text-rose-800 dark:text-rose-200">
-              <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-bold">Erro ao consultar o relatório</p>
-                <p className="mt-0.5">{executeError}</p>
+          {/* Barra de carregamento ao vivo durante execução do relatório */}
+          {executing && (
+            <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <div>
+                    <p className="text-sm font-bold text-indigo-950 dark:text-indigo-100">
+                      Consultando {currentDataset?.label || 'relatório'} no Horus Direct...
+                    </p>
+                    <p className="text-xs text-indigo-800/80 dark:text-indigo-300">
+                      {executeElapsedSec < 4
+                        ? 'Conectando em modo somente-leitura e aplicando seus filtros...'
+                        : executeElapsedSec < 12
+                        ? 'Consolidando totais e paginando os dados em tempo real...'
+                        : 'Consulta de alto volume em andamento com segurança — aguarde alguns instantes...'}
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-indigo-200 dark:border-indigo-800 text-xs font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                  {executeElapsedSec}s
+                </span>
               </div>
+              <div className="w-full h-2 rounded-full bg-white/80 dark:bg-slate-900/80 overflow-hidden">
+                <div
+                  style={{ width: `${Math.min(92, 18 + executeElapsedSec * 7)}%` }}
+                  className="h-full rounded-full bg-indigo-600 transition-all duration-500"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Card de Erro Orientativo (Regra 19) */}
+          {(executeErrorGuide || executeError) && (
+            <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/30 p-4 space-y-3 text-[13px] text-rose-900 dark:text-rose-200">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-sm font-bold">
+                      {executeErrorGuide?.title || 'Não foi possível consultar o relatório'}
+                    </p>
+                    <p className="mt-0.5 text-[13px]">
+                      {executeErrorGuide?.message || executeError}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => executeReport(spec, 1)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Tentar Novamente
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab(2)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    <Filter className="w-3.5 h-3.5" />
+                    Ajustar Filtros
+                  </button>
+                </div>
+              </div>
+
+              {executeErrorGuide && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {executeErrorGuide.possible_causes?.length > 0 && (
+                    <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 border border-rose-200/70 dark:border-rose-900/60 p-3">
+                      <p className="text-xs font-bold uppercase text-rose-700 dark:text-rose-300 mb-1.5">
+                        Possíveis causas
+                      </p>
+                      <ul className="list-disc pl-4 space-y-1 text-[13px] text-slate-700 dark:text-slate-300">
+                        {executeErrorGuide.possible_causes.map((c, i) => (
+                          <li key={i}>{c}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {executeErrorGuide.suggested_actions?.length > 0 && (
+                    <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 border border-indigo-200/70 dark:border-indigo-900/60 p-3">
+                      <p className="text-xs font-bold uppercase text-indigo-700 dark:text-indigo-300 mb-1.5">
+                        Como ajustar ou corrigir
+                      </p>
+                      <ul className="list-disc pl-4 space-y-1 text-[13px] text-slate-700 dark:text-slate-300">
+                        {executeErrorGuide.suggested_actions.map((a, i) => (
+                          <li key={i}>{a}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

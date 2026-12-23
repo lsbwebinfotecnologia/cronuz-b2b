@@ -539,6 +539,103 @@ def test_genero_and_guided_sorting_vendas_estoque():
     assert r3 is True and q_done is None
 
 
+def test_friendly_horus_error_and_export_job_state():
+    import shutil
+    import time
+    from app.api.horus_dynamic_reports import (
+        _build_friendly_horus_error,
+        _export_job_dir,
+        _format_friendly_error_text,
+        _is_export_job_cancelled,
+        _read_export_job_status,
+        _write_export_job_status,
+    )
+    from app.integrators.horus_sql_client import HorusSQLConfigError
+
+    # 1. Regra 19: Timeout traduzido para linguagem de usuário sem detalhe técnico para Seller
+    g_timeout_seller = _build_friendly_horus_error(
+        TimeoutError("SQL execution timed out after 120s"),
+        context="exportacao_xlsx",
+        is_master=False,
+    )
+    assert "Excel" in g_timeout_seller["title"]
+    assert len(g_timeout_seller["possible_causes"]) >= 2
+    assert len(g_timeout_seller["suggested_actions"]) >= 2
+    assert "technical_detail" not in g_timeout_seller
+
+    # Master recebe technical_detail para diagnóstico
+    g_timeout_master = _build_friendly_horus_error(
+        TimeoutError("SQL execution timed out after 120s"),
+        context="exportacao_xlsx",
+        is_master=True,
+    )
+    assert "timed out" in g_timeout_master.get("technical_detail", "")
+
+    # 2. Erro de conexão
+    g_conn = _build_friendly_horus_error(
+        ConnectionRefusedError("ECONNREFUSED 192.168.0.10:1433"),
+        context="consulta",
+        is_master=False,
+    )
+    assert "Conexão" in g_conn["title"]
+    assert "technical_detail" not in g_conn
+    txt_conn = _format_friendly_error_text(g_conn)
+    assert "Possíveis causas:" in txt_conn and "Como ajustar:" in txt_conn
+
+    # 3. Erro de configuração Horus SQL Direct
+    g_cfg = _build_friendly_horus_error(
+        HorusSQLConfigError("Servidor não configurado"),
+        context="consulta",
+        is_master=False,
+    )
+    assert "Integração Horus Direct" in g_cfg["title"]
+
+    # 4. Erro genérico nunca deixa usuário sem orientação
+    g_gen = _build_friendly_horus_error(
+        RuntimeError("unexpected internal error"),
+        context="exportacao_csv",
+        is_master=False,
+    )
+    assert "CSV" in g_gen["title"]
+    assert len(g_gen["possible_causes"]) >= 1 and len(g_gen["suggested_actions"]) >= 1
+    assert "technical_detail" not in g_gen
+
+    # 5. Estado atômico de job de exportação (multi-worker safe em disco)
+    test_job_id = f"testjob{int(time.time() * 1000)}"
+    jdir = _export_job_dir(test_job_id)
+    try:
+        assert _read_export_job_status(test_job_id) is None
+        assert _is_export_job_cancelled(test_job_id) is False
+
+        _write_export_job_status(
+            test_job_id,
+            {
+                "job_id": test_job_id,
+                "status": "RUNNING",
+                "stage": "WRITING_FILE",
+                "percent": 52,
+                "rows_written": 80000,
+                "estimated_total_rows": 160011,
+                "completed_safely": False,
+                "started_at_ts": time.time() - 5.0,
+            },
+        )
+        st = _read_export_job_status(test_job_id)
+        assert st is not None
+        assert st["status"] == "RUNNING"
+        assert st["percent"] == 52
+        assert st["rows_written"] == 80000
+        assert st["completed_safely"] is False
+        assert st["elapsed_seconds"] >= 4.0
+
+        # Marca cancel.flag
+        with open(os.path.join(jdir, "cancel.flag"), "w", encoding="utf-8") as fh:
+            fh.write("1")
+        assert _is_export_job_cancelled(test_job_id) is True
+    finally:
+        shutil.rmtree(jdir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_all_six_datasets_compile_modern_legacy_and_exports()
     test_order_by_never_repeats_columns()
@@ -550,4 +647,5 @@ if __name__ == "__main__":
     test_branches_cte_deduplicates_company_filial_and_helpers()
     test_genero_and_guided_sorting_vendas_estoque()
     test_seller_guided_question_hides_technical_branch_codes()
+    test_friendly_horus_error_and_export_job_state()
     print("ALL HORUS DYNAMIC REPORTS V4 TESTS PASSED OK!")
