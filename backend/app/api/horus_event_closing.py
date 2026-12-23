@@ -1409,6 +1409,7 @@ class CommitClosingPayload(BaseModel):
     allow_duplicate_pos_sales: bool = False
     existing_batch_id: Optional[int] = None
     skip_already_sent: bool = False
+    horus_dispatch_mode: Optional[str] = "AUTO"  # AUTO | DIRECT_PDV | ENVIO_CAIXA_CNF
 
 
 def _get_closed_pos_sale_map(db: Session, company_id: int) -> Dict[int, Dict[str, Any]]:
@@ -2212,7 +2213,7 @@ def get_cronuz_pos_session_period_status(
         .first()
     )
     if not session_obj:
-        raise HTTPException(status_code=404, detail="Sessão do PDV Cronuz não encontrada.")
+        raise HTTPException(status_code=404, detail="Sessão do PDV B2B não encontrada.")
 
     sales = (
         db.query(POSSale.id, POSSale.sold_at, POSSale.total_amount)
@@ -2358,7 +2359,7 @@ def load_cronuz_pos_session_sales(
         .first()
     )
     if not session_obj:
-        raise HTTPException(status_code=404, detail="Sessão do PDV Cronuz não encontrada.")
+        raise HTTPException(status_code=404, detail="Sessão do PDV B2B não encontrada.")
 
     q = (
         db.query(POSSale)
@@ -3402,6 +3403,34 @@ def sync_planned_coupons_status(
     }
 
 
+def _resolve_horus_dispatch_mode(source_type: str, requested_mode: Optional[str]) -> str:
+    """
+    Define a dinâmica de envio para NF_SERIE no Horus:
+      - ENVIO_CAIXA_CNF: RESPONSAVEL = 'ENVIO_CAIXA' e COD_SERIE_ORIG = 'CNF...' (padrão automático para PDV B2B)
+      - DIRECT_PDV:      RESPONSAVEL = usuário e COD_SERIE_ORIG = 'CRZEVT...'   (padrão automático para Planilhas)
+    """
+    req = str(requested_mode or "AUTO").strip().upper()
+    if req in ("DIRECT_PDV", "ENVIO_CAIXA_CNF"):
+        return req
+    if str(source_type or "").strip().upper() == "CRONUZ_POS":
+        return "ENVIO_CAIXA_CNF"
+    return "DIRECT_PDV"
+
+
+def _build_direct_cod_serie_orig(
+    source_coupon_ref: Optional[str],
+    batch_id: int,
+    seq: int,
+) -> str:
+    """Identificador de rastreio para pré-venda direta no PDV (ex: CRZEVT7-1, igual Lotes #2/#4)."""
+    raw_ref = str(source_coupon_ref or "").strip()
+    if raw_ref and not raw_ref.lower().startswith("lote "):
+        cleaned = re.sub(r"\s+", "", raw_ref)
+        if cleaned:
+            return f"CRZ{cleaned}"[:40]
+    return f"CRZEVT{batch_id}-{seq}"[:40]
+
+
 def _build_cnf_cod_serie_orig(
     source_coupon_ref: Optional[str],
     source_pos_sale_id: Optional[int],
@@ -3520,7 +3549,7 @@ def commit_event_closing_to_horus(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"{len(already)} venda(s) do PDV Cronuz já foram fechadas anteriormente "
+                    f"{len(already)} venda(s) do PDV B2B já foram fechadas anteriormente "
                     f"(ex: Venda #{first_sid} no Lote #{info['batch_id']}"
                     + (f", COD_SERIE {info['horus_cod_serie']}" if info.get("horus_cod_serie") else "")
                     + ")."
@@ -3586,9 +3615,39 @@ def commit_event_closing_to_horus(
         db.refresh(batch)
 
     client = HorusSQLClient(db, cid)
+    # Reconsulta ao vivo a NF_SERIEPARAM vigente do COD_PDV no Horus para impedir gravação
+    # com série fiscal desatualizada caso o PDV tenha sido reconfigurado com a tela aberta.
+    effective_nf_serieparam = int(payload.nf_serieparam)
+    try:
+        live_pdv_rows = client.query(
+            """
+            SELECT TOP 1 NF_SERIEPARAM
+            FROM NF_SERIEPARAM_PDV WITH (NOLOCK)
+            WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_PDV = %s
+            """,
+            (int(payload.cod_empresa), int(payload.cod_filial), int(payload.cod_pdv)),
+            max_rows=1,
+        )
+        if live_pdv_rows and live_pdv_rows[0].get("NF_SERIEPARAM") is not None:
+            live_sp = int(live_pdv_rows[0]["NF_SERIEPARAM"])
+            if live_sp != effective_nf_serieparam:
+                log.info(
+                    "[EventClosing] NF_SERIEPARAM atualizada ao vivo para COD_PDV=%s: %s -> %s",
+                    payload.cod_pdv,
+                    effective_nf_serieparam,
+                    live_sp,
+                )
+                effective_nf_serieparam = live_sp
+                batch.nf_serieparam = live_sp
+                db.commit()
+    except Exception as sp_err:
+        log.warning("[EventClosing] Falha ao revalidar NF_SERIEPARAM ao vivo: %s", sp_err)
+
     aliq_nac, aliq_uf = _fetch_ibpt_default_for_branch(client, payload.cod_empresa, payload.cod_filial)
     usu_tag = _horus_user_tag(current_user)
     cod_natureza = (payload.cod_natureza or "5.102").strip()[:10]
+    dispatch_mode = _resolve_horus_dispatch_mode(payload.source_type, payload.horus_dispatch_mode)
+    responsavel_val = "ENVIO_CAIXA" if dispatch_mode == "ENVIO_CAIXA_CNF" else usu_tag
 
     conn = client.create_dedicated_connection(autocommit=False, timeout=180)
     results_out: List[Dict[str, Any]] = []
@@ -3634,13 +3693,22 @@ def commit_event_closing_to_horus(
             label_prefix = "TESTE" if payload.is_test_coupon else "EVENTO"
             # Limite varchar(20) em NF_SERIE.NF_SERIE
             nf_serie_label = f"{label_prefix}:{batch.id:04d}-{seq}"[:20]
-            # Regra nativa Horus: TPO_SERIE='PDVNOV', RESPONSAVEL='ENVIO_CAIXA', SUBSTRING(COD_SERIE_ORIG,1,3)='CNF'
-            cod_serie_orig = _build_cnf_cod_serie_orig(
-                c.get("source_coupon_ref"),
-                c_sale_id,
-                batch.id,
-                seq,
-            )
+            # Regra automática por origem:
+            #   - PDV B2B (ENVIO_CAIXA_CNF): RESPONSAVEL='ENVIO_CAIXA', SUBSTRING(COD_SERIE_ORIG,1,3)='CNF'
+            #   - Planilhas (DIRECT_PDV):    RESPONSAVEL=usu_tag,       COD_SERIE_ORIG='CRZEVT...'
+            if dispatch_mode == "ENVIO_CAIXA_CNF":
+                cod_serie_orig = _build_cnf_cod_serie_orig(
+                    c.get("source_coupon_ref"),
+                    c_sale_id,
+                    batch.id,
+                    seq,
+                )
+            else:
+                cod_serie_orig = _build_direct_cod_serie_orig(
+                    c.get("source_coupon_ref"),
+                    batch.id,
+                    seq,
+                )
 
             # Trava adicional no PostgreSQL por COD_SERIE_ORIG ('CNF...') para planilhas individuais / reenvios
             if not payload.allow_duplicate_pos_sales and c.get("source_coupon_ref") and not str(c.get("source_coupon_ref")).lower().startswith("lote "):
@@ -3741,7 +3809,7 @@ def commit_event_closing_to_horus(
                             "items_count": len(c_items),
                             "payments_count": len(c_pays),
                             "status": "SKIPPED_DUPLICATE",
-                            "error_message": f"Já existe no Horus (COD_SERIE {existing_h_serie}) — bloqueado contra duplicidade e sincronizado no Cronuz.",
+                            "error_message": f"Já existe no Horus (COD_SERIE {existing_h_serie}) — bloqueado contra duplicidade e sincronizado no PDV B2B.",
                         })
                         continue
 
@@ -3750,7 +3818,7 @@ def commit_event_closing_to_horus(
                     next_row = cur.fetchone()
                     horus_cod_serie = int(next_row["NEXT_SERIE"])
 
-                    # 2. Cabeçalho NF_SERIE (TPO_SERIE='PDVNOV', RESPONSAVEL='ENVIO_CAIXA', COD_SERIE_ORIG='CNF...', STA_LANCTO='N')
+                    # 2. Cabeçalho NF_SERIE (TPO_SERIE='PDVNOV', RESPONSAVEL dinâmico conforme origem, STA_LANCTO='N')
                     cur.execute(
                         """
                         INSERT INTO NF_SERIE (
@@ -3763,7 +3831,7 @@ def commit_event_closing_to_horus(
                         ) VALUES (
                             %s, %s, %s, %s, %s,
                             %s, %s, GETDATE(), GETDATE(), 'N',
-                            GETDATE(), %s, 'PDVNOV', 'ENVIO_CAIXA', 'N',
+                            GETDATE(), %s, 'PDVNOV', %s, 'N',
                             %s, %s, %s, 'I',
                             %s, %s, %s, 0,
                             %s, %s, 0
@@ -3774,10 +3842,11 @@ def commit_event_closing_to_horus(
                             payload.cod_filial,
                             horus_cod_serie,
                             nf_serie_label,
-                            payload.nf_serieparam,
+                            effective_nf_serieparam,
                             payload.cod_cli,
                             payload.cod_local,
                             usu_tag,
+                            responsavel_val,
                             payload.nro_caixa,
                             (payload.tpo_nf or "NFCe")[:6],
                             float(c_total_net),
@@ -3956,6 +4025,7 @@ def commit_event_closing_to_horus(
         else:
             prev_closed.update(newly_closed_sale_ids)
     summary_dict["closed_pos_sale_ids"] = sorted(prev_closed)
+    summary_dict["horus_dispatch_mode"] = dispatch_mode
     if not payload.is_test_coupon:
         summary_dict["is_test_coupon"] = False
     batch.summary_json = summary_dict

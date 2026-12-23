@@ -374,6 +374,7 @@ export default function HorusFechamentoEventosPage() {
 
   // Etapa 3: Destino Horus (PDV, Cliente) + Divisão + Financeiro
   const [selectedPdveCode, setSelectedPdveCode] = useState<number | null>(null);
+  const [horusDispatchMode, setHorusDispatchMode] = useState<'AUTO' | 'DIRECT_PDV' | 'ENVIO_CAIXA_CNF'>('AUTO');
   const [selectedCustomer, setSelectedCustomer] = useState<HorusCustomer | null>(null);
   const [customerSearch, setCustomerSearch] = useState('');
   const [customerResults, setCustomerResults] = useState<HorusCustomer[]>([]);
@@ -679,7 +680,7 @@ export default function HorusFechamentoEventosPage() {
               title: 'Falha de comunicação ou tempo limite excedido (Erro de Rede)',
               summary: meta.isUpload
                 ? 'O navegador não conseguiu concluir o envio/processamento da planilha junto ao servidor.'
-                : 'Não foi possível concluir a comunicação com a API do Cronuz/Horus.',
+                : 'Não foi possível concluir a comunicação com a API do PDV B2B/Horus.',
               causes: meta.isUpload
                 ? [
                     'O cruzamento de muitos ISBNs no Horus ultrapassou o tempo limite do servidor (HTTP 504 sem cabeçalho CORS aparece no navegador como "Failed to fetch").',
@@ -1255,12 +1256,12 @@ export default function HorusFechamentoEventosPage() {
   const handleLoadAndValidateSource = async () => {
     if (sourceType === 'CRONUZ_POS') {
       if (!selectedSessionId) {
-        toast.error('Selecione uma sessão do PDV Cronuz.');
+        toast.error('Selecione uma sessão do PDV B2B.');
         return;
       }
       await runWithProgress(
         [
-          { pct: 20, label: 'Etapa 1/3: Carregando vendas da sessão no PDV Cronuz...' },
+          { pct: 20, label: 'Etapa 1/3: Carregando vendas da sessão no PDV B2B...' },
           { pct: 55, label: 'Etapa 2/3: Cruzando ISBNs e preços de capa no Horus...' },
           { pct: 85, label: 'Etapa 3/3: Conferindo saldo do local e divergências...' },
         ],
@@ -1283,7 +1284,7 @@ export default function HorusFechamentoEventosPage() {
           if (!result.ok) return;
           const data = result.data;
           if (!eventTitle.trim() && data.session?.title) {
-            setEventTitle(`PDV Cronuz — ${data.session.title}`);
+            setEventTitle(`PDV B2B — ${data.session.title}`);
           }
           setItems(data.items || []);
           setPreAdjustmentItems(null);
@@ -2065,6 +2066,7 @@ export default function HorusFechamentoEventosPage() {
           allow_duplicate_pos_sales: includeAlreadySent,
           existing_batch_id: opts.existingBatchId,
           skip_already_sent: opts.skipAlreadySent,
+          horus_dispatch_mode: horusDispatchMode,
         }),
       },
       { stage: 'Etapa 4 — Gravação Pré-Salva no PDV Horus (NF_SERIE)', isWriteHorus: true, timeoutMs: 180000 }
@@ -2577,6 +2579,7 @@ export default function HorusFechamentoEventosPage() {
     setUploadedFile(null);
     setInspectData(null);
     setEventTitle('');
+    setHorusDispatchMode('AUTO');
     setEffectiveFinancialTarget(0);
     setPreAdjustmentItems(null);
     setAppliedAdjustmentMeta(null);
@@ -2642,7 +2645,7 @@ export default function HorusFechamentoEventosPage() {
             </span>
           </div>
           <p className="text-[13px] text-slate-600 dark:text-slate-400 mt-1">
-            Importe vendas de eventos (PDV Cronuz ou planilha terceirizada), valide divergências, rateie o financeiro pela data da venda e pré-salve direto no PDV do Horus.
+            Importe vendas de eventos (PDV B2B ou planilha terceirizada), valide divergências, rateie o financeiro pela data da venda e pré-salve direto no PDV do Horus.
           </p>
         </div>
 
@@ -2994,7 +2997,7 @@ export default function HorusFechamentoEventosPage() {
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                       <div className="md:col-span-2">
                         <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                          Sessão / Evento do PDV Cronuz *
+                          Sessão / Evento do PDV B2B *
                         </label>
                         <select
                           value={selectedSessionId}
@@ -3005,7 +3008,7 @@ export default function HorusFechamentoEventosPage() {
                             setPosDateTo('');
                             const found = posSessions.find((x) => String(x.id) === val);
                             if (found) {
-                              setEventTitle(`PDV Cronuz — ${found.title}`);
+                              setEventTitle(`PDV B2B — ${found.title}`);
                               if (found.first_sale_date) setEventBaseDate(found.first_sale_date);
                             }
                           }}
@@ -3201,7 +3204,7 @@ export default function HorusFechamentoEventosPage() {
                           Cupom a Cupom (1 para 1 — Recomendado)
                         </p>
                         <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                          Gera 1 pré-venda no Horus por venda do PDV Cronuz, levando todos os dados exatos (itens, data real da venda, split MISTO e parcelas).
+                          Gera 1 pré-venda no Horus por venda do PDV B2B, levando todos os dados exatos (itens, data real da venda, split MISTO e parcelas).
                         </p>
                       </button>
 
@@ -3534,7 +3537,7 @@ export default function HorusFechamentoEventosPage() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                        Os valores dos itens, formas de pagamento, parcelas e datas já vêm 100% fiéis ao que foi lançado no caixa do Cronuz.
+                        Os valores dos itens, formas de pagamento, parcelas e datas já vêm 100% fiéis ao que foi lançado no caixa do PDV B2B.
                       </p>
                     </div>
                   </div>
@@ -3961,6 +3964,36 @@ export default function HorusFechamentoEventosPage() {
                         </div>
                       </div>
                     )}
+
+                    <div className="pt-1 space-y-1">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Modo de Fila no PDV do Horus
+                      </label>
+                      <select
+                        value={horusDispatchMode}
+                        onChange={(e) => setHorusDispatchMode(e.target.value as 'AUTO' | 'DIRECT_PDV' | 'ENVIO_CAIXA_CNF')}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-medium"
+                      >
+                        <option value="AUTO">
+                          Automático pela origem —{' '}
+                          {sourceType === 'CRONUZ_POS'
+                            ? 'Envio ao Caixa (ENVIO_CAIXA + CNF)'
+                            : 'Pré-Venda Direta no PDV (Padrão Planilha)'}
+                        </option>
+                        <option value="DIRECT_PDV">
+                          Pré-Venda Direta no PDV (RESPONSAVEL = Usuário)
+                        </option>
+                        <option value="ENVIO_CAIXA_CNF">
+                          Envio ao Caixa / CNF (RESPONSAVEL = ENVIO_CAIXA)
+                        </option>
+                      </select>
+                      <p className="text-xs text-slate-500">
+                        {horusDispatchMode === 'ENVIO_CAIXA_CNF' ||
+                        (horusDispatchMode === 'AUTO' && sourceType === 'CRONUZ_POS')
+                          ? 'Vinculado automaticamente à fila ENVIO_CAIXA com rastreio CNF (padrão PDV B2B).'
+                          : 'Pré-salvo direto na tela do caixa com o usuário logado (padrão para planilhas).'}
+                      </p>
+                    </div>
                   </div>
 
                   {/* Seletor / Pesquisa de Cliente */}
@@ -4168,7 +4201,7 @@ export default function HorusFechamentoEventosPage() {
                               </span>
                             </div>
                             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                              Cada cupom replica exatamente a forma de pagamento, parcelamento, divisões mistas e a data real da venda registrada no Cronuz. Se precisar alterar algum lançamento pontual, você pode editar direto na Etapa 4 (Prévia).
+                              Cada cupom replica exatamente a forma de pagamento, parcelamento, divisões mistas e a data real da venda registrada no PDV B2B. Se precisar alterar algum lançamento pontual, você pode editar direto na Etapa 4 (Prévia).
                             </p>
                           </div>
                         </div>
