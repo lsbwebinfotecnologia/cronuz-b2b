@@ -152,7 +152,10 @@ def get_dashboard_metrics(
     else:
         uses_horus = module_horus_erp or ("HORUS" in active_integrations) or (settings.horus_enabled if settings else False)
 
-    uses_bookinfo = "BOOKINFO" in active_integrations
+    uses_bookinfo = (
+        ("BOOKINFO" in active_integrations)
+        or bool(settings and (getattr(settings, "bookinfo_sync_enabled", False) or (getattr(settings, "bookinfo_api_key", None) or "").strip()))
+    )
 
     # 1. Total active products (only if module_products)
     active_products = 0

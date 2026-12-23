@@ -153,6 +153,21 @@ def read_company(
     company = db.query(company_models.Company).filter(company_models.Company.id == company_id).first()
     if company is None:
         raise HTTPException(status_code=404, detail="Empresa não encontrada")
+
+    from app.models.integrator import Integrator
+    has_bk_integrator = db.query(Integrator.id).filter(
+        Integrator.company_id == company_id,
+        Integrator.platform == "BOOKINFO",
+        Integrator.active == True,
+    ).first() is not None
+    settings_row = db.query(settings_models.CompanySettings).filter(
+        settings_models.CompanySettings.company_id == company_id
+    ).first()
+    bk_sync = bool(settings_row and getattr(settings_row, "bookinfo_sync_enabled", False))
+    has_bk_key = bool(settings_row and (getattr(settings_row, "bookinfo_api_key", None) or "").strip())
+
+    company.bookinfo_sync_enabled = bk_sync
+    company.uses_bookinfo = bool(has_bk_integrator or bk_sync or has_bk_key)
     return company
 
 
