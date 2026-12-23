@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from sqlalchemy.orm import Session
 from typing import Optional, List, Dict, Any
 import asyncio
+import math
 import time
 import httpx
 from datetime import datetime
@@ -178,29 +179,213 @@ async def get_background_logs(
     result_lines = filtered[-limit:] if filtered else [f"Nenhum log registrado para os filtros selecionados (Empresa: {company_id or 'Todas'})."]
     return {"logs": result_lines}
 
+# Cache curto em memória para varredura paginada da API Bookinfo (busca por CNPJ + status)
+# Limitado a 4 chaves e TTL de 45s para manter baixo consumo de RAM no servidor.
+_BOOKINFO_ORDERS_SCAN_CACHE: Dict[tuple, Dict[str, Any]] = {}
+_BOOKINFO_ORDERS_SCAN_TTL_SECONDS = 45.0
+_BOOKINFO_ORDERS_SCAN_MAX_KEYS = 4
+_BOOKINFO_ORDERS_SCAN_MAX_PAGES = 15  # até 1.500 pedidos por status (15 x 100)
+
+
+def _prune_bookinfo_scan_cache(now_ts: float) -> None:
+    expired = [
+        k for k, v in _BOOKINFO_ORDERS_SCAN_CACHE.items()
+        if (now_ts - float(v.get("ts") or 0)) > _BOOKINFO_ORDERS_SCAN_TTL_SECONDS
+    ]
+    for k in expired:
+        _BOOKINFO_ORDERS_SCAN_CACHE.pop(k, None)
+    while len(_BOOKINFO_ORDERS_SCAN_CACHE) > _BOOKINFO_ORDERS_SCAN_MAX_KEYS:
+        oldest_key = min(
+            _BOOKINFO_ORDERS_SCAN_CACHE.keys(),
+            key=lambda k: float(_BOOKINFO_ORDERS_SCAN_CACHE[k].get("ts") or 0),
+        )
+        _BOOKINFO_ORDERS_SCAN_CACHE.pop(oldest_key, None)
+
+
+def _parse_bookinfo_dt(date_str: Any) -> float:
+    """Converte dataCriacao da Bookinfo ('DD/MM/YYYY HH:MM' ou ISO) em timestamp para ordenação."""
+    if not date_str:
+        return 0.0
+    s = str(date_str).strip()
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
 @router.get("/orders")
 async def get_orders(
     pagina: int = 0,
     tamanho: int = 50,
     status: Optional[str] = None,
+    cnpj: Optional[str] = None,
+    pedido_cliente: Optional[str] = None,
+    order_dir: str = "desc",
+    refresh: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
     Lista pedidos na Bookinfo e verifica se os CNPJs existem na base de clientes Horus (B2B local).
+    Suporta consulta direta na API Bookinfo por:
+    - `pedido_cliente`: filtro nativo da API Bookinfo (`GET /pedido?pedido_cliente=...&status=...`)
+    - `cnpj`: varredura paginada em paralelo (`tamanho=100`, respeitando o filtro `status`)
+      diretamente na API Bookinfo, superando o limite de 100 itens por página.
+    - `order_dir`: `"desc"` (mais recentes primeiro, padrão Bookinfo) ou `"asc"` (mais antigos primeiro).
     """
     if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
         raise HTTPException(status_code=403, detail="Acesso restrito.")
-        
+
+    safe_tamanho = max(1, min(int(tamanho or 50), 100))
+    safe_pagina = max(0, int(pagina or 0))
+    status_clean = status.strip().upper() if status and status.strip().upper() != "ALL" else None
+    cnpj_digits = "".join(filter(str.isdigit, str(cnpj or "")))
+    pedido_cli_clean = (pedido_cliente or "").strip()
+    sort_dir = "asc" if str(order_dir or "desc").strip().lower() == "asc" else "desc"
+
     async with get_bookinfo_client(current_user.company_id, db) as client:
-        params = {"pagina": pagina, "tamanho": tamanho}
-        if status and status.upper() != "ALL":
-            params["status"] = status
-            
         try:
-            response = await client.get("/pedido", params=params)
-            response.raise_for_status()
-            data = response.json()
+            if pedido_cli_clean:
+                # 1. Busca direta nativa na API Bookinfo por pedido_cliente (+ status opcional)
+                params = {"pagina": 0, "tamanho": 100, "pedido_cliente": pedido_cli_clean}
+                if status_clean:
+                    params["status"] = status_clean
+                response = await client.get("/pedido", params=params)
+                response.raise_for_status()
+                raw_data = response.json()
+                raw_orders = raw_data.get("itens", []) or []
+                if cnpj_digits:
+                    raw_orders = [
+                        o for o in raw_orders
+                        if cnpj_digits in "".join(filter(str.isdigit, str(o.get("cnpjComprador") or "")))
+                    ]
+                raw_orders.sort(
+                    key=lambda o: _parse_bookinfo_dt(o.get("dataCriacao")),
+                    reverse=(sort_dir == "desc"),
+                )
+                total_matched = len(raw_orders)
+                start_idx = safe_pagina * safe_tamanho
+                orders = [dict(o) for o in raw_orders[start_idx : start_idx + safe_tamanho]]
+                data = {
+                    "itens": orders,
+                    "total": total_matched,
+                    "pagina": safe_pagina,
+                    "tamanho": safe_tamanho,
+                    "order_dir": sort_dir,
+                    "search_mode": "api_pedido_cliente",
+                    "api_total_scanned": len(raw_data.get("itens", []) or []),
+                    "api_total_available": int(raw_data.get("total") or raw_data.get("totalElementos") or total_matched),
+                    "api_truncated": False,
+                }
+            elif cnpj_digits or sort_dir == "asc":
+                # 2. Varredura paginada paralela na API Bookinfo (usada para filtro por CNPJ ou ordenação global ASC)
+                now_ts = time.monotonic()
+                _prune_bookinfo_scan_cache(now_ts)
+                cache_key = (current_user.company_id, status_clean or "ALL")
+                cached_entry = None if refresh else _BOOKINFO_ORDERS_SCAN_CACHE.get(cache_key)
+
+                if cached_entry and (now_ts - float(cached_entry.get("ts") or 0)) <= _BOOKINFO_ORDERS_SCAN_TTL_SECONDS:
+                    scanned_all = cached_entry["itens"]
+                    api_total_available = cached_entry["api_total_available"]
+                    api_truncated = cached_entry["api_truncated"]
+                else:
+                    base_params: Dict[str, Any] = {"pagina": 0, "tamanho": 100}
+                    if status_clean:
+                        base_params["status"] = status_clean
+
+                    resp0 = await client.get("/pedido", params=base_params)
+                    resp0.raise_for_status()
+                    d0 = resp0.json()
+                    page0_items = d0.get("itens", []) or []
+                    api_total_available = int(d0.get("total") or d0.get("totalElementos") or len(page0_items))
+                    total_pages_needed = max(1, math.ceil(api_total_available / 100)) if api_total_available > 0 else 1
+                    pages_to_scan = min(total_pages_needed, _BOOKINFO_ORDERS_SCAN_MAX_PAGES)
+                    api_truncated = total_pages_needed > _BOOKINFO_ORDERS_SCAN_MAX_PAGES
+
+                    scanned_pages: List[List[Dict[str, Any]]] = [page0_items]
+                    if pages_to_scan > 1:
+                        sem = asyncio.Semaphore(4)
+
+                        async def _fetch_page(pg_idx: int) -> List[Dict[str, Any]]:
+                            async with sem:
+                                p_params = {"pagina": pg_idx, "tamanho": 100}
+                                if status_clean:
+                                    p_params["status"] = status_clean
+                                r_pg = await client.get("/pedido", params=p_params)
+                                r_pg.raise_for_status()
+                                return r_pg.json().get("itens", []) or []
+
+                        extra_results = await asyncio.gather(
+                            *[_fetch_page(pg) for pg in range(1, pages_to_scan)],
+                            return_exceptions=True,
+                        )
+                        for res_pg in extra_results:
+                            if isinstance(res_pg, list):
+                                scanned_pages.append(res_pg)
+
+                    # Deduplica preservando ordem original da Bookinfo
+                    seen_ids = set()
+                    scanned_all = []
+                    for pg_list in scanned_pages:
+                        for o in pg_list:
+                            oid = str(o.get("id") or "")
+                            if oid and oid in seen_ids:
+                                continue
+                            if oid:
+                                seen_ids.add(oid)
+                            scanned_all.append(o)
+
+                    _BOOKINFO_ORDERS_SCAN_CACHE[cache_key] = {
+                        "ts": time.monotonic(),
+                        "itens": scanned_all,
+                        "api_total_available": api_total_available,
+                        "api_truncated": api_truncated,
+                    }
+                    _prune_bookinfo_scan_cache(time.monotonic())
+
+                if cnpj_digits:
+                    matched_all = [
+                        o for o in scanned_all
+                        if cnpj_digits in "".join(filter(str.isdigit, str(o.get("cnpjComprador") or "")))
+                    ]
+                else:
+                    matched_all = list(scanned_all)
+
+                matched_all.sort(
+                    key=lambda o: _parse_bookinfo_dt(o.get("dataCriacao")),
+                    reverse=(sort_dir == "desc"),
+                )
+                total_matched = len(matched_all)
+                start_idx = safe_pagina * safe_tamanho
+                orders = [dict(o) for o in matched_all[start_idx : start_idx + safe_tamanho]]
+                data = {
+                    "itens": orders,
+                    "total": total_matched,
+                    "pagina": safe_pagina,
+                    "tamanho": safe_tamanho,
+                    "order_dir": sort_dir,
+                    "search_mode": "api_cnpj" if cnpj_digits else "default_asc",
+                    "api_total_scanned": len(scanned_all),
+                    "api_total_available": api_total_available,
+                    "api_truncated": api_truncated,
+                }
+            else:
+                # 3. Listagem paginada padrão DESC (1 requisição direta à Bookinfo)
+                params = {"pagina": safe_pagina, "tamanho": safe_tamanho}
+                if status_clean:
+                    params["status"] = status_clean
+                response = await client.get("/pedido", params=params)
+                response.raise_for_status()
+                data = response.json()
+                orders = data.get("itens", []) or []
+                data["total"] = int(data.get("total") or data.get("totalElementos") or len(orders))
+                data["order_dir"] = "desc"
+                data["search_mode"] = "default"
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 401:
                 raise HTTPException(
@@ -212,8 +397,6 @@ async def get_orders(
             raise
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Erro ao consultar Bookinfo: {str(e)}")
-            
-        orders = data.get("itens", [])
         
         # Collect CNPJs and external IDs
         cnpjs_in_orders = set()
@@ -343,6 +526,8 @@ def __upsert_bookinfo_order_local(db: Session, company_id: int, customer_id: int
         ""
     ).strip()
     
+    items_payload = bookinfo_order.get("itens", []) or []
+
     if existing_order:
         updated = False
         # Não rebaixa status internos como ANALISADO ou SENT_TO_HORUS se a Bookinfo ainda está RECEBIDO/NOVO
@@ -361,54 +546,88 @@ def __upsert_bookinfo_order_local(db: Session, company_id: int, customer_id: int
             if not existing_order.partner_reference or existing_order.partner_reference != ref_cliente:
                 existing_order.partner_reference = ref_cliente
                 updated = True
+        # Backfill seguro caso o pedido tenha sido criado antes sem itens (ex.: falha anterior no 1º clique)
+        if items_payload and not (existing_order.items or []):
+            for dt_item in items_payload:
+                qty = int(dt_item.get("quantidade") or 1)
+                gross = float(dt_item.get("precoCapa") or dt_item.get("precoEfetivo") or 0.0)
+                disc_prop = float(dt_item.get("descontoProposto") or 0.0)
+                unit = float(dt_item.get("precoVenda") or dt_item.get("valorOriginal") or (round(gross * (1.0 - disc_prop / 100.0), 2) if gross > 0 else 0.0))
+                isbn = str(dt_item.get("isbn13") or "").strip()
+                t_name = dt_item.get("titulo") or dt_item.get("nome") or (f"ISBN {isbn}" if isbn else "Item Bookinfo")
+                sit_detail = (dt_item.get("observacao") or dt_item.get("SITUACAO_ITEM") or "").strip() or None
+                db.add(
+                    OrderItem(
+                        order_id=existing_order.id,
+                        ean_isbn=isbn,
+                        name=t_name,
+                        quantity=qty,
+                        quantity_requested=qty,
+                        price_gross=gross,
+                        partner_discount=disc_prop,
+                        unit_price=unit,
+                        total_price=round(qty * unit, 2),
+                        situation_detail=sit_detail,
+                        partner_item_id=str(dt_item.get("id") or "") or None,
+                    )
+                )
+            updated = True
         if updated:
             db.commit()
         return existing_order
 
-    items_payload = bookinfo_order.get("itens", [])
     total_price = 0.0
     for dt_item in items_payload:
-        qty = int(dt_item.get("quantidade", 1))
-        unit = float(dt_item.get("precoVenda") or dt_item.get("valorOriginal") or 0.0)
+        qty = int(dt_item.get("quantidade") or 1)
+        gross = float(dt_item.get("precoCapa") or dt_item.get("precoEfetivo") or 0.0)
+        disc_prop = float(dt_item.get("descontoProposto") or 0.0)
+        unit = float(dt_item.get("precoVenda") or dt_item.get("valorOriginal") or (round(gross * (1.0 - disc_prop / 100.0), 2) if gross > 0 else 0.0))
         total_price += (qty * unit)
-        
+
     new_order = Order(
         company_id=company_id,
         customer_id=customer_id,
         status=status_mapped,
         type_order="C" if bookinfo_order.get("compraConsignacao") == "S" else "V",
         origin="bookinfo",
-        horus_pedido_venda=nro_erp,
+        horus_pedido_venda=nro_erp or None,
         external_id=order_id,
         customer_order_ref=ref_cliente or None,
         partner_reference=ref_cliente or None,
-        subtotal=total_price, discount=0.0, total=total_price
+        subtotal=round(total_price, 2),
+        discount=0.0,
+        total=round(total_price, 2),
     )
     db.add(new_order)
-    db.commit()
-    db.refresh(new_order)
-    
+    db.flush()  # Obtém new_order.id sem commit prematuro — garante atomicidade pedido + itens!
+
     for dt_item in items_payload:
-        qty = int(dt_item.get("quantidade", 1))
-        unit = float(dt_item.get("precoVenda") or dt_item.get("valorOriginal") or 0.0)
-        isbn = str(dt_item.get("isbn13") or "")
-        t_name = dt_item.get("titulo") or dt_item.get("nome") or "Livro Genérico"
-        # Extract situation from item if it exists (e.g., from a previous validation)
-        sit = dt_item.get("observacao") or dt_item.get("SITUACAO_ITEM") or ""
-        
+        qty = int(dt_item.get("quantidade") or 1)
+        gross = float(dt_item.get("precoCapa") or dt_item.get("precoEfetivo") or 0.0)
+        disc_prop = float(dt_item.get("descontoProposto") or 0.0)
+        unit = float(dt_item.get("precoVenda") or dt_item.get("valorOriginal") or (round(gross * (1.0 - disc_prop / 100.0), 2) if gross > 0 else 0.0))
+        isbn = str(dt_item.get("isbn13") or "").strip()
+        t_name = dt_item.get("titulo") or dt_item.get("nome") or (f"ISBN {isbn}" if isbn else "Item Bookinfo")
+        sit_detail = (dt_item.get("observacao") or dt_item.get("SITUACAO_ITEM") or "").strip() or None
+
         oi = OrderItem(
             order_id=new_order.id,
             ean_isbn=isbn,
             name=t_name,
             quantity=qty,
             quantity_requested=qty,
+            price_gross=gross,
+            partner_discount=disc_prop,
             unit_price=unit,
-            total_price=(qty * unit),
-            observation=sit
+            total_price=round(qty * unit, 2),
+            situation_detail=sit_detail,
+            partner_item_id=str(dt_item.get("id") or "") or None,
         )
         db.add(oi)
-        
+
     db.commit()
+    db.refresh(new_order)
+    return new_order
     return new_order
 
 
@@ -783,6 +1002,7 @@ async def get_order_detail(
                 "bookinfo_max_consign_client_units": cmp_settings.bookinfo_max_consign_client_units if cmp_settings else None,
                 "bookinfo_allow_partial_fulfill": cmp_settings.bookinfo_allow_partial_fulfill if cmp_settings and cmp_settings.bookinfo_allow_partial_fulfill is not None else True,
                 "has_commercial_supervisor_password": has_commercial_supervisor_password(cmp_settings),
+                "horus_sql_enabled": bool(getattr(cmp_settings, "horus_sql_enabled", False)),
             }
 
             return {
@@ -811,44 +1031,47 @@ async def acknowledge_order(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Confirma recebimento de um pedido da Bookinfo, salva espelho local e notifica API parceira.
+    Confirma recebimento de um pedido da Bookinfo, salva espelho local (pedido + itens atomicamente)
+    e notifica a API oficial da Bookinfo (`PUT /pedido/{id}/avaliacao/RECEBIDO`).
     """
     if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
         raise HTTPException(status_code=403, detail="Acesso restrito.")
-        
-    # Prevent duplicate
+
     existing_order = db.query(Order).filter(
         Order.company_id == current_user.company_id,
-        Order.external_id == order_id, # external_id represents the remote Bookinfo platform ID
+        Order.external_id == order_id,
         Order.origin == "bookinfo"
     ).first()
-    
-    if existing_order:
-        # Prevent duplicate local save, but still try to notify Bookinfo to ensure sync
-        async with get_bookinfo_client(current_user.company_id, db) as client:
-            try:
-                put_resp = await client.put(f"/pedido/{order_id}/avaliacao/RECEBIDO", json={})
-                put_resp.raise_for_status()
-            except Exception:
-                pass
-        return {"error": False, "message": "Pedido já foi espelhado localmente e marcado como recebido.", "id": existing_order.id}
-    
+
     async with get_bookinfo_client(current_user.company_id, db) as client:
-        # Fetch the order from bookinfo
-        try:
-            response = await client.get(f"/pedido/{order_id}")
-            response.raise_for_status()
-            bookinfo_order = response.json()
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Erro ao resgatar detalhes do pedido na Bookinfo: {str(e)}")
-            
+        # 1. Busca o pedido na Bookinfo (sempre quando novo ou se existing_order estiver sem itens)
+        bookinfo_order = None
+        if not existing_order or not (existing_order.items or []):
+            try:
+                response = await client.get(f"/pedido/{order_id}")
+                response.raise_for_status()
+                bookinfo_order = response.json()
+            except Exception as e:
+                raise HTTPException(status_code=502, detail=f"Erro ao resgatar detalhes do pedido na Bookinfo: {str(e)}")
+
+        if existing_order:
+            if bookinfo_order:
+                __upsert_bookinfo_order_local(db, current_user.company_id, existing_order.customer_id, bookinfo_order)
+            try:
+                put_resp = await client.put(f"/pedido/{order_id}/avaliacao/RECEBIDO")
+                if put_resp.status_code in (200, 201, 204) and existing_order.status in ("NOVO", "AGUARDANDO_PROCESSAMENTO"):
+                    existing_order.status = "RECEBIDO"
+                    db.commit()
+            except Exception as e_put:
+                logger.warning(f"[BOOKINFO ACK] Aviso ao re-notificar RECEBIDO para {order_id}: {e_put}")
+            return {"error": False, "message": "Pedido recebido e sincronizado com sucesso!", "id": existing_order.id}
+
         cnpj = bookinfo_order.get("cnpjComprador")
         if not cnpj:
-            raise HTTPException(status_code=400, detail="CNPJ Comprador não fornecido no payload da parceira")
-            
+            raise HTTPException(status_code=400, detail="CNPJ Comprador não fornecido no payload da parceira.")
+
         cnpj_clean = "".join(filter(str.isdigit, str(cnpj)))
 
-        # Busca primeiro no CRM (Customer), depois como fallback em User CUSTOMER
         crm_customer = db.query(Customer).filter(
             Customer.company_id == current_user.company_id,
             Customer.document == cnpj_clean
@@ -857,7 +1080,6 @@ async def acknowledge_order(
         if crm_customer:
             customer_id = crm_customer.id
         else:
-            # Fallback: tenta pelo User de autenticação B2B
             user_customer = db.query(User).filter(
                 User.company_id == current_user.company_id,
                 User.document == cnpj_clean,
@@ -866,20 +1088,31 @@ async def acknowledge_order(
             if not user_customer:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Cliente com CNPJ {cnpj_clean} não está sincronizado. Use o botão 'Sincronizar Cliente' primeiro."
+                    detail=f"Cliente com CNPJ {cnpj_clean} não está vinculado ao ERP. Clique em 'Vincular Cliente ERP' primeiro."
                 )
             customer_id = user_customer.id
 
-        # Save local mirror using helper
+        # 2. Notifica Bookinfo (PUT sem body conforme Swagger oficial)
+        bk_status_now = str(bookinfo_order.get("status") or "").strip().upper()
+        if bk_status_now in ("NOVO", "AGUARDANDO_PROCESSAMENTO", ""):
+            try:
+                put_resp = await client.put(f"/pedido/{order_id}/avaliacao/RECEBIDO")
+                if put_resp.status_code in (200, 201, 204):
+                    bookinfo_order["status"] = "RECEBIDO"
+                elif put_resp.status_code >= 500:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Bookinfo indisponível ao marcar pedido como RECEBIDO (HTTP {put_resp.status_code}).",
+                    )
+                else:
+                    logger.warning(f"[BOOKINFO ACK] Bookinfo retornou HTTP {put_resp.status_code} em PUT RECEBIDO ({order_id}): {put_resp.text}")
+            except HTTPException:
+                raise
+            except Exception as e_put:
+                logger.warning(f"[BOOKINFO ACK] Falha ao notificar RECEBIDO ({order_id}): {e_put}")
+
+        # 3. Salva pedido + itens atomicamente no Cronuz B2B
         new_order = __upsert_bookinfo_order_local(db, current_user.company_id, customer_id, bookinfo_order)
-        
-        # Notify Bookhub
-        try:
-            put_resp = await client.put(f"/pedido/{order_id}/avaliacao/RECEBIDO", json={})
-            put_resp.raise_for_status()
-        except Exception:
-            pass
-            
         return {"error": False, "message": "Pedido recebido com sucesso!", "id": new_order.id}
 
 
@@ -1017,6 +1250,302 @@ async def sync_customer_from_horus(
     db.commit()
     
     return {"error": False, "message": f"Cliente '{name}' sincronizado com sucesso do Horus!"}
+
+
+# ── Horus Direct: Política para Desconto e Condições de Pagamento do Cliente (UCadCliPoliticaDesc) ──
+
+_HORUS_POLICY_LOOKUPS_CACHE: Dict[int, Dict[str, Any]] = {}
+_HORUS_POLICY_LOOKUPS_TTL_SECONDS = 300.0  # 5 min
+
+
+class HorusCustomerPolicyUpdateRequest(BaseModel):
+    vlr_desc_cli: Optional[float] = None
+    cod_forma: Optional[int] = None
+    prazo_vencimentos: Optional[str] = None
+    condicao_pagamento: Optional[str] = None
+    desc_banco: Optional[str] = None
+    desc_agencia: Optional[str] = None
+    desc_contac: Optional[str] = None
+    cod_transp: Optional[int] = None
+    tipo_frete: Optional[str] = None  # "E" (Emitente), "D" (Destinatário) ou ""/None (Informar Manualmente)
+
+
+def _load_horus_policy_lookups(hc) -> Dict[str, Any]:
+    now_ts = time.monotonic()
+    cached = _HORUS_POLICY_LOOKUPS_CACHE.get(hc.company_id)
+    if cached and (now_ts - float(cached.get("ts") or 0)) <= _HORUS_POLICY_LOOKUPS_TTL_SECONDS:
+        return cached["data"]
+
+    formas_rows = hc.query(
+        "SELECT COD_FORMA, LTRIM(RTRIM(NOM_FORMA)) AS NOM_FORMA FROM FORMA_PAGTO ORDER BY NOM_FORMA",
+        max_rows=500,
+    )
+    transp_rows = hc.query(
+        """
+        SELECT COD_FORNECEDOR AS COD_TRANSP,
+               MAX(COALESCE(NULLIF(LTRIM(RTRIM(NOM_FANTASIA)), ''), LTRIM(RTRIM(NOM_FORNECEDOR)))) AS NOM_TRANSP
+        FROM FORNECEDORES
+        WHERE STA_FORNECEDOR = 'T'
+        GROUP BY COD_FORNECEDOR
+        ORDER BY NOM_TRANSP
+        """,
+        max_rows=1000,
+    )
+    data = {
+        "formas_pagto": [
+            {"cod_forma": int(r["COD_FORMA"]), "nom_forma": str(r.get("NOM_FORMA") or "").strip()}
+            for r in formas_rows
+            if r.get("COD_FORMA") is not None
+        ],
+        "transportadoras": [
+            {"cod_transp": int(r["COD_TRANSP"]), "nom_transp": str(r.get("NOM_TRANSP") or "").strip()}
+            for r in transp_rows
+            if r.get("COD_TRANSP") is not None
+        ],
+        "condicoes_prazo": [
+            {"code": "DD", "label": "DD — Dias Diretos"},
+            {"code": "DF", "label": "DF — Dias Fora"},
+            {"code": "FS", "label": "FS — Fora a Semana"},
+            {"code": "FD", "label": "FD — Fora a Dezena"},
+            {"code": "FQ", "label": "FQ — Fora a Quinzena"},
+            {"code": "FM", "label": "FM — Fora o Mês"},
+        ],
+        "tipos_frete": [
+            {"code": "E", "label": "Emitente"},
+            {"code": "D", "label": "Destinatário"},
+            {"code": "", "label": "Informar Manualmente"},
+        ],
+    }
+    _HORUS_POLICY_LOOKUPS_CACHE[hc.company_id] = {"ts": now_ts, "data": data}
+    return data
+
+
+def _find_horus_cliente_by_doc(hc, doc_digits: str) -> Optional[Dict[str, Any]]:
+    col_expr = (
+        "REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(CNPJ, ''), '.', ''), '/', ''), '-', ''), ' ', '') = %s"
+        if len(doc_digits) > 11
+        else "REPLACE(REPLACE(REPLACE(ISNULL(CPF, ''), '.', ''), '-', ''), ' ', '') = %s"
+    )
+    rows = hc.query(
+        f"""
+        SELECT TOP 1
+            COD_CLI,
+            LTRIM(RTRIM(ISNULL(NOM_CLI, ''))) AS NOM_CLI,
+            LTRIM(RTRIM(ISNULL(NOM_REDUZIDO, ''))) AS NOM_REDUZIDO,
+            LTRIM(RTRIM(ISNULL(CNPJ, ''))) AS CNPJ,
+            LTRIM(RTRIM(ISNULL(CPF, ''))) AS CPF,
+            VLR_DESC_CLI,
+            COD_FORMA,
+            LTRIM(RTRIM(ISNULL(PRAZO_VENCIMENTOS, ''))) AS PRAZO_VENCIMENTOS,
+            LTRIM(RTRIM(ISNULL(CONDICAO_PAGAMENTO, ''))) AS CONDICAO_PAGAMENTO,
+            LTRIM(RTRIM(ISNULL(DESC_BANCO, ''))) AS DESC_BANCO,
+            LTRIM(RTRIM(ISNULL(DESC_AGENCIA, ''))) AS DESC_AGENCIA,
+            LTRIM(RTRIM(ISNULL(DESC_CONTAC, ''))) AS DESC_CONTAC,
+            COD_TRANSP,
+            LTRIM(RTRIM(ISNULL(TIPO_FRETE, ''))) AS TIPO_FRETE
+        FROM CLIENTES
+        WHERE {col_expr}
+        ORDER BY CASE WHEN STA_ATIVO = 'S' THEN 0 ELSE 1 END, COD_CLI DESC
+        """,
+        (doc_digits,),
+        max_rows=1,
+    )
+    return rows[0] if rows else None
+
+
+def _format_horus_policy_row(row: Dict[str, Any], lookups: Dict[str, Any]) -> Dict[str, Any]:
+    cod_forma = int(row["COD_FORMA"]) if row.get("COD_FORMA") is not None else None
+    cod_transp = int(row["COD_TRANSP"]) if row.get("COD_TRANSP") is not None else None
+    forma_map = {f["cod_forma"]: f["nom_forma"] for f in lookups.get("formas_pagto", [])}
+    transp_map = {t["cod_transp"]: t["nom_transp"] for t in lookups.get("transportadoras", [])}
+    tipo_frete_val = str(row.get("TIPO_FRETE") or "").strip().upper()
+    if tipo_frete_val not in ("E", "D"):
+        tipo_frete_val = ""
+    return {
+        "cod_cli": int(row["COD_CLI"]),
+        "nom_cli": str(row.get("NOM_CLI") or "").strip(),
+        "nom_reduzido": str(row.get("NOM_REDUZIDO") or "").strip(),
+        "document": str(row.get("CNPJ") or row.get("CPF") or "").strip(),
+        "vlr_desc_cli": float(row["VLR_DESC_CLI"]) if row.get("VLR_DESC_CLI") is not None else 0.0,
+        "cod_forma": cod_forma,
+        "nom_forma": forma_map.get(cod_forma) if cod_forma is not None else None,
+        "prazo_vencimentos": str(row.get("PRAZO_VENCIMENTOS") or "").strip(),
+        "condicao_pagamento": str(row.get("CONDICAO_PAGAMENTO") or "").strip(),
+        "desc_banco": str(row.get("DESC_BANCO") or "").strip(),
+        "desc_agencia": str(row.get("DESC_AGENCIA") or "").strip(),
+        "desc_contac": str(row.get("DESC_CONTAC") or "").strip(),
+        "cod_transp": cod_transp,
+        "nom_transp": transp_map.get(cod_transp) if cod_transp is not None else None,
+        "tipo_frete": tipo_frete_val,
+    }
+
+
+@router.get("/customers/{cnpj}/horus-policy")
+async def get_customer_horus_direct_policy(
+    cnpj: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Consulta no Horus SQL Direct (tabela CLIENTES — tela UCadCliPoliticaDesc) as condições
+    comerciais padrão do cliente: Desconto Autorizado, Forma de Pagamento, Prazo Autorizado,
+    Dados Bancários, Transportadora de Preferência e Frete Padrão.
+    Disponível exclusivamente para sellers com Horus SQL Direct habilitado.
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+    if not settings or not getattr(settings, "horus_sql_enabled", False):
+        raise HTTPException(
+            status_code=400,
+            detail="Horus Direct (SQL) não está habilitado para esta empresa.",
+        )
+
+    doc_digits = "".join(filter(str.isdigit, str(cnpj or "")))
+    if len(doc_digits) < 11:
+        raise HTTPException(status_code=400, detail="CPF/CNPJ inválido para consulta no Horus Direct.")
+
+    from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
+
+    def _run_read():
+        hc = HorusSQLClient(db, current_user.company_id)
+        lookups = _load_horus_policy_lookups(hc)
+        row = _find_horus_cliente_by_doc(hc, doc_digits)
+        return row, lookups
+
+    try:
+        row, lookups = await asyncio.to_thread(_run_read)
+    except HorusSQLConfigError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Falha ao consultar política do cliente no Horus Direct: {str(e)}")
+
+    if not row:
+        return {
+            "found": False,
+            "policy": None,
+            "options": lookups,
+            "message": f"Cliente com documento {doc_digits} não encontrado na tabela CLIENTES do Horus.",
+        }
+
+    return {
+        "found": True,
+        "policy": _format_horus_policy_row(row, lookups),
+        "options": lookups,
+    }
+
+
+@router.put("/customers/{cnpj}/horus-policy")
+async def update_customer_horus_direct_policy(
+    cnpj: str,
+    payload: HorusCustomerPolicyUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Atualiza diretamente no Horus SQL Direct (tabela CLIENTES — tela UCadCliPoliticaDesc)
+    a política padrão de desconto, forma de pagamento, prazo, dados bancários,
+    transportadora de preferência e frete padrão do cliente.
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+    if not settings or not getattr(settings, "horus_sql_enabled", False):
+        raise HTTPException(
+            status_code=400,
+            detail="Horus Direct (SQL) não está habilitado para esta empresa.",
+        )
+
+    doc_digits = "".join(filter(str.isdigit, str(cnpj or "")))
+    if len(doc_digits) < 11:
+        raise HTTPException(status_code=400, detail="CPF/CNPJ inválido.")
+
+    vlr_desc = round(float(payload.vlr_desc_cli), 2) if payload.vlr_desc_cli is not None else 0.0
+    if vlr_desc < 0 or vlr_desc > 100:
+        raise HTTPException(status_code=400, detail="Desconto autorizado deve estar entre 0% e 100%.")
+
+    tipo_frete_raw = (payload.tipo_frete or "").strip().upper()
+    if tipo_frete_raw not in ("", "E", "D"):
+        raise HTTPException(status_code=400, detail="Tipo de frete inválido. Use 'E' (Emitente), 'D' (Destinatário) ou vazio (Informar Manualmente).")
+    tipo_frete_db = tipo_frete_raw if tipo_frete_raw else None
+
+    prazo_db = (payload.prazo_vencimentos or "").strip()[:100] or None
+    condicao_db = (payload.condicao_pagamento or "").strip()[:10] or None
+    banco_db = (payload.desc_banco or "").strip()[:50] or None
+    agencia_db = (payload.desc_agencia or "").strip()[:50] or None
+    contac_db = (payload.desc_contac or "").strip()[:50] or None
+    cod_forma_db = int(payload.cod_forma) if payload.cod_forma is not None and int(payload.cod_forma) > 0 else None
+    cod_transp_db = int(payload.cod_transp) if payload.cod_transp is not None and int(payload.cod_transp) > 0 else None
+
+    from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
+
+    def _run_update():
+        hc = HorusSQLClient(db, current_user.company_id)
+        row = _find_horus_cliente_by_doc(hc, doc_digits)
+        if not row:
+            return None, None
+        cod_cli = int(row["COD_CLI"])
+        hc.execute(
+            """
+            UPDATE CLIENTES
+            SET VLR_DESC_CLI = %s,
+                COD_FORMA = %s,
+                PRAZO_VENCIMENTOS = %s,
+                CONDICAO_PAGAMENTO = %s,
+                DESC_BANCO = %s,
+                DESC_AGENCIA = %s,
+                DESC_CONTAC = %s,
+                COD_TRANSP = %s,
+                TIPO_FRETE = %s,
+                DAT_ULT_ATL = GETDATE()
+            WHERE COD_CLI = %s
+            """,
+            (
+                vlr_desc,
+                cod_forma_db,
+                prazo_db,
+                condicao_db,
+                banco_db,
+                agencia_db,
+                contac_db,
+                cod_transp_db,
+                tipo_frete_db,
+                cod_cli,
+            ),
+        )
+        lookups = _load_horus_policy_lookups(hc)
+        updated_row = _find_horus_cliente_by_doc(hc, doc_digits)
+        return updated_row, lookups
+
+    try:
+        updated_row, lookups = await asyncio.to_thread(_run_update)
+    except HorusSQLConfigError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Falha ao gravar política comercial no Horus Direct: {str(e)}")
+
+    if not updated_row:
+        raise HTTPException(status_code=404, detail=f"Cliente com documento {doc_digits} não encontrado no Horus.")
+
+    # Mantém desconto sincronizado no cadastro local de Customer, se existir
+    local_cust = db.query(Customer).filter(
+        Customer.company_id == current_user.company_id,
+        Customer.document == doc_digits,
+    ).first()
+    if local_cust and hasattr(local_cust, "discount"):
+        try:
+            local_cust.discount = vlr_desc
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    return {
+        "success": True,
+        "message": "Condições comerciais padrão atualizadas diretamente no Horus com sucesso!",
+        "policy": _format_horus_policy_row(updated_row, lookups),
+    }
 
 
 async def _get_horus_customer_context(db: Session, company_id: int, cnpj: str, settings: CompanySettings) -> tuple[str, str]:

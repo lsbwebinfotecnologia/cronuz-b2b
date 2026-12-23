@@ -36,6 +36,7 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
@@ -59,7 +60,54 @@ router = APIRouter(prefix="/horus-event-closing", tags=["Horus Direct - Fechamen
 log = logging.getLogger(__name__)
 
 MAX_SPREADSHEET_BYTES = 10 * 1024 * 1024  # 10 MB (Regra Mandatória AGENTS.md)
+MAX_SPREADSHEET_ROWS = 20000
 BRT_TZ = timezone(timedelta(hours=-3))
+
+
+def _format_horus_friendly_error(stage: str, exc: Exception, wrote_to_horus: bool = False) -> str:
+    """
+    Traduz erros técnicos do SQL Server / pytds / openpyxl para mensagens claras e acionáveis,
+    sempre informando ao operador a garantia de segurança da etapa.
+    """
+    raw = str(exc or "").strip()
+    low = raw.lower()
+    safety = (
+        "IMPORTANTE: antes de reenviar, consulte a aba 'Histórico & Status Horus' para confirmar o que já foi gravado."
+        if wrote_to_horus
+        else "Operação segura: nenhum dado foi gravado no Horus."
+    )
+
+    if any(k in low for k in ("timed out", "timeout", "110:", "read timeout")):
+        return (
+            f"Tempo limite excedido ao {stage}: o servidor do Horus demorou mais do que o esperado para responder. "
+            f"Causa provável: planilha muito grande ou lentidão momentânea no SQL Server do Horus. "
+            f"Aguarde alguns segundos e tente novamente. {safety} [Detalhe técnico: {raw[:220]}]"
+        )
+    if any(k in low for k in ("connection refused", "cannot connect", "can't open", "broken pipe", "eof", "socket", "network", "unreachable")):
+        return (
+            f"Falha de comunicação com o servidor SQL do Horus ao {stage}. "
+            f"Causa provável: instabilidade de rede ou servidor do Horus temporariamente indisponível/bloqueado por firewall. "
+            f"Aguarde alguns instantes e tente novamente. {safety} [Detalhe técnico: {raw[:220]}]"
+        )
+    if any(k in low for k in ("login failed", "authentication", "permission denied", "select permission")):
+        return (
+            f"Acesso recusado no banco de dados do Horus ao {stage}. "
+            f"Causa provável: usuário/senha SQL alterados ou sem permissão nas tabelas do Horus. "
+            f"Verifique a configuração do Horus SQL Direct. {safety} [Detalhe técnico: {raw[:220]}]"
+        )
+    if any(k in low for k in ("deadlock", "lock request", "could not obtain")):
+        return (
+            f"O banco do Horus estava temporariamente ocupado (bloqueio simultâneo de tabela) ao {stage}. "
+            f"Tente novamente em alguns segundos. {safety} [Detalhe técnico: {raw[:220]}]"
+        )
+    if any(k in low for k in ("badzipfile", "not a zip file", "openpyxl", "corrupt", "encrypted", "password")):
+        return (
+            f"Não foi possível abrir o arquivo da planilha ao {stage}. "
+            f"Causa provável: arquivo corrompido, protegido por senha ou salvo em formato incompatível (ex: HTML renomeado para .xlsx). "
+            f"Abra no Excel, salve como 'Pasta de Trabalho do Excel (.xlsx)' ou '.csv' e envie novamente. {safety}"
+        )
+
+    return f"Erro ao {stage}: {raw[:260]}. {safety}"
 
 
 # ── Helpers de Governança e Acesso ───────────────────────────────────────────
@@ -442,14 +490,39 @@ def _read_uploaded_spreadsheet(file_bytes: bytes, filename: str) -> Dict[str, Li
 
     if lower.endswith(".xlsx") or lower.endswith(".xlsm"):
         import openpyxl
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail=_format_horus_friendly_error("ler a planilha Excel (.xlsx)", e, wrote_to_horus=False),
+            )
         sheets: Dict[str, List[List[Any]]] = {}
         try:
             for name in wb.sheetnames:
                 ws = wb[name]
                 s_rows: List[List[Any]] = []
+                empty_streak = 0
                 for r in ws.iter_rows(values_only=True):
-                    s_rows.append(list(r))
+                    row_list = list(r)
+                    has_value = any(cell is not None and str(cell).strip() != "" for cell in row_list)
+                    if not has_value:
+                        empty_streak += 1
+                        # Protege contra planilhas do Excel com 1 milhão de linhas vazias formatadas
+                        if empty_streak >= 200 and len(s_rows) > 0:
+                            break
+                        continue
+                    empty_streak = 0
+                    s_rows.append(row_list)
+                    if len(s_rows) > MAX_SPREADSHEET_ROWS:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"A aba '{name}' ultrapassa o limite seguro de {MAX_SPREADSHEET_ROWS:,} linhas preenchidas. "
+                                f"Divida a planilha em partes menores para garantir estabilidade e velocidade. "
+                                f"Nenhum dado foi gravado no Horus."
+                            ),
+                        )
                 sheets[name] = s_rows
         finally:
             wb.close()
@@ -462,12 +535,24 @@ def _read_uploaded_spreadsheet(file_bytes: bytes, filename: str) -> Dict[str, Li
             sheets = {}
             for name in wb.sheet_names():
                 sh = wb.sheet_by_name(name)
+                if sh.nrows > MAX_SPREADSHEET_ROWS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"A aba '{name}' ultrapassa o limite seguro de {MAX_SPREADSHEET_ROWS:,} linhas.",
+                    )
                 sheets[name] = [sh.row_values(r) for r in range(sh.nrows)]
             return sheets
+        except HTTPException:
+            raise
         except ImportError:
             raise HTTPException(
                 status_code=400,
-                detail="Arquivo .xls antigo não suportado neste servidor. Salve como .xlsx ou .csv.",
+                detail="Arquivo .xls antigo não suportado neste servidor. Abra no Excel e salve como .xlsx ou .csv.",
+            )
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail=_format_horus_friendly_error("ler a planilha Excel (.xls)", e, wrote_to_horus=False),
             )
 
     raise HTTPException(status_code=400, detail="Formato não suportado. Envie arquivo .xlsx ou .csv.")
@@ -604,6 +689,36 @@ def _fetch_horus_payment_methods(client: HorusSQLClient) -> List[Dict[str, Any]]
     return out
 
 
+def _build_xml_values_payload(values: List[Any]) -> str:
+    """Serializa uma lista de strings/inteiros em XML enxuto <r><i>...</i></r> para join de alta performance no SQL Server."""
+    return "<r>" + "".join(f"<i>{xml_escape(str(v))}</i>" for v in values) + "</r>"
+
+
+def _register_horus_item_rows(
+    rows: List[Dict[str, Any]],
+    isbn_map: Dict[str, Dict[str, Any]],
+    cod_items_found: List[int],
+) -> None:
+    for r in rows:
+        cod_item = int(r["COD_ITEM"])
+        cod_items_found.append(cod_item)
+        info = {
+            "cod_item": cod_item,
+            "nom_item": (r.get("NOM_ITEM") or "").strip(),
+            "cod_barra": _clean_isbn(r.get("COD_BARRA_ITEM")),
+            "cod_isbn": _clean_isbn(r.get("COD_ISBN_ITEM")),
+            "vlr_capa": round(float(r.get("VLR_CAPA") or 0.0), 2),
+            "status_item": (r.get("STATUS_ITEM") or "").strip(),
+            "situacao_item": (r.get("SITUACAO_ITEM") or "").strip(),
+            "saldo_local": 0.0,
+            "saldo_filial": 0.0,
+        }
+        for key_field in ("COD_BARRA_ITEM", "COD_ISBN_ITEM", "COD_BARRA_ITEM_ALT"):
+            k = _clean_isbn(r.get(key_field))
+            if k and k not in isbn_map:
+                isbn_map[k] = info
+
+
 def _lookup_horus_items_by_isbn(
     client: HorusSQLClient,
     isbns: List[str],
@@ -612,8 +727,14 @@ def _lookup_horus_items_by_isbn(
     cod_local: Optional[int] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Cruza uma lista de ISBNs/EANs em lote contra o Horus (ITENS_ESTOQUE_GERAL +
-    preço de capa vigente em ITENS_ESTPRECO_GERAL + saldo no COD_LOCAL em TABELA_SALDO_ITENS).
+    Cruza uma lista de ISBNs/EANs em lote contra o Horus em alta performance:
+      - Passo 1: Busca principal por COD_BARRA_ITEM via XML VARCHAR(30) + WITH (NOLOCK)
+        (usa o índice estreito IX_ITENS_ESTOQUE_7 -> PK seek, evitando conversão implícita
+        NVARCHAR->VARCHAR e full-table scans com múltiplos OR — ~70x mais rápido).
+      - Passo 2: Fallback em COD_ISBN_ITEM / COD_BARRA_ITEM_ALT executado APENAS para os
+        eventuais ISBNs que não casaram no Passo 1.
+      - Passo 3: Consulta de saldos (TABELA_SALDO_ITENS e TABELA_SALDO_ITENS_GERAL) em lote
+        por COD_ITEM via XML INT + WITH (NOLOCK).
     """
     clean_set = sorted({c for c in (_clean_isbn(x) for x in isbns) if c})
     if not clean_set:
@@ -622,89 +743,208 @@ def _lookup_horus_items_by_isbn(
     isbn_map: Dict[str, Dict[str, Any]] = {}
     cod_items_found: List[int] = []
 
-    CHUNK = 350
-    for i in range(0, len(clean_set), CHUNK):
-        chunk = clean_set[i : i + CHUNK]
-        placeholders = ",".join(["%s"] * len(chunk))
-        sql = f"""
-            SELECT
-                e.COD_ITEM,
-                e.NOM_ITEM,
-                e.COD_BARRA_ITEM,
-                e.COD_ISBN_ITEM,
-                e.COD_BARRA_ITEM_ALT,
-                e.STATUS_ITEM,
-                e.SITUACAO_ITEM,
-                e.COD_EDITORA,
-                p.VLR_CAPA
-            FROM ITENS_ESTOQUE_GERAL e
-            OUTER APPLY (
-                SELECT TOP 1 ep.VLR_CAPA
-                FROM ITENS_ESTPRECO_GERAL ep
-                WHERE ep.COD_ITEM = e.COD_ITEM
-                ORDER BY ep.DAT_VIGENCIA DESC, ep.DAT_ULT_ATL DESC
-            ) p
-            WHERE e.COD_BARRA_ITEM IN ({placeholders})
-               OR e.COD_ISBN_ITEM IN ({placeholders})
-               OR e.COD_BARRA_ITEM_ALT IN ({placeholders})
-        """
-        rows = client.query(sql, tuple(chunk * 3), max_rows=2000)
-        for r in rows:
-            cod_item = int(r["COD_ITEM"])
-            cod_items_found.append(cod_item)
-            info = {
-                "cod_item": cod_item,
-                "nom_item": (r.get("NOM_ITEM") or "").strip(),
-                "cod_barra": _clean_isbn(r.get("COD_BARRA_ITEM")),
-                "cod_isbn": _clean_isbn(r.get("COD_ISBN_ITEM")),
-                "vlr_capa": round(float(r.get("VLR_CAPA") or 0.0), 2),
-                "status_item": (r.get("STATUS_ITEM") or "").strip(),
-                "situacao_item": (r.get("SITUACAO_ITEM") or "").strip(),
-                "saldo_local": 0.0,
-                "saldo_filial": 0.0,
-            }
-            for key_field in ("COD_BARRA_ITEM", "COD_ISBN_ITEM", "COD_BARRA_ITEM_ALT"):
-                k = _clean_isbn(r.get(key_field))
-                if k and k not in isbn_map:
-                    isbn_map[k] = info
+    XML_CHUNK = 1500
+    used_xml_ok = True
 
-    # Buscar saldo no local específico do PDV + saldo vendável da filial
+    # Passo 1: Busca principal por COD_BARRA_ITEM (cobre >98% dos livros em 1 única varredura rápida)
+    try:
+        for i in range(0, len(clean_set), XML_CHUNK):
+            chunk = clean_set[i : i + XML_CHUNK]
+            xml_payload = _build_xml_values_payload(chunk)
+            rows = client.query(
+                """
+                WITH wanted AS (
+                    SELECT DISTINCT T.c.value('.', 'VARCHAR(30)') AS isbn
+                    FROM (SELECT CAST(%s AS XML) AS x) src
+                    CROSS APPLY src.x.nodes('/r/i') AS T(c)
+                ),
+                matched AS (
+                    SELECT DISTINCT e.COD_ITEM
+                    FROM ITENS_ESTOQUE_GERAL e WITH (NOLOCK)
+                    INNER JOIN wanted w ON e.COD_BARRA_ITEM = w.isbn
+                )
+                SELECT
+                    e.COD_ITEM,
+                    e.NOM_ITEM,
+                    e.COD_BARRA_ITEM,
+                    e.COD_ISBN_ITEM,
+                    e.COD_BARRA_ITEM_ALT,
+                    e.STATUS_ITEM,
+                    e.SITUACAO_ITEM,
+                    e.COD_EDITORA,
+                    p.VLR_CAPA
+                FROM matched m
+                INNER JOIN ITENS_ESTOQUE_GERAL e WITH (NOLOCK) ON e.COD_ITEM = m.COD_ITEM
+                OUTER APPLY (
+                    SELECT TOP 1 ep.VLR_CAPA
+                    FROM ITENS_ESTPRECO_GERAL ep WITH (NOLOCK)
+                    WHERE ep.COD_ITEM = e.COD_ITEM
+                    ORDER BY ep.DAT_VIGENCIA DESC, ep.DAT_ULT_ATL DESC
+                ) p
+                """,
+                (xml_payload,),
+                max_rows=5000,
+            )
+            _register_horus_item_rows(rows, isbn_map, cod_items_found)
+
+        # Passo 2: Fallback em COD_ISBN_ITEM / COD_BARRA_ITEM_ALT somente para os não encontrados
+        unmatched = [k for k in clean_set if k not in isbn_map]
+        if unmatched:
+            FALLBACK_CHUNK = 400
+            for i in range(0, len(unmatched), FALLBACK_CHUNK):
+                chunk = unmatched[i : i + FALLBACK_CHUNK]
+                xml_payload = _build_xml_values_payload(chunk)
+                rows_fb = client.query(
+                    """
+                    WITH wanted AS (
+                        SELECT DISTINCT T.c.value('.', 'VARCHAR(30)') AS isbn
+                        FROM (SELECT CAST(%s AS XML) AS x) src
+                        CROSS APPLY src.x.nodes('/r/i') AS T(c)
+                    )
+                    SELECT
+                        e.COD_ITEM,
+                        e.NOM_ITEM,
+                        e.COD_BARRA_ITEM,
+                        e.COD_ISBN_ITEM,
+                        e.COD_BARRA_ITEM_ALT,
+                        e.STATUS_ITEM,
+                        e.SITUACAO_ITEM,
+                        e.COD_EDITORA,
+                        p.VLR_CAPA
+                    FROM ITENS_ESTOQUE_GERAL e WITH (NOLOCK)
+                    INNER JOIN wanted w ON (e.COD_ISBN_ITEM = w.isbn OR e.COD_BARRA_ITEM_ALT = w.isbn)
+                    OUTER APPLY (
+                        SELECT TOP 1 ep.VLR_CAPA
+                        FROM ITENS_ESTPRECO_GERAL ep WITH (NOLOCK)
+                        WHERE ep.COD_ITEM = e.COD_ITEM
+                        ORDER BY ep.DAT_VIGENCIA DESC, ep.DAT_ULT_ATL DESC
+                    ) p
+                    """,
+                    (xml_payload,),
+                    max_rows=2000,
+                )
+                _register_horus_item_rows(rows_fb, isbn_map, cod_items_found)
+    except Exception as xml_err:
+        log.warning("[EventClosing] Fallback de busca ISBN (XML indisponivel): %s", xml_err)
+        used_xml_ok = False
+        # Fallback seguro sem XML (chunks pequenos de 100 por coluna, sem OR triplo gigante)
+        SMALL_CHUNK = 100
+        for col_name in ("COD_BARRA_ITEM", "COD_ISBN_ITEM", "COD_BARRA_ITEM_ALT"):
+            pending = [k for k in clean_set if k not in isbn_map]
+            if not pending:
+                break
+            for i in range(0, len(pending), SMALL_CHUNK):
+                chunk = pending[i : i + SMALL_CHUNK]
+                placeholders = ",".join(["CAST(%s AS VARCHAR(30))"] * len(chunk))
+                rows_sm = client.query(
+                    f"""
+                    SELECT
+                        e.COD_ITEM,
+                        e.NOM_ITEM,
+                        e.COD_BARRA_ITEM,
+                        e.COD_ISBN_ITEM,
+                        e.COD_BARRA_ITEM_ALT,
+                        e.STATUS_ITEM,
+                        e.SITUACAO_ITEM,
+                        e.COD_EDITORA,
+                        p.VLR_CAPA
+                    FROM ITENS_ESTOQUE_GERAL e WITH (NOLOCK)
+                    OUTER APPLY (
+                        SELECT TOP 1 ep.VLR_CAPA
+                        FROM ITENS_ESTPRECO_GERAL ep WITH (NOLOCK)
+                        WHERE ep.COD_ITEM = e.COD_ITEM
+                        ORDER BY ep.DAT_VIGENCIA DESC, ep.DAT_ULT_ATL DESC
+                    ) p
+                    WHERE e.{col_name} IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                    max_rows=1000,
+                )
+                _register_horus_item_rows(rows_sm, isbn_map, cod_items_found)
+
+    # Passo 3: Buscar saldo no local específico do PDV + saldo vendável da filial
     unique_items = sorted(set(cod_items_found))
     if unique_items and cod_empresa and cod_filial:
         stock_by_item: Dict[int, Tuple[float, float]] = {}
-        for i in range(0, len(unique_items), CHUNK):
-            chunk = unique_items[i : i + CHUNK]
-            placeholders = ",".join(["%s"] * len(chunk))
-            if cod_local is not None:
-                rows_loc = client.query(
-                    f"""
-                    SELECT COD_ITEM, SUM(ISNULL(SALDO_TOTAL, 0)) AS SALDO_LOCAL
-                    FROM TABELA_SALDO_ITENS
-                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
-                      AND COD_ITEM IN ({placeholders})
-                    GROUP BY COD_ITEM
+        if used_xml_ok:
+            for i in range(0, len(unique_items), XML_CHUNK):
+                chunk = unique_items[i : i + XML_CHUNK]
+                xml_cods = _build_xml_values_payload(chunk)
+                if cod_local is not None:
+                    rows_loc = client.query(
+                        """
+                        WITH wanted AS (
+                            SELECT DISTINCT T.c.value('.', 'INT') AS cod_item
+                            FROM (SELECT CAST(%s AS XML) AS x) src
+                            CROSS APPLY src.x.nodes('/r/i') AS T(c)
+                        )
+                        SELECT s.COD_ITEM, SUM(ISNULL(s.SALDO_TOTAL, 0)) AS SALDO_LOCAL
+                        FROM TABELA_SALDO_ITENS s WITH (NOLOCK)
+                        INNER JOIN wanted w ON s.COD_ITEM = w.cod_item
+                        WHERE s.COD_EMPRESA = %s AND s.COD_FILIAL = %s AND s.COD_LOCAL = %s
+                        GROUP BY s.COD_ITEM
+                        """,
+                        (xml_cods, int(cod_empresa), int(cod_filial), int(cod_local)),
+                        max_rows=5000,
+                    )
+                    for rl in rows_loc:
+                        ci = int(rl["COD_ITEM"])
+                        stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
+
+                rows_gen = client.query(
+                    """
+                    WITH wanted AS (
+                        SELECT DISTINCT T.c.value('.', 'INT') AS cod_item
+                        FROM (SELECT CAST(%s AS XML) AS x) src
+                        CROSS APPLY src.x.nodes('/r/i') AS T(c)
+                    )
+                    SELECT s.COD_ITEM, ISNULL(s.SALDO_VENDAVEL, 0) AS SALDO_FILIAL
+                    FROM TABELA_SALDO_ITENS_GERAL s WITH (NOLOCK)
+                    INNER JOIN wanted w ON s.COD_ITEM = w.cod_item
+                    WHERE s.COD_EMPRESA = %s AND s.COD_FILIAL = %s
                     """,
-                    tuple([int(cod_empresa), int(cod_filial), int(cod_local)] + chunk),
+                    (xml_cods, int(cod_empresa), int(cod_filial)),
+                    max_rows=5000,
+                )
+                for rg in rows_gen:
+                    ci = int(rg["COD_ITEM"])
+                    prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
+                    stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
+        else:
+            SMALL_CHUNK = 200
+            for i in range(0, len(unique_items), SMALL_CHUNK):
+                chunk = unique_items[i : i + SMALL_CHUNK]
+                placeholders = ",".join(["%s"] * len(chunk))
+                if cod_local is not None:
+                    rows_loc = client.query(
+                        f"""
+                        SELECT COD_ITEM, SUM(ISNULL(SALDO_TOTAL, 0)) AS SALDO_LOCAL
+                        FROM TABELA_SALDO_ITENS WITH (NOLOCK)
+                        WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
+                          AND COD_ITEM IN ({placeholders})
+                        GROUP BY COD_ITEM
+                        """,
+                        tuple([int(cod_empresa), int(cod_filial), int(cod_local)] + chunk),
+                        max_rows=2000,
+                    )
+                    for rl in rows_loc:
+                        ci = int(rl["COD_ITEM"])
+                        stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
+
+                rows_gen = client.query(
+                    f"""
+                    SELECT COD_ITEM, ISNULL(SALDO_VENDAVEL, 0) AS SALDO_FILIAL
+                    FROM TABELA_SALDO_ITENS_GERAL WITH (NOLOCK)
+                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s
+                      AND COD_ITEM IN ({placeholders})
+                    """,
+                    tuple([int(cod_empresa), int(cod_filial)] + chunk),
                     max_rows=2000,
                 )
-                for rl in rows_loc:
-                    ci = int(rl["COD_ITEM"])
-                    stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
-
-            rows_gen = client.query(
-                f"""
-                SELECT COD_ITEM, ISNULL(SALDO_VENDAVEL, 0) AS SALDO_FILIAL
-                FROM TABELA_SALDO_ITENS_GERAL
-                WHERE COD_EMPRESA = %s AND COD_FILIAL = %s
-                  AND COD_ITEM IN ({placeholders})
-                """,
-                tuple([int(cod_empresa), int(cod_filial)] + chunk),
-                max_rows=2000,
-            )
-            for rg in rows_gen:
-                ci = int(rg["COD_ITEM"])
-                prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
-                stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
+                for rg in rows_gen:
+                    ci = int(rg["COD_ITEM"])
+                    prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
+                    stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
 
         for info in isbn_map.values():
             sl, sf = stock_by_item.get(info["cod_item"], (0.0, 0.0))
@@ -1237,7 +1477,10 @@ def get_event_closing_context(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         log.exception("[EventClosing] Erro ao conectar no Horus company=%s: %s", cid, e)
-        raise HTTPException(status_code=502, detail=f"Erro ao consultar Horus SQL: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail=_format_horus_friendly_error("conectar e carregar os PDVs do Horus", e, wrote_to_horus=False),
+        )
 
     templates = (
         db.query(HorusEventClosingTemplate)
@@ -1828,7 +2071,11 @@ async def parse_and_validate_spreadsheet(
             cod_local=cod_local,
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao cruzar ISBNs no Horus: {e}")
+        log.exception("[EventClosing] Erro ao cruzar ISBNs da planilha company=%s: %s", cid, e)
+        raise HTTPException(
+            status_code=502,
+            detail=_format_horus_friendly_error("cruzar os ISBNs da planilha no Horus", e, wrote_to_horus=False),
+        )
 
     enriched_items, summary = _evaluate_item_divergences(parsed_items, isbn_map, valida_saldo=valida_saldo)
 
@@ -2188,7 +2435,11 @@ def load_cronuz_pos_session_sales(
             cod_local=cod_local,
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao cruzar ISBNs no Horus: {e}")
+        log.exception("[EventClosing] Erro ao cruzar ISBNs da planilha company=%s: %s", cid, e)
+        raise HTTPException(
+            status_code=502,
+            detail=_format_horus_friendly_error("cruzar os ISBNs da planilha no Horus", e, wrote_to_horus=False),
+        )
 
     enriched_items, summary = _evaluate_item_divergences(flat_items, isbn_map, valida_saldo=valida_saldo)
 
@@ -2255,7 +2506,11 @@ def revalidate_items(
             cod_local=payload.cod_local,
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao validar itens no Horus: {e}")
+        log.exception("[EventClosing] Erro ao validar itens editados company=%s: %s", cid, e)
+        raise HTTPException(
+            status_code=502,
+            detail=_format_horus_friendly_error("revalidar os itens no Horus", e, wrote_to_horus=False),
+        )
 
     enriched, summary = _evaluate_item_divergences(payload.items, isbn_map, valida_saldo=payload.valida_saldo)
     return {"items": enriched, "summary": summary}
@@ -2779,6 +3034,29 @@ def plan_event_coupons(
 
 # ── Gravação Transacional Atômica no Horus (NF_SERIE / ITENS / LANCTOS) ─────
 
+def _build_cnf_cod_serie_orig(
+    source_coupon_ref: Optional[str],
+    source_pos_sale_id: Optional[int],
+    batch_id: int,
+    seq: int,
+) -> str:
+    """
+    Monta o campo NF_SERIE.COD_SERIE_ORIG seguindo a dinâmica nativa do Horus:
+      SUBSTRING(COD_SERIE_ORIG, 1, 3) = 'CNF' -> 'CNF' + número do cupom original.
+    """
+    raw_ref = str(source_coupon_ref or "").strip()
+    if raw_ref and not raw_ref.lower().startswith("lote "):
+        # Remove espaços extras e evita duplicar o prefixo CNF caso já venha preenchido
+        cleaned = re.sub(r"\s+", "", raw_ref)
+        if cleaned.upper().startswith("CNF"):
+            cleaned = cleaned[3:]
+        if cleaned:
+            return f"CNF{cleaned}"[:40]
+    if source_pos_sale_id is not None:
+        return f"CNF{int(source_pos_sale_id)}"[:40]
+    return f"CNF{batch_id:04d}-{seq}"[:40]
+
+
 def _fetch_ibpt_default_for_branch(client: HorusSQLClient, cod_empresa: int, cod_filial: int) -> Tuple[float, float]:
     """Busca alíquotas IBPT padrão de livros (NCM 4901*) para a UF da filial no Horus."""
     try:
@@ -2988,7 +3266,13 @@ def commit_event_closing_to_horus(
             label_prefix = "TESTE" if payload.is_test_coupon else "EVENTO"
             # Limite varchar(20) em NF_SERIE.NF_SERIE
             nf_serie_label = f"{label_prefix}:{batch.id:04d}-{seq}"[:20]
-            cod_serie_orig = f"CRZEVT{batch.id}-{seq}"[:40]
+            # Regra nativa Horus: TPO_SERIE='PDVNOV', RESPONSAVEL='ENVIO_CAIXA', SUBSTRING(COD_SERIE_ORIG,1,3)='CNF'
+            cod_serie_orig = _build_cnf_cod_serie_orig(
+                c.get("source_coupon_ref"),
+                c_sale_id,
+                batch.id,
+                seq,
+            )
             c_items = c.get("items") or []
             c_pays = c.get("payments") or []
 
@@ -3007,7 +3291,7 @@ def commit_event_closing_to_horus(
                     next_row = cur.fetchone()
                     horus_cod_serie = int(next_row["NEXT_SERIE"])
 
-                    # 2. Cabeçalho NF_SERIE (TPO_SERIE='PDVNOV', STA_LANCTO='N')
+                    # 2. Cabeçalho NF_SERIE (TPO_SERIE='PDVNOV', RESPONSAVEL='ENVIO_CAIXA', COD_SERIE_ORIG='CNF...', STA_LANCTO='N')
                     cur.execute(
                         """
                         INSERT INTO NF_SERIE (
@@ -3020,7 +3304,7 @@ def commit_event_closing_to_horus(
                         ) VALUES (
                             %s, %s, %s, %s, %s,
                             %s, %s, GETDATE(), GETDATE(), 'N',
-                            GETDATE(), %s, 'PDVNOV', %s, 'N',
+                            GETDATE(), %s, 'PDVNOV', 'ENVIO_CAIXA', 'N',
                             %s, %s, %s, 'I',
                             %s, %s, %s, 0,
                             %s, %s, 0
@@ -3034,7 +3318,6 @@ def commit_event_closing_to_horus(
                             payload.nf_serieparam,
                             payload.cod_cli,
                             payload.cod_local,
-                            usu_tag,
                             usu_tag,
                             payload.nro_caixa,
                             (payload.tpo_nf or "NFCe")[:6],

@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { getToken } from '@/lib/auth';
-import { Layers, Search, Eye, Calendar, Filter, ArchiveX, CloudDownload, Loader2, DollarSign, Users, ShoppingBag, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
+import { Layers, Search, Eye, Calendar, Filter, ArchiveX, CloudDownload, Loader2, DollarSign, Users, ShoppingBag, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Globe, X, RefreshCw, ArrowUpDown } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
 
@@ -44,19 +44,48 @@ export default function BookinfoOrdersPage() {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [orderDir, setOrderDir] = useState<'desc' | 'asc'>('desc');
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
   const [totalElements, setTotalElements] = useState(0);
 
-  const fetchOrders = async (targetPage = page, targetPageSize = pageSize, targetStatus = statusFilter) => {
+  // Busca direta na API Bookinfo (CNPJ ou Nº Pedido Cliente, combinada com o Status)
+  const [apiSearchInput, setApiSearchInput] = useState('');
+  const [activeApiQuery, setActiveApiQuery] = useState<{ mode: 'cnpj' | 'pedido_cliente'; value: string } | null>(null);
+  const [apiScanMeta, setApiScanMeta] = useState<{ scanned: number; available: number; truncated: boolean } | null>(null);
+
+  const fetchOrders = async (
+    targetPage = page,
+    targetPageSize = pageSize,
+    targetStatus = statusFilter,
+    targetApiQuery = activeApiQuery,
+    forceRefresh = false,
+    targetOrderDir = orderDir
+  ) => {
     setLoading(true);
     setError(null);
     try {
       const token = getToken();
-      let url = `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/bookinfo/orders?pagina=${targetPage}&tamanho=${targetPageSize}`;
+      const params = new URLSearchParams({
+        pagina: String(targetPage),
+        tamanho: String(targetPageSize),
+        order_dir: targetOrderDir,
+      });
       if (targetStatus && targetStatus !== 'ALL') {
-          url += `&status=${targetStatus}`;
+        params.set('status', targetStatus);
       }
+      if (targetApiQuery?.value) {
+        if (targetApiQuery.mode === 'cnpj') {
+          params.set('cnpj', targetApiQuery.value);
+        } else {
+          params.set('pedido_cliente', targetApiQuery.value);
+        }
+      }
+      if (forceRefresh) {
+        params.set('refresh', 'true');
+      }
+
+      const url = `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/bookinfo/orders?${params.toString()}`;
       
       const res = await fetch(url, {
         headers: { 'Authorization': `Bearer ${token}` }
@@ -73,7 +102,17 @@ export default function BookinfoOrdersPage() {
       
       const data = await res.json();
       setOrders(data.itens || []);
-      setTotalElements(typeof data.total === 'number' ? data.total : (data.itens?.length || 0));
+      const parsedTotal = Number(data.total);
+      setTotalElements(!Number.isNaN(parsedTotal) ? parsedTotal : (data.itens?.length || 0));
+      if (targetApiQuery?.value) {
+        setApiScanMeta({
+          scanned: Number(data.api_total_scanned || 0),
+          available: Number(data.api_total_available || 0),
+          truncated: Boolean(data.api_truncated),
+        });
+      } else {
+        setApiScanMeta(null);
+      }
     } catch (err: any) {
       setError(err.message || 'Erro desconhecido');
     } finally {
@@ -82,8 +121,40 @@ export default function BookinfoOrdersPage() {
   };
 
   useEffect(() => {
-    fetchOrders(page, pageSize, statusFilter);
-  }, [page, pageSize, statusFilter]);
+    fetchOrders(page, pageSize, statusFilter, activeApiQuery, false, orderDir);
+  }, [page, pageSize, statusFilter, activeApiQuery, orderDir]);
+
+  const handleTriggerApiSearch = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = apiSearchInput.trim();
+    if (!trimmed) {
+      if (activeApiQuery) {
+        setActiveApiQuery(null);
+        setPage(0);
+      }
+      return;
+    }
+    const digitsOnly = trimmed.replace(/\D/g, '');
+    const looksLikeCnpj = /^[\d.\-\/\s]+$/.test(trimmed) && digitsOnly.length >= 4;
+    const nextQuery: { mode: 'cnpj' | 'pedido_cliente'; value: string } = looksLikeCnpj
+      ? { mode: 'cnpj', value: digitsOnly }
+      : { mode: 'pedido_cliente', value: trimmed };
+
+    setPage(0);
+    // Se já era a mesma busca ativa, força refresh direto na API
+    if (activeApiQuery && activeApiQuery.mode === nextQuery.mode && activeApiQuery.value === nextQuery.value) {
+      fetchOrders(0, pageSize, statusFilter, nextQuery, true, orderDir);
+    } else {
+      setActiveApiQuery(nextQuery);
+    }
+  };
+
+  const handleClearApiSearch = () => {
+    setApiSearchInput('');
+    setActiveApiQuery(null);
+    setApiScanMeta(null);
+    setPage(0);
+  };
 
   const handleSyncCustomer = async (cnpj: string, fallbackName?: string) => {
     if (!cnpj) return;
@@ -136,7 +207,7 @@ export default function BookinfoOrdersPage() {
       }
       
       toast.success(data.message || 'Pedido sincronizado com sucesso!');
-      fetchOrders(); // refresh table
+      fetchOrders(page, pageSize, statusFilter, activeApiQuery, true); // refresh table bypassing scan cache
     } catch (err: any) {
       toast.error(err.message || 'Falha ao sincronizar pedido');
     } finally {
@@ -146,10 +217,13 @@ export default function BookinfoOrdersPage() {
 
   const filteredOrders = orders.filter(order => {
     const query = searchTerm.toLowerCase().trim();
+    const queryDigits = query.replace(/\D/g, '');
+    const orderCnpjDigits = String(order.cnpjComprador || '').replace(/\D/g, '');
     const matchesSearch = !query || 
       order.pedidoCliente?.toLowerCase().includes(query) || 
       order.nomeComprador?.toLowerCase().includes(query) || 
       order.cnpjComprador?.includes(query) ||
+      (queryDigits.length >= 4 && orderCnpjDigits.includes(queryDigits)) ||
       String(order.id || '').includes(query) ||
       String(order.horus_pedido_venda || '').toLowerCase().includes(query) ||
       String(order.numeroPedidoERP || '').toLowerCase().includes(query) ||
@@ -250,40 +324,147 @@ export default function BookinfoOrdersPage() {
       ) : (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col h-[calc(100vh-220px)]">
           {/* Toolbar */}
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row gap-4 justify-between items-center bg-slate-50/50 dark:bg-slate-800/20">
-            <div className="relative w-full sm:w-96">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-              <input 
-                type="text" 
-                placeholder="Buscar cliente, pedido ou CNPJ..." 
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-9 pr-4 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all dark:text-white"
-              />
-            </div>
-            
-            <div className="flex items-center gap-3 w-full sm:w-auto">
-              <div className="relative flex-1 sm:flex-none">
-                <Filter className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                <select 
-                  value={statusFilter}
-                  onChange={(e) => {
-                    setStatusFilter(e.target.value);
-                    setPage(0);
-                  }}
-                  className="w-full pl-9 pr-8 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-sm appearance-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all dark:text-white cursor-pointer"
+          <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/50 dark:bg-slate-800/20">
+            <div className="flex flex-col lg:flex-row gap-3 justify-between items-stretch lg:items-center">
+              {/* Busca Direta na API Bookinfo (CNPJ ou Nº Pedido Cliente + Status) */}
+              <form onSubmit={handleTriggerApiSearch} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1">
+                <div className="relative flex-1 min-w-0">
+                  <Globe className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-indigo-500" />
+                  <input
+                    type="text"
+                    placeholder="Consultar direto na API Bookinfo por CNPJ ou Nº pedido..."
+                    value={apiSearchInput}
+                    onChange={(e) => setApiSearchInput(e.target.value)}
+                    className="w-full pl-9 pr-8 py-2 bg-white dark:bg-slate-950 border border-indigo-200 dark:border-indigo-800/70 rounded-lg text-[13px] focus:ring-2 focus:ring-indigo-500/25 focus:border-indigo-500 transition-all dark:text-white"
+                  />
+                  {apiSearchInput && (
+                    <button
+                      type="button"
+                      onClick={handleClearApiSearch}
+                      title="Limpar consulta da API"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="relative sm:w-48 shrink-0">
+                  <Filter className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => {
+                      setStatusFilter(e.target.value);
+                      setPage(0);
+                    }}
+                    className="w-full pl-9 pr-8 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-[13px] appearance-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all dark:text-white cursor-pointer"
+                  >
+                    <option value="ALL">Todos os Status</option>
+                    <option value="NOVO">Novo</option>
+                    <option value="AGUARDANDO_PROCESSAMENTO">Aguardando Avaliação</option>
+                    <option value="RECEBIDO">Recebido / Sincronizado</option>
+                    <option value="PROCESSADO">Processado</option>
+                    <option value="FATURADO">Faturado</option>
+                    <option value="CONCLUIDO">Concluído</option>
+                    <option value="RECUSADO">Recusado</option>
+                  </select>
+                </div>
+
+                <div className="relative sm:w-48 shrink-0">
+                  <ArrowUpDown className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                  <select
+                    value={orderDir}
+                    onChange={(e) => {
+                      setOrderDir(e.target.value as 'desc' | 'asc');
+                      setPage(0);
+                    }}
+                    title="Ordenação dos pedidos por data de criação"
+                    className="w-full pl-9 pr-8 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-[13px] appearance-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all dark:text-white cursor-pointer"
+                  >
+                    <option value="desc">Mais recentes primeiro</option>
+                    <option value="asc">Mais antigos primeiro</option>
+                  </select>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold transition shadow-xs disabled:opacity-50 cursor-pointer shrink-0"
                 >
-                  <option value="ALL">Todos os Status</option>
-                  <option value="NOVO">Novo</option>
-                  <option value="AGUARDANDO_PROCESSAMENTO">Aguardando Avaliação</option>
-                  <option value="RECEBIDO">Recebido / Sincronizado</option>
-                  <option value="PROCESSADO">Processado</option>
-                  <option value="FATURADO">Faturado</option>
-                  <option value="CONCLUIDO">Concluído</option>
-                  <option value="RECUSADO">Recusado</option>
-                </select>
+                  {loading && activeApiQuery ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                  <span>Buscar na API</span>
+                </button>
+              </form>
+
+              {/* Filtro instantâneo na página atual (mantido intacto) */}
+              <div className="relative w-full lg:w-72 shrink-0">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Filtrar itens nesta página..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className="w-full pl-9 pr-4 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-[13px] focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all dark:text-white"
+                />
               </div>
             </div>
+
+            {/* Banner de Status quando Busca Direta na API está ativa */}
+            {activeApiQuery && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/70 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-indigo-900 dark:text-indigo-200">
+                  <Globe className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span className="font-bold">
+                    Consulta API Bookinfo:
+                  </span>
+                  <span className="font-mono px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 font-semibold">
+                    {activeApiQuery.mode === 'cnpj'
+                      ? `CNPJ ${formatCnpj(activeApiQuery.value)}`
+                      : `Pedido Cliente: ${activeApiQuery.value}`}
+                  </span>
+                  <span>•</span>
+                  <span>
+                    Status: <strong>{statusFilter === 'ALL' ? 'Todos' : statusFilter}</strong>
+                  </span>
+                  {!loading && apiScanMeta && (
+                    <>
+                      <span>•</span>
+                      <span>
+                        <strong>{totalElements}</strong> encontrado(s)
+                        {activeApiQuery.mode === 'cnpj' && apiScanMeta.scanned > 0 && (
+                          <> (varridos <strong>{apiScanMeta.scanned}</strong> de <strong>{apiScanMeta.available}</strong> na API)</>
+                        )}
+                      </span>
+                      {apiScanMeta.truncated && (
+                        <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                          • Limite de varredura (1.500 pedidos) atingido — filtre por um Status específico para busca completa.
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => fetchOrders(page, pageSize, statusFilter, activeApiQuery, true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 font-semibold transition cursor-pointer disabled:opacity-50"
+                    title="Atualizar dados direto na Bookinfo ignorando cache"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    <span>Atualizar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearApiSearch}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold transition cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Voltar à listagem</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Table */}
@@ -421,6 +602,8 @@ export default function BookinfoOrdersPage() {
                                         ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-500/10 dark:text-blue-400 dark:border-blue-500/20'
                                         : order.local_status === 'INVOICED'
                                         ? 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-900/40 dark:text-emerald-400'
+                                        : order.local_status === 'CANCELLED'
+                                        ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/10 dark:text-rose-400 dark:border-rose-500/20'
                                         : order.local_status === 'CONCLUIDO'
                                         ? 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300'
                                         : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400'
@@ -433,6 +616,8 @@ export default function BookinfoOrdersPage() {
                                         ? 'Integrado Horus'
                                         : order.local_status === 'INVOICED'
                                         ? 'Faturado'
+                                        : order.local_status === 'CANCELLED'
+                                        ? 'Cancelado Local'
                                         : order.local_status === 'CONCLUIDO'
                                         ? 'Concluído'
                                         : order.local_status}

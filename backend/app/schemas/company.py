@@ -168,4 +168,5 @@ class CompanyInDBBase(CompanyBase):
         from_attributes = True
 
 class Company(CompanyInDBBase):
-    pass
+    uses_bookinfo: Optional[bool] = False
+    bookinfo_sync_enabled: Optional[bool] = False

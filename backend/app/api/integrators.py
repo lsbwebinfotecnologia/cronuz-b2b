@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from typing import List
 
 from app.db.session import get_db
@@ -9,6 +10,19 @@ from app.schemas.integrator import IntegratorCreate, IntegratorUpdate, Integrato
 from app.core.dependencies import get_current_user
 
 router = APIRouter()
+
+
+def _sync_bookinfo_permission_to_sellers(db: Session, company_id: int) -> None:
+    seller_users = db.query(User).filter(
+        User.company_id == company_id,
+        User.type == UserRole.SELLER,
+    ).all()
+    for su in seller_users:
+        if isinstance(su.allowed_modules, list) and len(su.allowed_modules) > 0 and "bookinfo" not in su.allowed_modules:
+            updated_list = list(su.allowed_modules)
+            updated_list.append("bookinfo")
+            su.allowed_modules = updated_list
+            flag_modified(su, "allowed_modules")
 
 @router.get("/{company_id}", response_model=List[IntegratorResponse])
 def get_integrators(
@@ -47,6 +61,8 @@ def create_integrator(
         active=integrator_in.active
     )
     db.add(new_integrator)
+    if str(new_integrator.platform or "").upper() == "BOOKINFO" and new_integrator.active:
+        _sync_bookinfo_permission_to_sellers(db, new_integrator.company_id)
     db.commit()
     db.refresh(new_integrator)
     return new_integrator
@@ -68,7 +84,10 @@ def update_integrator(
     update_data = integrator_in.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(integrator, key, value)
-        
+
+    if str(integrator.platform or "").upper() == "BOOKINFO" and integrator.active:
+        _sync_bookinfo_permission_to_sellers(db, integrator.company_id)
+
     db.commit()
     db.refresh(integrator)
     return integrator
