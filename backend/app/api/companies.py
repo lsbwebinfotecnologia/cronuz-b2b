@@ -502,6 +502,23 @@ def update_company_settings(
                 db.add(bi_integ)
         except Exception as e:
             logger.warning("[BOOKINFO_SYNC_SETTINGS] Falha ao sincronizar Integrator BOOKINFO: %s", e)
+
+    # Sincroniza permissão 'bookinfo' para usuários Seller com lista restrita quando Bookinfo é ativada
+    if (
+        update_data.get("bookinfo_sync_enabled") is True
+        or update_data.get("bookinfo_purchase_auto") is True
+        or bool((update_data.get("bookinfo_api_key") or "").strip())
+    ):
+        seller_users = db.query(user_models.User).filter(
+            user_models.User.company_id == company_id,
+            user_models.User.type == user_models.UserRole.SELLER,
+        ).all()
+        for su in seller_users:
+            if isinstance(su.allowed_modules, list) and len(su.allowed_modules) > 0 and "bookinfo" not in su.allowed_modules:
+                updated_list = list(su.allowed_modules)
+                updated_list.append("bookinfo")
+                su.allowed_modules = updated_list
+                flag_modified(su, "allowed_modules")
         
     db.commit()
     db.refresh(settings)
