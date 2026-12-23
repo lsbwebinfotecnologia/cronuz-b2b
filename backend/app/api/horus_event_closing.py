@@ -61,6 +61,8 @@ log = logging.getLogger(__name__)
 
 MAX_SPREADSHEET_BYTES = 10 * 1024 * 1024  # 10 MB (Regra Mandatória AGENTS.md)
 MAX_SPREADSHEET_ROWS = 20000
+PAYMENT_DEPARA_TEMPLATE_NAME = "__CRONUZ_EVENT_PAYMENT_DEPARA__"
+PAYMENT_DEPARA_TEMPLATE_MODE = "PAYMENT_DEPARA"
 BRT_TZ = timezone(timedelta(hours=-3))
 
 
@@ -340,12 +342,28 @@ def _suggest_column_mapping(headers: List[str]) -> Dict[str, Any]:
 
     mapping["isbn"] = _pick([r"^ean$", r"^isbn$", r"ean", r"isbn", r"cod.*bar", r"barras"])
     mapping["quantity"] = _pick(
-        [r"qtd\.?\s*aten", r"qtd\.?\s*vend", r"quant.*vend", r"^qtd$", r"^qtde$", r"^quantidade$", r"qtd\.?\s*ped", r"qtd"],
+        [r"qtd\.?\s*aten", r"qtd\.?\s*vend", r"quant.*vend", r"^qtd$", r"^qtde$", r"^quantidade$", r"qtd\.?\s*ped", r"qtd\.?\s*env", r"qtd"],
         exclude=["devol", "cancel", "estoq"],
     )
-    mapping["returned_qty"] = _pick([r"qtd.*devol", r"devolvida", r"devolucao"])
+    # Só auto-mapeia Qtd. Devolvida se a coluna de Quantidade escolhida for "Enviada/Pedida" (bruta),
+    # evitando subtrair Qtd.Devol de uma coluna que já é Qtd.Vendida / Qtd.Atendida.
+    qty_norm = _norm_text(mapping["quantity"] or "")
+    qty_is_already_net = any(k in qty_norm for k in ("vend", "aten", "fatur", "liq", "baix"))
+    if not qty_is_already_net:
+        mapping["returned_qty"] = _pick([r"qtd.*devol", r"devolvida", r"devolucao"])
     mapping["net_value"] = _pick(
-        [r"vlr\.?\s*saldo", r"vlr\.?\s*total\s*liq", r"valor\s*total\s*liq", r"total\s*liq", r"vlr\.?\s*liq", r"valor\s*vend", r"total\s*vend", r"valor\s*total", r"^valor$", r"preco\s*vend"],
+        [
+            r"vlr\.?\s*saldo",
+            r"vlr\.?\s*tot(?:al)?\.?\s*liq",
+            r"valor\s*tot(?:al)?\.?\s*liq",
+            r"tot(?:al)?\.?\s*liq",
+            r"vlr\.?\s*liq",
+            r"valor\s*vend",
+            r"total\s*vend",
+            r"valor\s*total",
+            r"^valor$",
+            r"preco\s*vend",
+        ],
         exclude=["%", "conv", "custo", "lucro", "desc", "dev"],
     )
     if mapping["net_value"] and re.search(r"unit", _norm_text(mapping["net_value"])):
@@ -399,8 +417,33 @@ def _extract_payment_summary_from_sheet(rows: List[List[Any]]) -> List[Dict[str,
                     col_matches.append((c_idx, str(cell).strip(), key))
                     break
         if len(col_matches) >= 2:
-            # Coleta valores nas linhas abaixo
-            data_rows = rows[r_idx + 1:]
+            # Coleta valores nas linhas abaixo, ignorando eventual linha de "TOTAL GERAL" mesclada
+            # (ex: célula mesclada A6:D6 = SUM(A2:D5) onde o valor total de todas as colunas aparece na coluna 0)
+            raw_data_rows = rows[r_idx + 1:]
+            col_indices = [cm[0] for cm in col_matches]
+            filtered_data_rows: List[List[Any]] = []
+            running_all_cols_sum = 0.0
+            for dr in raw_data_rows:
+                row_vals = [
+                    round(_parse_br_us_number(dr[ci]), 2) if ci < len(dr) else 0.0
+                    for ci in col_indices
+                ]
+                pos_vals = [(idx_i, v) for idx_i, v in enumerate(row_vals) if v > 0]
+                if not pos_vals:
+                    continue
+                # Se só 1 coluna de pagamento tem valor nesta linha e ele bate com a soma acumulada
+                # de TODAS as colunas das linhas anteriores (célula mesclada de Total Geral), descarta a linha!
+                if (
+                    len(pos_vals) == 1
+                    and running_all_cols_sum > 0
+                    and len(filtered_data_rows) >= 1
+                    and abs(pos_vals[0][1] - running_all_cols_sum) <= max(0.10, running_all_cols_sum * 0.0005)
+                ):
+                    continue
+                filtered_data_rows.append(dr)
+                running_all_cols_sum = round(running_all_cols_sum + sum(v for _, v in pos_vals), 2)
+
+            data_rows = filtered_data_rows
             # Verifica se a última linha preenchida parece ser soma das anteriores
             results: List[Dict[str, Any]] = []
             for c_idx, label, canonical in col_matches:
@@ -787,19 +830,27 @@ def _lookup_horus_items_by_isbn(
             )
             _register_horus_item_rows(rows, isbn_map, cod_items_found)
 
-        # Passo 2: Fallback em COD_ISBN_ITEM / COD_BARRA_ITEM_ALT somente para os não encontrados
-        unmatched = [k for k in clean_set if k not in isbn_map]
-        if unmatched:
-            FALLBACK_CHUNK = 400
+        # Passo 2: Fallback em COD_ISBN_ITEM e COD_BARRA_ITEM_ALT em queries separadas (sem OR),
+        # evitando nested-loop scan lento quando há muitos ISBNs não encontrados.
+        for fb_col in ("COD_ISBN_ITEM", "COD_BARRA_ITEM_ALT"):
+            unmatched = [k for k in clean_set if k not in isbn_map]
+            if not unmatched:
+                break
+            FALLBACK_CHUNK = 500
             for i in range(0, len(unmatched), FALLBACK_CHUNK):
                 chunk = unmatched[i : i + FALLBACK_CHUNK]
                 xml_payload = _build_xml_values_payload(chunk)
                 rows_fb = client.query(
-                    """
+                    f"""
                     WITH wanted AS (
                         SELECT DISTINCT T.c.value('.', 'VARCHAR(30)') AS isbn
                         FROM (SELECT CAST(%s AS XML) AS x) src
                         CROSS APPLY src.x.nodes('/r/i') AS T(c)
+                    ),
+                    matched AS (
+                        SELECT DISTINCT e.COD_ITEM
+                        FROM ITENS_ESTOQUE_GERAL e WITH (NOLOCK)
+                        INNER JOIN wanted w ON e.{fb_col} = w.isbn
                     )
                     SELECT
                         e.COD_ITEM,
@@ -811,8 +862,8 @@ def _lookup_horus_items_by_isbn(
                         e.SITUACAO_ITEM,
                         e.COD_EDITORA,
                         p.VLR_CAPA
-                    FROM ITENS_ESTOQUE_GERAL e WITH (NOLOCK)
-                    INNER JOIN wanted w ON (e.COD_ISBN_ITEM = w.isbn OR e.COD_BARRA_ITEM_ALT = w.isbn)
+                    FROM matched m
+                    INNER JOIN ITENS_ESTOQUE_GERAL e WITH (NOLOCK) ON e.COD_ITEM = m.COD_ITEM
                     OUTER APPLY (
                         SELECT TOP 1 ep.VLR_CAPA
                         FROM ITENS_ESTPRECO_GERAL ep WITH (NOLOCK)
@@ -863,88 +914,44 @@ def _lookup_horus_items_by_isbn(
                 _register_horus_item_rows(rows_sm, isbn_map, cod_items_found)
 
     # Passo 3: Buscar saldo no local específico do PDV + saldo vendável da filial
-    unique_items = sorted(set(cod_items_found))
+    # Usa IN com inteiros validados em blocos de 500 (~0.2s vs >90s de timeout do XML CTE em TABELA_SALDO_ITENS).
+    unique_items = sorted({int(x) for x in cod_items_found})
     if unique_items and cod_empresa and cod_filial:
         stock_by_item: Dict[int, Tuple[float, float]] = {}
-        if used_xml_ok:
-            for i in range(0, len(unique_items), XML_CHUNK):
-                chunk = unique_items[i : i + XML_CHUNK]
-                xml_cods = _build_xml_values_payload(chunk)
-                if cod_local is not None:
-                    rows_loc = client.query(
-                        """
-                        WITH wanted AS (
-                            SELECT DISTINCT T.c.value('.', 'INT') AS cod_item
-                            FROM (SELECT CAST(%s AS XML) AS x) src
-                            CROSS APPLY src.x.nodes('/r/i') AS T(c)
-                        )
-                        SELECT s.COD_ITEM, SUM(ISNULL(s.SALDO_TOTAL, 0)) AS SALDO_LOCAL
-                        FROM TABELA_SALDO_ITENS s WITH (NOLOCK)
-                        INNER JOIN wanted w ON s.COD_ITEM = w.cod_item
-                        WHERE s.COD_EMPRESA = %s AND s.COD_FILIAL = %s AND s.COD_LOCAL = %s
-                        GROUP BY s.COD_ITEM
-                        """,
-                        (xml_cods, int(cod_empresa), int(cod_filial), int(cod_local)),
-                        max_rows=5000,
-                    )
-                    for rl in rows_loc:
-                        ci = int(rl["COD_ITEM"])
-                        stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
-
-                rows_gen = client.query(
-                    """
-                    WITH wanted AS (
-                        SELECT DISTINCT T.c.value('.', 'INT') AS cod_item
-                        FROM (SELECT CAST(%s AS XML) AS x) src
-                        CROSS APPLY src.x.nodes('/r/i') AS T(c)
-                    )
-                    SELECT s.COD_ITEM, ISNULL(s.SALDO_VENDAVEL, 0) AS SALDO_FILIAL
-                    FROM TABELA_SALDO_ITENS_GERAL s WITH (NOLOCK)
-                    INNER JOIN wanted w ON s.COD_ITEM = w.cod_item
-                    WHERE s.COD_EMPRESA = %s AND s.COD_FILIAL = %s
-                    """,
-                    (xml_cods, int(cod_empresa), int(cod_filial)),
-                    max_rows=5000,
-                )
-                for rg in rows_gen:
-                    ci = int(rg["COD_ITEM"])
-                    prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
-                    stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
-        else:
-            SMALL_CHUNK = 200
-            for i in range(0, len(unique_items), SMALL_CHUNK):
-                chunk = unique_items[i : i + SMALL_CHUNK]
-                placeholders = ",".join(["%s"] * len(chunk))
-                if cod_local is not None:
-                    rows_loc = client.query(
-                        f"""
-                        SELECT COD_ITEM, SUM(ISNULL(SALDO_TOTAL, 0)) AS SALDO_LOCAL
-                        FROM TABELA_SALDO_ITENS WITH (NOLOCK)
-                        WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
-                          AND COD_ITEM IN ({placeholders})
-                        GROUP BY COD_ITEM
-                        """,
-                        tuple([int(cod_empresa), int(cod_filial), int(cod_local)] + chunk),
-                        max_rows=2000,
-                    )
-                    for rl in rows_loc:
-                        ci = int(rl["COD_ITEM"])
-                        stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
-
-                rows_gen = client.query(
+        STOCK_CHUNK = 500
+        for i in range(0, len(unique_items), STOCK_CHUNK):
+            chunk = unique_items[i : i + STOCK_CHUNK]
+            in_literals = ",".join(str(int(ci)) for ci in chunk)
+            if cod_local is not None:
+                rows_loc = client.query(
                     f"""
-                    SELECT COD_ITEM, ISNULL(SALDO_VENDAVEL, 0) AS SALDO_FILIAL
-                    FROM TABELA_SALDO_ITENS_GERAL WITH (NOLOCK)
-                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s
-                      AND COD_ITEM IN ({placeholders})
+                    SELECT COD_ITEM, SUM(ISNULL(SALDO_TOTAL, 0)) AS SALDO_LOCAL
+                    FROM TABELA_SALDO_ITENS WITH (NOLOCK)
+                    WHERE COD_EMPRESA = %s AND COD_FILIAL = %s AND COD_LOCAL = %s
+                      AND COD_ITEM IN ({in_literals})
+                    GROUP BY COD_ITEM
                     """,
-                    tuple([int(cod_empresa), int(cod_filial)] + chunk),
+                    (int(cod_empresa), int(cod_filial), int(cod_local)),
                     max_rows=2000,
                 )
-                for rg in rows_gen:
-                    ci = int(rg["COD_ITEM"])
-                    prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
-                    stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
+                for rl in rows_loc:
+                    ci = int(rl["COD_ITEM"])
+                    stock_by_item[ci] = (float(rl.get("SALDO_LOCAL") or 0.0), 0.0)
+
+            rows_gen = client.query(
+                f"""
+                SELECT COD_ITEM, ISNULL(SALDO_VENDAVEL, 0) AS SALDO_FILIAL
+                FROM TABELA_SALDO_ITENS_GERAL WITH (NOLOCK)
+                WHERE COD_EMPRESA = %s AND COD_FILIAL = %s
+                  AND COD_ITEM IN ({in_literals})
+                """,
+                (int(cod_empresa), int(cod_filial)),
+                max_rows=2000,
+            )
+            for rg in rows_gen:
+                ci = int(rg["COD_ITEM"])
+                prev_loc = stock_by_item.get(ci, (0.0, 0.0))[0]
+                stock_by_item[ci] = (prev_loc, float(rg.get("SALDO_FILIAL") or 0.0))
 
         for info in isbn_map.values():
             sl, sf = stock_by_item.get(info["cod_item"], (0.0, 0.0))
@@ -1180,6 +1187,7 @@ def _expand_installments(
     base_date: date,
     first_due_days: int,
     interval_days: int,
+    canonical: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Expande um valor de forma de pagamento em 1 ou N parcelas com DAT_VENCIMENTO
@@ -1196,6 +1204,7 @@ def _expand_installments(
         return [{
             "cod_forma": int(cod_forma),
             "nom_forma": nom_forma,
+            "canonical": canonical,
             "installment": 1,
             "installments_total": 1,
             "due_date": due.isoformat(),
@@ -1214,6 +1223,7 @@ def _expand_installments(
         out.append({
             "cod_forma": int(cod_forma),
             "nom_forma": nom_forma,
+            "canonical": canonical,
             "installment": k,
             "installments_total": n,
             "due_date": due.isoformat(),
@@ -1290,6 +1300,7 @@ def _prorate_payments_across_coupons(
                     base_date=b_date,
                     first_due_days=first_days,
                     interval_days=interval,
+                    canonical=(str(p.get("canonical")).upper().strip() if p.get("canonical") else None),
                 )
             )
         result.append(lanctos)
@@ -1351,6 +1362,21 @@ class ReconcileFinancialTargetPayload(BaseModel):
     target_financial_amount: float = Field(..., gt=0)
     strategy: str = Field(default="SMART_RANDOM")  # SMART_RANDOM | SMART_PROPORTIONAL
     items: List[Dict[str, Any]]
+
+
+class SavePaymentMappingPayload(BaseModel):
+    company_id: Optional[int] = None
+    payment_mapping: Dict[str, int] = Field(default_factory=dict)
+    credit_first_due_days: int = Field(default=30, ge=0, le=365)
+    credit_interval_days: int = Field(default=30, ge=1, le=365)
+
+
+class SyncCouponsStatusPayload(BaseModel):
+    company_id: Optional[int] = None
+    cod_empresa: Optional[int] = None
+    cod_filial: Optional[int] = None
+    pos_session_id: Optional[int] = None
+    coupons: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class CommitClosingPayload(BaseModel):
@@ -1482,12 +1508,17 @@ def get_event_closing_context(
             detail=_format_horus_friendly_error("conectar e carregar os PDVs do Horus", e, wrote_to_horus=False),
         )
 
-    templates = (
+    all_templates = (
         db.query(HorusEventClosingTemplate)
         .filter(HorusEventClosingTemplate.company_id == cid)
         .order_by(HorusEventClosingTemplate.updated_at.desc())
         .all()
     )
+    depara_tpl = next(
+        (t for t in all_templates if t.mode == PAYMENT_DEPARA_TEMPLATE_MODE),
+        None,
+    )
+    templates = [t for t in all_templates if t.mode != PAYMENT_DEPARA_TEMPLATE_MODE]
     pos_sessions = (
         db.query(POSSession)
         .filter(POSSession.company_id == cid, POSSession.status != "DELETED")
@@ -1555,6 +1586,12 @@ def get_event_closing_context(
         "branches": branches,
         "pdvs": pdvs,
         "payment_methods": payment_methods,
+        "saved_payment_mapping": {
+            str(k).upper(): int(v)
+            for k, v in (depara_tpl.payment_mapping or {}).items()
+            if v is not None
+        } if depara_tpl else {},
+        "saved_credit_rules": dict(depara_tpl.rules_config or {}) if depara_tpl else {},
         "templates": [
             {
                 "id": t.id,
@@ -1755,7 +1792,10 @@ def list_templates(
     _ensure_feature_enabled(db, current_user, cid)
     rows = (
         db.query(HorusEventClosingTemplate)
-        .filter(HorusEventClosingTemplate.company_id == cid)
+        .filter(
+            HorusEventClosingTemplate.company_id == cid,
+            HorusEventClosingTemplate.mode != PAYMENT_DEPARA_TEMPLATE_MODE,
+        )
         .order_by(HorusEventClosingTemplate.updated_at.desc())
         .all()
     )
@@ -1806,7 +1846,20 @@ def create_template(
     db.add(tpl)
     db.commit()
     db.refresh(tpl)
-    return {"id": tpl.id, "name": tpl.name, "mode": tpl.mode}
+    return {
+        "id": tpl.id,
+        "name": tpl.name,
+        "mode": tpl.mode,
+        "sheet_name": tpl.sheet_name,
+        "payment_sheet_name": tpl.payment_sheet_name,
+        "header_row": tpl.header_row,
+        "column_mapping": tpl.column_mapping or {},
+        "payment_mapping": tpl.payment_mapping or {},
+        "rules_config": tpl.rules_config or {},
+        "default_pdve_code": tpl.default_pdve_code,
+        "default_customer_code": tpl.default_customer_code,
+        "updated_at": tpl.updated_at.isoformat() if tpl.updated_at else None,
+    }
 
 
 @router.put("/templates/{template_id}")
@@ -1837,7 +1890,21 @@ def update_template(
     tpl.default_pdve_code = payload.default_pdve_code
     tpl.default_customer_code = payload.default_customer_code
     db.commit()
-    return {"id": tpl.id, "name": tpl.name, "mode": tpl.mode}
+    db.refresh(tpl)
+    return {
+        "id": tpl.id,
+        "name": tpl.name,
+        "mode": tpl.mode,
+        "sheet_name": tpl.sheet_name,
+        "payment_sheet_name": tpl.payment_sheet_name,
+        "header_row": tpl.header_row,
+        "column_mapping": tpl.column_mapping or {},
+        "payment_mapping": tpl.payment_mapping or {},
+        "rules_config": tpl.rules_config or {},
+        "default_pdve_code": tpl.default_pdve_code,
+        "default_customer_code": tpl.default_customer_code,
+        "updated_at": tpl.updated_at.isoformat() if tpl.updated_at else None,
+    }
 
 
 @router.delete("/templates/{template_id}")
@@ -2013,6 +2080,7 @@ async def parse_and_validate_spreadsheet(
     gross_type = str(col_map.get("gross_value_type") or "TOTAL").upper()
 
     parsed_items: List[Dict[str, Any]] = []
+    skipped_zero_rows = 0
     for r_offset, r in enumerate(rows[hdr_idx + 1 :], start=hdr_idx + 2):
         # Ignora linhas totalmente em branco
         if not any(cell is not None and str(cell).strip() != "" for cell in r):
@@ -2031,6 +2099,12 @@ async def parse_and_validate_spreadsheet(
 
         net_raw = _parse_br_us_number(r[i_net] if i_net < len(r) else 0)
         net_total = round(net_raw * max(qty, 0), 2) if net_type == "UNIT" else round(net_raw, 2)
+
+        # Em planilhas de consignação/evento (ex: Enviada vs Devolvida = 0 vendida e R$ 0,00),
+        # ignora automaticamente linhas completamente sem venda para não poluir divergências nem sobrecarregar o Horus.
+        if qty == 0 and abs(net_total) < 0.005:
+            skipped_zero_rows += 1
+            continue
 
         gross_unit = 0.0
         if i_gross is not None and i_gross < len(r):
@@ -2078,6 +2152,7 @@ async def parse_and_validate_spreadsheet(
         )
 
     enriched_items, summary = _evaluate_item_divergences(parsed_items, isbn_map, valida_saldo=valida_saldo)
+    summary["skipped_zero_rows"] = skipped_zero_rows
 
     # Resumo financeiro da aba 2 (se informada)
     detected_payments: List[Dict[str, Any]] = []
@@ -2898,6 +2973,7 @@ def plan_event_coupons(
                 sale_pay_entries.append({
                     "cod_forma": int(cod_f),
                     "nom_forma": payload.payment_method_names.get(int(cod_f), canon),
+                    "canonical": canon,
                     "amount": float(leg.get("amount") or 0),
                     "installments": inst if is_credit else 1,
                     "first_due_days": payload.credit_first_due_days if is_credit else 0,
@@ -3033,6 +3109,298 @@ def plan_event_coupons(
 
 
 # ── Gravação Transacional Atômica no Horus (NF_SERIE / ITENS / LANCTOS) ─────
+
+@router.post("/payment-mapping")
+def save_payment_mapping_default(
+    payload: SavePaymentMappingPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Salva o De/Para padrão de formas de pagamento (Cronuz -> COD_FORMA Horus)
+    e prazos de crédito para a empresa no PostgreSQL, reutilizado em todos os fechamentos.
+    """
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    clean_map = {
+        str(k).upper().strip(): int(v)
+        for k, v in (payload.payment_mapping or {}).items()
+        if str(k).strip() and v is not None and int(v) > 0
+    }
+    rules = {
+        "credit_first_due_days": int(payload.credit_first_due_days),
+        "credit_interval_days": int(payload.credit_interval_days),
+    }
+
+    tpl = (
+        db.query(HorusEventClosingTemplate)
+        .filter(
+            HorusEventClosingTemplate.company_id == cid,
+            HorusEventClosingTemplate.mode == PAYMENT_DEPARA_TEMPLATE_MODE,
+        )
+        .first()
+    )
+    if not tpl:
+        tpl = HorusEventClosingTemplate(
+            company_id=cid,
+            created_by_user_id=getattr(current_user, "id", None),
+            name=PAYMENT_DEPARA_TEMPLATE_NAME,
+            mode=PAYMENT_DEPARA_TEMPLATE_MODE,
+            header_row=1,
+            column_mapping={},
+            payment_mapping=clean_map,
+            rules_config=rules,
+        )
+        db.add(tpl)
+    else:
+        tpl.payment_mapping = clean_map
+        tpl.rules_config = rules
+        flag_modified(tpl, "payment_mapping")
+        flag_modified(tpl, "rules_config")
+
+    db.commit()
+    return {
+        "saved": True,
+        "payment_mapping": clean_map,
+        "credit_rules": rules,
+    }
+
+
+@router.post("/sync-coupons-status")
+def sync_planned_coupons_status(
+    payload: SyncCouponsStatusPayload,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Sincroniza em tempo real quais cupons planejados JÁ foram enviados/gravados no Horus:
+      1. Verifica no PostgreSQL (horus_event_closing_coupon status='SENT' + lotes consolidados).
+      2. Verifica AO VIVO na tabela NF_SERIE do Horus por COD_SERIE_ORIG ('CNF' + cupom original)
+         e por COD_SERIE já registrados (ignorando cancelados STA_LANCTO='C').
+    Garante que nenhum cupom já existente no Horus possa ser reenviado em duplicidade.
+    """
+    cid = _resolve_company_id(current_user, payload.company_id)
+    _ensure_feature_enabled(db, current_user, cid)
+
+    coupons_in = payload.coupons or []
+    if not coupons_in:
+        return {
+            "synced_at": datetime.now(BRT_TZ).isoformat(),
+            "horus_checked": True,
+            "active_batch_id": None,
+            "locked_count": 0,
+            "coupons_status": {},
+        }
+
+    # 1. Coleta chaves candidatas de cada cupom planejado
+    sale_ids: List[int] = []
+    refs_set: set = set()
+    cnf_by_seq: Dict[int, str] = {}
+    all_cnf_candidates: set = set()
+
+    for c in coupons_in:
+        seq = int(c.get("coupon_seq") or 0)
+        if seq <= 0:
+            continue
+        sid = int(c["source_pos_sale_id"]) if c.get("source_pos_sale_id") is not None else None
+        ref = str(c.get("source_coupon_ref") or "").strip()
+        if sid is not None:
+            sale_ids.append(sid)
+        if ref and not ref.lower().startswith("lote "):
+            refs_set.add(ref)
+            cnf = _build_cnf_cod_serie_orig(ref, sid, 0, seq)
+            cnf_by_seq[seq] = cnf
+            all_cnf_candidates.add(cnf)
+        elif sid is not None:
+            cnf = _build_cnf_cod_serie_orig(None, sid, 0, seq)
+            cnf_by_seq[seq] = cnf
+            all_cnf_candidates.add(cnf)
+
+    # 2. Consulta PostgreSQL (cupons SENT + lotes consolidados fechados)
+    pg_by_sale_id: Dict[int, HorusEventClosingCoupon] = {}
+    pg_by_ref: Dict[str, HorusEventClosingCoupon] = {}
+    pg_by_orig: Dict[str, HorusEventClosingCoupon] = {}
+    pg_series_to_verify: set = set()
+    active_batch_id: Optional[int] = None
+
+    if sale_ids:
+        rows_sid = (
+            db.query(HorusEventClosingCoupon)
+            .filter(
+                HorusEventClosingCoupon.company_id == cid,
+                HorusEventClosingCoupon.source_pos_sale_id.in_(sorted(set(sale_ids))),
+                HorusEventClosingCoupon.status == "SENT",
+            )
+            .order_by(HorusEventClosingCoupon.id.desc())
+            .all()
+        )
+        for cp in rows_sid:
+            if cp.source_pos_sale_id is not None and int(cp.source_pos_sale_id) not in pg_by_sale_id:
+                pg_by_sale_id[int(cp.source_pos_sale_id)] = cp
+                if cp.horus_cod_serie is not None:
+                    pg_series_to_verify.add(int(cp.horus_cod_serie))
+                if active_batch_id is None:
+                    active_batch_id = int(cp.batch_id)
+
+    if refs_set or all_cnf_candidates:
+        q = db.query(HorusEventClosingCoupon).filter(
+            HorusEventClosingCoupon.company_id == cid,
+            HorusEventClosingCoupon.status == "SENT",
+        )
+        conds = []
+        if refs_set:
+            conds.append(HorusEventClosingCoupon.source_coupon_ref.in_(sorted(refs_set)))
+        if all_cnf_candidates:
+            conds.append(HorusEventClosingCoupon.horus_cod_serie_orig.in_(sorted(all_cnf_candidates)))
+        if conds:
+            from sqlalchemy import or_
+            rows_ref = q.filter(or_(*conds)).order_by(HorusEventClosingCoupon.id.desc()).all()
+            for cp in rows_ref:
+                if cp.source_coupon_ref and cp.source_coupon_ref not in pg_by_ref:
+                    pg_by_ref[cp.source_coupon_ref] = cp
+                if cp.horus_cod_serie_orig and cp.horus_cod_serie_orig not in pg_by_orig:
+                    pg_by_orig[cp.horus_cod_serie_orig] = cp
+                if cp.horus_cod_serie is not None:
+                    pg_series_to_verify.add(int(cp.horus_cod_serie))
+                if active_batch_id is None:
+                    active_batch_id = int(cp.batch_id)
+
+    closed_map = _get_closed_pos_sale_map(db, cid) if sale_ids else {}
+
+    # 3. Consulta AO VIVO no Horus SQL Server (NF_SERIE) por COD_SERIE_ORIG ('CNF...') e COD_SERIE
+    horus_by_orig: Dict[str, Dict[str, Any]] = {}
+    horus_by_serie: Dict[int, Dict[str, Any]] = {}
+    horus_checked = False
+
+    if all_cnf_candidates or pg_series_to_verify:
+        try:
+            client = HorusSQLClient(db, cid)
+            if all_cnf_candidates:
+                xml_origs = _build_xml_values_payload(sorted(all_cnf_candidates))
+                emp_filter = ""
+                params_orig: List[Any] = [xml_origs]
+                if payload.cod_empresa and payload.cod_filial:
+                    emp_filter = "AND s.COD_EMPRESA = %s AND s.COD_FILIAL = %s"
+                    params_orig.extend([int(payload.cod_empresa), int(payload.cod_filial)])
+                rows_h = client.query(
+                    f"""
+                    WITH wanted AS (
+                        SELECT DISTINCT T.c.value('.', 'VARCHAR(40)') AS orig
+                        FROM (SELECT CAST(%s AS XML) AS x) src
+                        CROSS APPLY src.x.nodes('/r/i') AS T(c)
+                    )
+                    SELECT s.COD_SERIE, s.NF_SERIE, s.COD_SERIE_ORIG, s.TPO_SERIE, s.STA_LANCTO, s.NRO_COO
+                    FROM NF_SERIE s WITH (NOLOCK)
+                    INNER JOIN wanted w ON s.COD_SERIE_ORIG = w.orig
+                    WHERE ISNULL(s.STA_LANCTO, 'N') != 'C'
+                      {emp_filter}
+                    ORDER BY s.COD_SERIE DESC
+                    """,
+                    tuple(params_orig),
+                    max_rows=2000,
+                )
+                for r in rows_h:
+                    orig_k = str(r.get("COD_SERIE_ORIG") or "").strip()
+                    if orig_k and orig_k not in horus_by_orig:
+                        horus_by_orig[orig_k] = {
+                            "horus_cod_serie": int(r["COD_SERIE"]),
+                            "horus_nf_serie_label": (r.get("NF_SERIE") or "").strip(),
+                            "tpo_serie": (r.get("TPO_SERIE") or "").strip(),
+                            "sta_lancto": (r.get("STA_LANCTO") or "").strip(),
+                            "nro_coo": r.get("NRO_COO"),
+                        }
+
+            if pg_series_to_verify:
+                sorted_series = sorted({int(x) for x in pg_series_to_verify})
+                for i in range(0, len(sorted_series), 500):
+                    ch = sorted_series[i : i + 500]
+                    in_s = ",".join(str(x) for x in ch)
+                    rows_hs = client.query(
+                        f"""
+                        SELECT s.COD_SERIE, s.NF_SERIE, s.TPO_SERIE, s.STA_LANCTO, s.NRO_COO
+                        FROM NF_SERIE s WITH (NOLOCK)
+                        WHERE s.COD_SERIE IN ({in_s})
+                        """,
+                        max_rows=2000,
+                    )
+                    for r in rows_hs:
+                        horus_by_serie[int(r["COD_SERIE"])] = {
+                            "horus_cod_serie": int(r["COD_SERIE"]),
+                            "horus_nf_serie_label": (r.get("NF_SERIE") or "").strip(),
+                            "tpo_serie": (r.get("TPO_SERIE") or "").strip(),
+                            "sta_lancto": (r.get("STA_LANCTO") or "").strip(),
+                            "nro_coo": r.get("NRO_COO"),
+                        }
+            horus_checked = True
+        except Exception as e:
+            log.warning("[EventClosing] Falha na consulta ao vivo sync-coupons-status company=%s: %s", cid, e)
+
+    # 4. Consolida trava por coupon_seq
+    coupons_status: Dict[str, Dict[str, Any]] = {}
+    for c in coupons_in:
+        seq = int(c.get("coupon_seq") or 0)
+        if seq <= 0:
+            continue
+        sid = int(c["source_pos_sale_id"]) if c.get("source_pos_sale_id") is not None else None
+        ref = str(c.get("source_coupon_ref") or "").strip()
+        cnf = cnf_by_seq.get(seq)
+
+        # Prioridade 1: Existe AO VIVO no Horus por COD_SERIE_ORIG ('CNF...')
+        live_hit = horus_by_orig.get(cnf) if cnf else None
+        pg_cp = (
+            (pg_by_sale_id.get(sid) if sid is not None else None)
+            or (pg_by_ref.get(ref) if ref else None)
+            or (pg_by_orig.get(cnf) if cnf else None)
+        )
+        closed_hit = closed_map.get(sid) if sid is not None else None
+
+        if live_hit:
+            coupons_status[str(seq)] = {
+                "status": "SENT",
+                "horus_cod_serie": live_hit["horus_cod_serie"],
+                "horus_nf_serie_label": live_hit["horus_nf_serie_label"] or (pg_cp.horus_nf_serie_label if pg_cp else None),
+                "nro_coo": live_hit.get("nro_coo"),
+                "tpo_serie": live_hit.get("tpo_serie"),
+                "sta_lancto": live_hit.get("sta_lancto"),
+                "batch_id": int(pg_cp.batch_id) if pg_cp else active_batch_id,
+                "source": "HORUS_LIVE",
+            }
+        elif pg_cp:
+            hs = horus_by_serie.get(int(pg_cp.horus_cod_serie)) if pg_cp.horus_cod_serie is not None else None
+            # Se o Horus respondeu e esse COD_SERIE foi cancelado ('C'), ainda mantemos registro mas informamos
+            if hs and hs.get("sta_lancto") == "C":
+                continue
+            coupons_status[str(seq)] = {
+                "status": "SENT",
+                "horus_cod_serie": int(pg_cp.horus_cod_serie) if pg_cp.horus_cod_serie is not None else None,
+                "horus_nf_serie_label": (hs.get("horus_nf_serie_label") if hs else None) or pg_cp.horus_nf_serie_label,
+                "nro_coo": hs.get("nro_coo") if hs else None,
+                "tpo_serie": hs.get("tpo_serie") if hs else None,
+                "sta_lancto": hs.get("sta_lancto") if hs else None,
+                "batch_id": int(pg_cp.batch_id),
+                "source": "HORUS_LIVE" if hs else "CRONUZ_DB",
+            }
+        elif closed_hit:
+            coupons_status[str(seq)] = {
+                "status": "SENT",
+                "horus_cod_serie": closed_hit.get("horus_cod_serie"),
+                "horus_nf_serie_label": f"Lote #{closed_hit['batch_id']}",
+                "nro_coo": None,
+                "tpo_serie": None,
+                "sta_lancto": None,
+                "batch_id": int(closed_hit["batch_id"]),
+                "source": "CRONUZ_DB",
+            }
+
+    return {
+        "synced_at": datetime.now(BRT_TZ).isoformat(),
+        "horus_checked": horus_checked,
+        "active_batch_id": active_batch_id,
+        "locked_count": len(coupons_status),
+        "coupons_status": coupons_status,
+    }
+
 
 def _build_cnf_cod_serie_orig(
     source_coupon_ref: Optional[str],
@@ -3273,6 +3641,34 @@ def commit_event_closing_to_horus(
                 batch.id,
                 seq,
             )
+
+            # Trava adicional no PostgreSQL por COD_SERIE_ORIG ('CNF...') para planilhas individuais / reenvios
+            if not payload.allow_duplicate_pos_sales and c.get("source_coupon_ref") and not str(c.get("source_coupon_ref")).lower().startswith("lote "):
+                existing_orig = (
+                    db.query(HorusEventClosingCoupon)
+                    .filter(
+                        HorusEventClosingCoupon.company_id == cid,
+                        HorusEventClosingCoupon.horus_cod_serie_orig == cod_serie_orig,
+                        HorusEventClosingCoupon.status == "SENT",
+                    )
+                    .first()
+                )
+                if existing_orig:
+                    skipped_dup += 1
+                    results_out.append({
+                        "coupon_seq": seq,
+                        "source_pos_sale_id": c_sale_id,
+                        "horus_cod_serie": existing_orig.horus_cod_serie,
+                        "horus_nf_serie_label": existing_orig.horus_nf_serie_label,
+                        "source_coupon_ref": c.get("source_coupon_ref"),
+                        "total_net": float(_dec2(c.get("total_net"))),
+                        "items_count": len(c.get("items") or []),
+                        "payments_count": len(c.get("payments") or []),
+                        "status": "SKIPPED_DUPLICATE",
+                        "error_message": f"Cupom {cod_serie_orig} já enviado anteriormente (COD_SERIE {existing_orig.horus_cod_serie}) — bloqueado contra duplicidade.",
+                    })
+                    continue
+
             c_items = c.get("items") or []
             c_pays = c.get("payments") or []
 
@@ -3284,8 +3680,71 @@ def commit_event_closing_to_horus(
 
             horus_cod_serie: Optional[int] = None
             err_msg: Optional[str] = None
+            already_in_horus_row: Optional[Dict[str, Any]] = None
             try:
                 with conn.cursor() as cur:
+                    # 0. Trava AO VIVO no Horus: se já existe NF_SERIE ativa para este COD_SERIE_ORIG ('CNF...'), NUNCA duplica!
+                    if not payload.allow_duplicate_pos_sales and (
+                        c_sale_id is not None
+                        or (c.get("source_coupon_ref") and not str(c.get("source_coupon_ref")).lower().startswith("lote "))
+                    ):
+                        cur.execute(
+                            """
+                            SELECT TOP 1 COD_SERIE, NF_SERIE, TPO_SERIE, STA_LANCTO, NRO_COO
+                            FROM NF_SERIE WITH (UPDLOCK, HOLDLOCK)
+                            WHERE COD_EMPRESA = %s AND COD_FILIAL = %s
+                              AND COD_SERIE_ORIG = %s
+                              AND ISNULL(STA_LANCTO, 'N') != 'C'
+                            ORDER BY COD_SERIE DESC
+                            """,
+                            (payload.cod_empresa, payload.cod_filial, cod_serie_orig),
+                        )
+                        already_in_horus_row = cur.fetchone()
+
+                    if already_in_horus_row:
+                        conn.rollback()
+                        existing_h_serie = int(already_in_horus_row["COD_SERIE"])
+                        existing_h_label = (already_in_horus_row.get("NF_SERIE") or "").strip() or nf_serie_label
+                        skipped_dup += 1
+                        # Sincroniza o registro no PostgreSQL para que o Cronuz também guarde esse COD_SERIE
+                        sync_cp = HorusEventClosingCoupon(
+                            batch_id=batch.id,
+                            company_id=cid,
+                            source_pos_sale_id=c_sale_id,
+                            coupon_seq=seq,
+                            horus_cod_serie=existing_h_serie,
+                            horus_nf_serie_label=existing_h_label,
+                            horus_cod_serie_orig=cod_serie_orig,
+                            source_coupon_ref=c.get("source_coupon_ref"),
+                            sale_date=_parse_date_flexible(c.get("sale_date")),
+                            items_count=len(c_items),
+                            total_qty=int(c.get("total_qty") or sum(int(i["quantity"]) for i in c_items)),
+                            subtotal_gross=c_subtotal,
+                            total_discount=c_total_disc,
+                            total_net=c_total_net,
+                            payments_json=c_pays,
+                            items_json=c_items,
+                            status="SENT",
+                            error_message=f"Sincronizado automaticamente: já existia no Horus (COD_SERIE {existing_h_serie}).",
+                        )
+                        db.add(sync_cp)
+                        db.commit()
+                        if c_sale_id is not None:
+                            newly_closed_sale_ids.append(c_sale_id)
+                        results_out.append({
+                            "coupon_seq": seq,
+                            "source_pos_sale_id": c_sale_id,
+                            "horus_cod_serie": existing_h_serie,
+                            "horus_nf_serie_label": existing_h_label,
+                            "source_coupon_ref": c.get("source_coupon_ref"),
+                            "total_net": float(c_total_net),
+                            "items_count": len(c_items),
+                            "payments_count": len(c_pays),
+                            "status": "SKIPPED_DUPLICATE",
+                            "error_message": f"Já existe no Horus (COD_SERIE {existing_h_serie}) — bloqueado contra duplicidade e sincronizado no Cronuz.",
+                        })
+                        continue
+
                     # 1. Próximo COD_SERIE global com lock de concorrência
                     cur.execute("SELECT ISNULL(MAX(COD_SERIE), 0) + 1 AS NEXT_SERIE FROM NF_SERIE WITH (UPDLOCK, HOLDLOCK)")
                     next_row = cur.fetchone()
@@ -3330,28 +3789,21 @@ def commit_event_closing_to_horus(
                         ),
                     )
 
-                    # 3. Itens em NF_SERIE_ITENS (ID_SERIE_ITENS é IDENTITY)
-                    for item_idx, it in enumerate(c_items, start=1):
-                        it_tot_liq = _dec2(it["vlr_total_liquido"])
-                        it_imp_nac = _dec2(it_tot_liq * Decimal(str(aliq_nac)) / Decimal("100"))
-                        it_imp_uf = _dec2(it_tot_liq * Decimal(str(aliq_uf)) / Decimal("100"))
-                        cur.execute(
-                            """
-                            INSERT INTO NF_SERIE_ITENS (
-                                COD_EMPRESA, COD_FILIAL, COD_SERIE, COD_ITEM,
-                                QTD_ITENS, VLR_BRUTO_ITEM, VLR_DESCONTO_ITEM, VLR_LIQUIDO_ITEM,
-                                DAT_ULT_ATL, NOM_USU, STA_ITEM_SERIE, NUM_ITEM_IMP,
-                                VLR_TOTAL_LIQUIDO, ALIQ_IMPOSTO, VLR_IMPOSTO,
-                                ALIQ_IMP_UF, VLR_IMP_UF, COD_NATUREZA, ALIQ_ICMS
-                            ) VALUES (
-                                %s, %s, %s, %s,
-                                %s, %s, %s, %s,
-                                GETDATE(), %s, 'A', %s,
-                                %s, %s, %s,
-                                %s, %s, %s, 0
+                    # 3. Itens em NF_SERIE_ITENS em blocos de 25 linhas por INSERT (reduz ~20x round-trips WAN)
+                    ITEM_BATCH = 25
+                    for b_start in range(0, len(c_items), ITEM_BATCH):
+                        batch_items = c_items[b_start : b_start + ITEM_BATCH]
+                        val_clauses: List[str] = []
+                        batch_params: List[Any] = []
+                        for offset_idx, it in enumerate(batch_items):
+                            item_idx = b_start + offset_idx + 1
+                            it_tot_liq = _dec2(it["vlr_total_liquido"])
+                            it_imp_nac = _dec2(it_tot_liq * Decimal(str(aliq_nac)) / Decimal("100"))
+                            it_imp_uf = _dec2(it_tot_liq * Decimal(str(aliq_uf)) / Decimal("100"))
+                            val_clauses.append(
+                                "(%s, %s, %s, %s, %s, %s, %s, %s, GETDATE(), %s, 'A', %s, %s, %s, %s, %s, %s, %s, 0)"
                             )
-                            """,
-                            (
+                            batch_params.extend([
                                 payload.cod_empresa,
                                 payload.cod_filial,
                                 horus_cod_serie,
@@ -3368,28 +3820,36 @@ def commit_event_closing_to_horus(
                                 aliq_uf,
                                 float(it_imp_uf),
                                 cod_natureza,
-                            ),
+                            ])
+                        cur.execute(
+                            f"""
+                            INSERT INTO NF_SERIE_ITENS (
+                                COD_EMPRESA, COD_FILIAL, COD_SERIE, COD_ITEM,
+                                QTD_ITENS, VLR_BRUTO_ITEM, VLR_DESCONTO_ITEM, VLR_LIQUIDO_ITEM,
+                                DAT_ULT_ATL, NOM_USU, STA_ITEM_SERIE, NUM_ITEM_IMP,
+                                VLR_TOTAL_LIQUIDO, ALIQ_IMPOSTO, VLR_IMPOSTO,
+                                ALIQ_IMP_UF, VLR_IMP_UF, COD_NATUREZA, ALIQ_ICMS
+                            ) VALUES {", ".join(val_clauses)}
+                            """,
+                            tuple(batch_params),
                         )
 
-                    # 4. Pagamentos / Parcelas em NF_SERIE_LANCTOS
+                    # 4. Pagamentos / Parcelas em NF_SERIE_LANCTOS em bloco
+                    valid_pays: List[Tuple[int, Dict[str, Any], Decimal]] = []
                     for pay_idx, p in enumerate(c_pays, start=1):
                         p_amt = _dec2(p.get("amount"))
                         if p_amt <= Decimal("0.00"):
                             continue
-                        due_dt = _parse_date_flexible(p.get("due_date"), fallback=date.today()) or date.today()
-                        cur.execute(
-                            """
-                            INSERT INTO NF_SERIE_LANCTOS (
-                                COD_EMPRESA, COD_FILIAL, COD_SERIE, NUM_LANCTO,
-                                COD_FORMA, DAT_VENCIMENTO, VLR_LANCTO,
-                                DAT_ULT_ATL, NOM_USU
-                            ) VALUES (
-                                %s, %s, %s, %s,
-                                %s, %s, %s,
-                                GETDATE(), %s
-                            )
-                            """,
-                            (
+                        valid_pays.append((pay_idx, p, p_amt))
+                    PAY_BATCH = 25
+                    for p_start in range(0, len(valid_pays), PAY_BATCH):
+                        batch_pays = valid_pays[p_start : p_start + PAY_BATCH]
+                        p_clauses: List[str] = []
+                        p_params: List[Any] = []
+                        for pay_idx, p, p_amt in batch_pays:
+                            due_dt = _parse_date_flexible(p.get("due_date"), fallback=date.today()) or date.today()
+                            p_clauses.append("(%s, %s, %s, %s, %s, %s, %s, GETDATE(), %s)")
+                            p_params.extend([
                                 payload.cod_empresa,
                                 payload.cod_filial,
                                 horus_cod_serie,
@@ -3398,7 +3858,16 @@ def commit_event_closing_to_horus(
                                 datetime(due_dt.year, due_dt.month, due_dt.day, 0, 0, 0),
                                 float(p_amt),
                                 usu_tag,
-                            ),
+                            ])
+                        cur.execute(
+                            f"""
+                            INSERT INTO NF_SERIE_LANCTOS (
+                                COD_EMPRESA, COD_FILIAL, COD_SERIE, NUM_LANCTO,
+                                COD_FORMA, DAT_VENCIMENTO, VLR_LANCTO,
+                                DAT_ULT_ATL, NOM_USU
+                            ) VALUES {", ".join(p_clauses)}
+                            """,
+                            tuple(p_params),
                         )
 
                 conn.commit()

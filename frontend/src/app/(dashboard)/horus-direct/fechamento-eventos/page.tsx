@@ -194,6 +194,7 @@ interface PaymentSummaryEntry {
 interface PlannedPayment {
   cod_forma: number;
   nom_forma: string;
+  canonical?: string | null;
   installment: number;
   installments_total: number;
   due_date: string;
@@ -409,12 +410,18 @@ export default function HorusFechamentoEventosPage() {
         status: 'SENT' | 'FAILED' | 'SKIPPED_DUPLICATE';
         horus_cod_serie?: number | null;
         horus_nf_serie_label?: string | null;
+        nro_coo?: number | string | null;
+        tpo_serie?: string | null;
+        source?: string;
         error_message?: string | null;
       }
     >
   >({});
   const [activeBatchId, setActiveBatchId] = useState<number | null>(null);
   const [sendingSingleSeq, setSendingSingleSeq] = useState<number | null>(null);
+  const [syncingCouponsStatus, setSyncingCouponsStatus] = useState(false);
+  const [lastHorusSyncAt, setLastHorusSyncAt] = useState<string | null>(null);
+  const [savingPaymentMapping, setSavingPaymentMapping] = useState(false);
   const [queueProgress, setQueueProgress] = useState<{
     active: boolean;
     current: number;
@@ -713,9 +720,11 @@ export default function HorusFechamentoEventosPage() {
 
   // ── Carrega contexto inicial ───────────────────────────────────────────────
 
-  const loadContext = useCallback(async () => {
-    setLoadingContext(true);
-    setContextError(null);
+  const loadContext = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoadingContext(true);
+      setContextError(null);
+    }
     try {
       const res = await fetch(`${API_URL}/horus-event-closing/context`, {
         headers: authHeaders(),
@@ -743,6 +752,15 @@ export default function HorusFechamentoEventosPage() {
       if (!autoMap.OUTROS && methods.length > 0) {
         autoMap.OUTROS = (methods.find((m) => m.habilita_pdv) || methods[0]).cod_forma;
       }
+      // Sobrepõe com o De/Para salvo pela empresa no PostgreSQL (se houver)
+      const savedMap: Record<string, number> = data.saved_payment_mapping || {};
+      const effectiveAutoMap: Record<string, number> = { ...autoMap };
+      for (const [k, v] of Object.entries(savedMap)) {
+        if (methods.some((m) => m.cod_forma === Number(v))) {
+          effectiveAutoMap[k.toUpperCase()] = Number(v);
+        }
+      }
+      const savedCredit = data.saved_credit_rules || {};
 
       const firstReady = (data.pdvs || []).find((p: HorusPDVConfig) => p.ready) || (data.pdvs || [])[0];
 
@@ -803,7 +821,7 @@ export default function HorusFechamentoEventosPage() {
               }
               if (typeof d.requestedCouponCount === 'number') setRequestedCouponCount(d.requestedCouponCount);
               if (Array.isArray(d.paymentsSummary)) setPaymentsSummary(d.paymentsSummary);
-              setPaymentMethodMap({ ...autoMap, ...(d.paymentMethodMap || {}) });
+              setPaymentMethodMap({ ...effectiveAutoMap, ...(d.paymentMethodMap || {}) });
               if (typeof d.creditFirstDueDays === 'number') setCreditFirstDueDays(d.creditFirstDueDays);
               if (typeof d.creditIntervalDays === 'number') setCreditIntervalDays(d.creditIntervalDays);
 
@@ -814,6 +832,7 @@ export default function HorusFechamentoEventosPage() {
               if (Array.isArray(d.selectedCouponSeqs)) setSelectedCouponSeqs(d.selectedCouponSeqs);
               if (d.couponSendState && typeof d.couponSendState === 'object') setCouponSendState(d.couponSendState);
               if (typeof d.activeBatchId === 'number' || d.activeBatchId === null) setActiveBatchId(d.activeBatchId);
+              setLastHorusSyncAt(null);
 
               const savedIso = typeof d.savedAt === 'string' ? d.savedAt : new Date().toISOString();
               setPosDraftSavedAt(savedIso);
@@ -843,13 +862,23 @@ export default function HorusFechamentoEventosPage() {
               nom_cli: firstReady.default_nom_cli || 'CONSUMIDORES DIVERSOS',
             });
           }
-          setPaymentMethodMap(autoMap);
+          setPaymentMethodMap(effectiveAutoMap);
+          if (typeof savedCredit.credit_first_due_days === 'number') {
+            setCreditFirstDueDays(savedCredit.credit_first_due_days);
+          }
+          if (typeof savedCredit.credit_interval_days === 'number') {
+            setCreditIntervalDays(savedCredit.credit_interval_days);
+          }
         }
       }
     } catch (e: any) {
-      setContextError(e?.message || 'Erro de conexão');
+      if (!silent) {
+        setContextError(e?.message || 'Erro de conexão');
+      }
     } finally {
-      setLoadingContext(false);
+      if (!silent) {
+        setLoadingContext(false);
+      }
     }
   }, [authHeaders]);
 
@@ -897,7 +926,7 @@ export default function HorusFechamentoEventosPage() {
         `Lote #${batch.id} removido com segurança do PDV Horus (${result.data.removed_count || 0} cupom(ns) estornado(s)).`
       );
       await loadBatches();
-      loadContext();
+      loadContext(true);
     } finally {
       setRemovingBatchId(null);
     }
@@ -929,7 +958,7 @@ export default function HorusFechamentoEventosPage() {
         `Cupom #${cp.coupon_seq} (COD_SERIE ${cp.horus_cod_serie || '—'}) removido com segurança do PDV Horus.`
       );
       await loadBatches();
-      loadContext();
+      loadContext(true);
     } finally {
       setRemovingCouponId(null);
     }
@@ -1100,7 +1129,11 @@ export default function HorusFechamentoEventosPage() {
         }
         // Só sobrescreve o mapeamento se nenhum template salvo estiver selecionado
         if (!selectedTemplateId) {
-          setColMapping((prev) => ({ ...prev, ...(data.suggested_mapping || {}) }));
+          setColMapping({
+            net_value_type: 'TOTAL',
+            gross_value_type: 'TOTAL',
+            ...(data.suggested_mapping || {}),
+          });
         }
         if (data.detected_payments?.length) {
           applyDetectedPayments(data.detected_payments, eventBaseDate);
@@ -1112,6 +1145,16 @@ export default function HorusFechamentoEventosPage() {
 
   const handleApplyTemplate = (tplIdStr: string) => {
     setSelectedTemplateId(tplIdStr);
+    if (!tplIdStr) {
+      if (inspectData?.suggested_mapping) {
+        setColMapping({
+          net_value_type: 'TOTAL',
+          gross_value_type: 'TOTAL',
+          ...inspectData.suggested_mapping,
+        });
+      }
+      return;
+    }
     const tpl = templates.find((t) => String(t.id) === tplIdStr);
     if (!tpl) return;
     if (tpl.mode === 'INDIVIDUAL_COUPONS') {
@@ -1120,53 +1163,88 @@ export default function HorusFechamentoEventosPage() {
       setSourceType('SPREADSHEET_CONSOLIDATED');
     }
     if (tpl.sheet_name) setSheetName(tpl.sheet_name);
-    if (tpl.payment_sheet_name) setPaymentSheetName(tpl.payment_sheet_name);
+    if (tpl.payment_sheet_name !== undefined && tpl.payment_sheet_name !== null) {
+      setPaymentSheetName(tpl.payment_sheet_name);
+    }
     if (tpl.header_row) setHeaderRow(tpl.header_row);
-    if (tpl.column_mapping) setColMapping((prev) => ({ ...prev, ...tpl.column_mapping }));
+    if (tpl.column_mapping) {
+      setColMapping({
+        net_value_type: 'TOTAL',
+        gross_value_type: 'TOTAL',
+        ...tpl.column_mapping,
+      });
+    }
     if (tpl.payment_mapping && Object.keys(tpl.payment_mapping).length > 0) {
       setPaymentMethodMap((prev) => ({ ...prev, ...tpl.payment_mapping }));
     }
-    if (tpl.default_pdve_code) setSelectedPdveCode(tpl.default_pdve_code);
+    if (tpl.default_pdve_code && pdvs.some((p) => p.cod_pdve === tpl.default_pdve_code)) {
+      setSelectedPdveCode(tpl.default_pdve_code);
+    }
     toast.success(`Modelo "${tpl.name}" aplicado!`);
   };
 
-  const handleSaveTemplate = async () => {
-    if (!newTemplateName.trim()) {
+  const handleSaveTemplate = async (overwriteSelectedId?: number | null) => {
+    const trimmedName = newTemplateName.trim();
+    if (!trimmedName) {
       toast.error('Informe um nome para salvar o modelo.');
       return;
     }
     setSavingTemplate(true);
     try {
-      const res = await fetch(`${API_URL}/horus-event-closing/templates`, {
-        method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: newTemplateName.trim(),
-          mode: sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL_COUPONS' : 'CONSOLIDATED',
-          sheet_name: sheetName || null,
-          payment_sheet_name: paymentSheetName || null,
-          header_row: headerRow,
-          column_mapping: colMapping,
-          payment_mapping: paymentMethodMap,
-          default_pdve_code: selectedPdveCode,
-          default_customer_code: selectedCustomer?.cod_cli || null,
-        }),
-      });
-      if (!res.ok) {
-        const b = await res.json().catch(() => ({}));
-        throw new Error(b?.detail || 'Erro ao salvar modelo.');
-      }
-      const created = await res.json();
-      toast.success(`Modelo "${created.name}" salvo para futuros fechamentos!`);
+      const isUpdate = Boolean(overwriteSelectedId);
+      const url = isUpdate
+        ? `${API_URL}/horus-event-closing/templates/${overwriteSelectedId}`
+        : `${API_URL}/horus-event-closing/templates`;
+      const result = await safeApiFetch<EventTemplate>(
+        url,
+        {
+          method: isUpdate ? 'PUT' : 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: trimmedName,
+            mode: sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL_COUPONS' : 'CONSOLIDATED',
+            sheet_name: sheetName || null,
+            payment_sheet_name: paymentSheetName || null,
+            header_row: headerRow,
+            column_mapping: colMapping,
+            payment_mapping: paymentMethodMap,
+            default_pdve_code: selectedPdveCode,
+            default_customer_code: selectedCustomer?.cod_cli || null,
+          }),
+        },
+        { stage: 'Etapa 1 — Salvar Modelo de Planilha', isWriteHorus: false, timeoutMs: 30000 }
+      );
+      if (!result.ok) return;
+      const savedTpl = result.data;
+      setTemplates((prev) => [savedTpl, ...prev.filter((t) => t.id !== savedTpl.id)]);
+      setSelectedTemplateId(String(savedTpl.id));
       setNewTemplateName('');
       setShowSaveTemplateBox(false);
-      await loadContext();
-      setSelectedTemplateId(String(created.id));
-    } catch (e: any) {
-      toast.error(e?.message || 'Erro ao salvar modelo');
+      toast.success(
+        isUpdate
+          ? `Modelo "${savedTpl.name}" atualizado com sucesso!`
+          : `Modelo "${savedTpl.name}" salvo para futuros fechamentos!`
+      );
     } finally {
       setSavingTemplate(false);
     }
+  };
+
+  const handleDeleteTemplate = async (tplId: number) => {
+    const tpl = templates.find((t) => t.id === tplId);
+    if (!tpl) return;
+    if (!window.confirm(`Excluir o modelo salvo "${tpl.name}"?`)) return;
+    const result = await safeApiFetch<any>(
+      `${API_URL}/horus-event-closing/templates/${tplId}`,
+      { method: 'DELETE', headers: authHeaders() },
+      { stage: 'Etapa 1 — Excluir Modelo de Planilha', isWriteHorus: false, timeoutMs: 30000 }
+    );
+    if (!result.ok) return;
+    setTemplates((prev) => prev.filter((t) => t.id !== tplId));
+    if (selectedTemplateId === String(tplId)) {
+      setSelectedTemplateId('');
+    }
+    toast.success(`Modelo "${tpl.name}" removido.`);
   };
 
   // ── Etapa 1 -> Etapa 2: Processar Origem e Cruzar no Horus ─────────────────
@@ -1305,6 +1383,11 @@ export default function HorusFechamentoEventosPage() {
         }
         setItemsDirty(false);
         setStep(2);
+        if (data.summary?.skipped_zero_rows > 0) {
+          toast.info(
+            `${data.summary.skipped_zero_rows} linha(s) sem venda (Qtd 0 / R$ 0,00) ignoradas automaticamente.`
+          );
+        }
         toast.success(`Levantamento validado: ${data.summary?.valid_rows || 0} OK, ${data.summary?.errors_count || 0} divergência(s).`);
       }
     );
@@ -1650,13 +1733,184 @@ export default function HorusFechamentoEventosPage() {
         setSelectedCouponSeqs(list.map((c) => c.coupon_seq));
         setCouponSendState({});
         setActiveBatchId(null);
+        setLastHorusSyncAt(null);
         setExpandedCouponSeq(list[0]?.coupon_seq || 1);
         setCommitResult(null);
         setStep(4);
+        // Sincroniza imediatamente com PostgreSQL + Horus (NF_SERIE) para travar qualquer cupom já enviado
+        await syncPlannedCouponsWithHorus(list, selectedPdv, true);
         toast.success(`${data.coupons_count} cupom(ns) planejado(s) com batimento exato!`);
       }
     );
   };
+
+  // ── Etapa 4: Sincronização AO VIVO com Horus (Anti-Duplicidade) + De/Para ──
+
+  const syncPlannedCouponsWithHorus = useCallback(
+    async (
+      couponsOverride?: PlannedCoupon[],
+      pdvOverride?: HorusPDVConfig | null,
+      silent = false
+    ) => {
+      const list = couponsOverride ?? plannedCoupons;
+      const pdv = pdvOverride !== undefined ? pdvOverride : selectedPdv;
+      if (!list || list.length === 0) return;
+
+      setSyncingCouponsStatus(true);
+      try {
+        const res = await safeApiFetch<any>(
+          `${API_URL}/horus-event-closing/sync-coupons-status`,
+          {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              cod_empresa: pdv?.cod_empresa || null,
+              cod_filial: pdv?.cod_filial || null,
+              pos_session_id: sourceType === 'CRONUZ_POS' && selectedSessionId ? Number(selectedSessionId) : null,
+              coupons: list.map((c) => ({
+                coupon_seq: c.coupon_seq,
+                source_pos_sale_id: c.source_pos_sale_id ?? null,
+                source_coupon_ref: c.source_coupon_ref ?? null,
+              })),
+            }),
+          },
+          {
+            stage: 'Etapa 4 — Sincronização de Cupons Já Enviados no Horus',
+            isWriteHorus: false,
+            timeoutMs: 60000,
+            silentToast: silent,
+          }
+        );
+        if (!res.ok) return;
+        const payload = res.data;
+        const map: Record<string, any> = payload.coupons_status || {};
+        const lockedSeqs = Object.keys(map).map((k) => Number(k));
+
+        if (lockedSeqs.length > 0) {
+          setCouponSendState((prev) => {
+            const next = { ...prev };
+            for (const [seqStr, info] of Object.entries(map)) {
+              const seqNum = Number(seqStr);
+              next[seqNum] = {
+                status: 'SENT',
+                horus_cod_serie: info.horus_cod_serie ?? prev[seqNum]?.horus_cod_serie ?? null,
+                horus_nf_serie_label: info.horus_nf_serie_label ?? prev[seqNum]?.horus_nf_serie_label ?? null,
+                nro_coo: info.nro_coo ?? null,
+                tpo_serie: info.tpo_serie ?? null,
+                source: info.source || 'HORUS_LIVE',
+              };
+            }
+            return next;
+          });
+          setSelectedCouponSeqs((prev) => prev.filter((s) => !lockedSeqs.includes(s)));
+        }
+        if (payload.active_batch_id) {
+          setActiveBatchId((prev) => prev ?? Number(payload.active_batch_id));
+        }
+        setLastHorusSyncAt(payload.synced_at || new Date().toISOString());
+
+        if (!silent) {
+          if (lockedSeqs.length > 0) {
+            toast.success(
+              `Sincronizado com Horus: ${lockedSeqs.length} cupom(ns) já possuem registro no Horus e foram travados contra reenvio.`
+            );
+          } else {
+            toast.success('Sincronizado com Horus: nenhum dos cupons pendentes consta ainda no Horus.');
+          }
+        } else if (lockedSeqs.length > 0) {
+          toast.info(
+            `Trava automática ativa: ${lockedSeqs.length} cupom(ns) já constam no Horus e foram bloqueados contra duplicidade.`
+          );
+        }
+      } finally {
+        setSyncingCouponsStatus(false);
+      }
+    },
+    [plannedCoupons, selectedPdv, sourceType, selectedSessionId, authHeaders, safeApiFetch]
+  );
+
+  // Sincroniza automaticamente ao retomar um rascunho na Etapa 4 (ao abrir/recarregar a tela)
+  useEffect(() => {
+    if (step === 4 && plannedCoupons.length > 0 && !lastHorusSyncAt && !syncingCouponsStatus) {
+      syncPlannedCouponsWithHorus(plannedCoupons, selectedPdv, true);
+    }
+  }, [step, plannedCoupons, lastHorusSyncAt, syncingCouponsStatus, selectedPdv, syncPlannedCouponsWithHorus]);
+
+  const handleSavePaymentMappingDefault = async () => {
+    setSavingPaymentMapping(true);
+    try {
+      const res = await safeApiFetch<any>(
+        `${API_URL}/horus-event-closing/payment-mapping`,
+        {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            payment_mapping: paymentMethodMap,
+            credit_first_due_days: creditFirstDueDays,
+            credit_interval_days: creditIntervalDays,
+          }),
+        },
+        { stage: 'Configuração — Salvar De/Para de Formas de Pagamento', isWriteHorus: false, timeoutMs: 30000 }
+      );
+      if (res.ok) {
+        toast.success('De/Para de formas de pagamento salvo como padrão para próximos fechamentos!');
+      }
+    } finally {
+      setSavingPaymentMapping(false);
+    }
+  };
+
+  const handleChangePaymentDePara = (canonical: string, newCodForma: number) => {
+    const prevCodForma = paymentMethodMap[canonical];
+    const newMethod = paymentMethods.find((m) => m.cod_forma === newCodForma);
+    const newNomForma = newMethod?.nom_forma || `Forma ${newCodForma}`;
+
+    setPaymentMethodMap((prev) => ({ ...prev, [canonical]: newCodForma }));
+
+    // Atualiza imediatamente todos os cupons PENDENTES (nunca mexe nos já enviados!)
+    let updatedCoupons = 0;
+    setPlannedCoupons((prev) =>
+      prev.map((c) => {
+        const st = couponSendState[c.coupon_seq]?.status;
+        if (st === 'SENT' || st === 'SKIPPED_DUPLICATE') return c;
+        let touched = false;
+        const nextPays = c.payments.map((p) => {
+          const pCanon = (p.canonical || '').toUpperCase();
+          const matchByCanon = pCanon === canonical;
+          const matchLegacy = !pCanon && prevCodForma !== undefined && p.cod_forma === prevCodForma;
+          if (matchByCanon || matchLegacy) {
+            touched = true;
+            return { ...p, cod_forma: newCodForma, nom_forma: newNomForma, canonical: pCanon || canonical };
+          }
+          return p;
+        });
+        if (!touched) return c;
+        updatedCoupons += 1;
+        return { ...c, payments: nextPays };
+      })
+    );
+
+    if (step === 4 && updatedCoupons > 0) {
+      toast.success(`${canonical} → ${newCodForma} (${newNomForma}) aplicado em ${updatedCoupons} cupom(ns) pendente(s).`);
+    }
+  };
+
+  // Lista das formas canônicas relevantes na tela (sempre exibe PIX, CREDITO, DEBITO, DINHEIRO + extras presentes)
+  const activeCanonicalPaymentKeys = useMemo(() => {
+    const base = ['PIX', 'CREDITO', 'DEBITO', 'DINHEIRO'];
+    const extras = new Set<string>();
+    for (const c of plannedCoupons) {
+      for (const p of c.payments || []) {
+        const k = (p.canonical || '').toUpperCase();
+        if (k && !base.includes(k)) extras.add(k);
+      }
+    }
+    for (const ov of posPaymentsOverview) {
+      const k = (ov.canonical || '').toUpperCase();
+      if (k && !base.includes(k)) extras.add(k);
+    }
+    return [...base, ...Array.from(extras)];
+  }, [plannedCoupons, posPaymentsOverview]);
 
   // ── Etapa 4: Ajuste Manual de Pagamentos por Cupom & Envio ao Horus ────────
 
@@ -1866,7 +2120,7 @@ export default function HorusFechamentoEventosPage() {
           toast.success(
             `Cupom #${coupon.coupon_seq} enviado para homologação! COD_SERIE ${resItem.horus_cod_serie} (travado contra duplicidade).`
           );
-          loadContext();
+          loadContext(true);
         } else if (resItem.status === 'SKIPPED_DUPLICATE') {
           toast.warning(resItem.error_message || 'Este cupom já havia sido enviado anteriormente.');
         } else {
@@ -2015,7 +2269,7 @@ export default function HorusFechamentoEventosPage() {
       }
 
       if (okCount > 0) {
-        loadContext();
+        loadContext(true);
       }
       // Se todos os cupons do fechamento PDV B2B já foram concluídos, limpa o rascunho automático
       if (sourceType === 'CRONUZ_POS' && errCount === 0 && !cancelQueueRef.current) {
@@ -2071,6 +2325,105 @@ export default function HorusFechamentoEventosPage() {
 
     setCommitting(true);
     try {
+      // Para lotes grandes (> 3 cupons), envia em blocos sequenciais de 3 cupons no mesmo batch_id
+      // para nunca estourar timeout de proxy (504) e exibir progresso real por cupom!
+      if (!onlyFirstAsTest && targetCoupons.length > 3) {
+        const CHUNK_SIZE = 3;
+        cancelQueueRef.current = false;
+        let currentBatchId: number | null = null;
+        let okCount = 0;
+        let errCount = 0;
+        const allResults: any[] = [];
+
+        setQueueProgress({
+          active: true,
+          current: 0,
+          total: targetCoupons.length,
+          sentOk: 0,
+          skippedDup: 0,
+          errors: 0,
+          currentLabel: `Iniciando gravação de ${targetCoupons.length} cupons no PDV do Horus...`,
+        });
+
+        try {
+          for (let i = 0; i < targetCoupons.length; i += CHUNK_SIZE) {
+            if (cancelQueueRef.current) {
+              toast.info(`Gravação pausada após ${i} de ${targetCoupons.length} cupom(ns).`);
+              break;
+            }
+            const chunk = targetCoupons.slice(i, i + CHUNK_SIZE);
+            const isLastChunk = i + CHUNK_SIZE >= targetCoupons.length;
+            const rangeEnd = Math.min(i + chunk.length, targetCoupons.length);
+            setQueueProgress({
+              active: true,
+              current: i,
+              total: targetCoupons.length,
+              sentOk: okCount,
+              skippedDup: 0,
+              errors: errCount,
+              currentLabel: `Gravando cupons ${i + 1}–${rangeEnd} de ${targetCoupons.length} no Horus (NF_SERIE / Itens / Parcelas)...`,
+            });
+
+            const data = await _postSingleOrBatchCommit(chunk, {
+              isTestCoupon: false,
+              existingBatchId: currentBatchId,
+              skipAlreadySent: true,
+              includeConsolidatedSaleIds: sourceType === 'CRONUZ_POS' && isLastChunk,
+            });
+            if (data.batch_id) currentBatchId = data.batch_id;
+            okCount += Number(data.sent_ok || 0);
+            errCount += Number(data.sent_err || 0);
+            if (Array.isArray(data.coupons)) {
+              allResults.push(...data.coupons);
+              setCouponSendState((prev) => {
+                const next = { ...prev };
+                for (const cp of data.coupons) {
+                  next[cp.coupon_seq] = {
+                    status: cp.status,
+                    horus_cod_serie: cp.horus_cod_serie,
+                    horus_nf_serie_label: cp.horus_nf_serie_label,
+                    error_message: cp.error_message,
+                  };
+                }
+                return next;
+              });
+            }
+            setCommitResult({
+              batch_id: currentBatchId,
+              status: errCount > 0 ? 'PARTIAL_ERROR' : 'SENT',
+              sent_ok: okCount,
+              sent_err: errCount,
+              coupons: [...allResults],
+            });
+            setQueueProgress({
+              active: true,
+              current: rangeEnd,
+              total: targetCoupons.length,
+              sentOk: okCount,
+              skippedDup: 0,
+              errors: errCount,
+              currentLabel: `Gravado(s) ${rangeEnd} de ${targetCoupons.length} cupom(ns)...`,
+            });
+          }
+
+          if (errCount === 0 && !cancelQueueRef.current) {
+            toast.success(`${okCount} cupom(ns) pré-salvo(s) no PDV do Horus com sucesso!`);
+            if (sourceType === 'CRONUZ_POS') {
+              clearPosDraft();
+            }
+            loadContext(true);
+          } else if (okCount > 0) {
+            toast.warning(`${okCount} enviado(s), ${errCount} com erro. Verifique os detalhes.`);
+            loadContext(true);
+          }
+        } finally {
+          setTimeout(() => {
+            setQueueProgress((prev) => ({ ...prev, active: false }));
+          }, 900);
+        }
+        return;
+      }
+
       await runWithProgress(
         [
           { pct: 20, label: 'Etapa 1/4: Reservando códigos sequenciais (COD_SERIE) no Horus...' },
@@ -2091,7 +2444,7 @@ export default function HorusFechamentoEventosPage() {
             if (sourceType === 'CRONUZ_POS' && !onlyFirstAsTest) {
               clearPosDraft();
             }
-            loadContext();
+            loadContext(true);
           } else {
             toast.warning(`${data.sent_ok} enviado(s), ${data.sent_err} com erro. Verifique os detalhes.`);
           }
@@ -2258,7 +2611,7 @@ export default function HorusFechamentoEventosPage() {
           <p className="text-sm text-rose-700/90 dark:text-rose-300/90">{contextError}</p>
           <button
             type="button"
-            onClick={loadContext}
+            onClick={() => loadContext()}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors cursor-pointer"
           >
             <RefreshCw className="w-4 h-4" />
@@ -2885,18 +3238,30 @@ export default function HorusFechamentoEventosPage() {
                         <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
                           Modelo de Mapeamento Salvo (Opcional)
                         </label>
-                        <select
-                          value={selectedTemplateId}
-                          onChange={(e) => handleApplyTemplate(e.target.value)}
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
-                        >
-                          <option value="">Detecção automática (novo modelo)</option>
-                          {templates.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.name} ({t.mode === 'INDIVIDUAL_COUPONS' ? 'Cupons Individuais' : 'Consolidado'})
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={selectedTemplateId}
+                            onChange={(e) => handleApplyTemplate(e.target.value)}
+                            className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px]"
+                          >
+                            <option value="">Detecção automática (novo modelo)</option>
+                            {templates.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name} ({t.mode === 'INDIVIDUAL_COUPONS' ? 'Cupons Individuais' : 'Consolidado'})
+                              </option>
+                            ))}
+                          </select>
+                          {selectedTemplateId && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTemplate(Number(selectedTemplateId))}
+                              title="Excluir modelo selecionado"
+                              className="p-2.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 hover:bg-rose-100 cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div>
@@ -2929,11 +3294,20 @@ export default function HorusFechamentoEventosPage() {
                           </h3>
                           <button
                             type="button"
-                            onClick={() => setShowSaveTemplateBox((v) => !v)}
+                            onClick={() => {
+                              setShowSaveTemplateBox((v) => {
+                                const next = !v;
+                                if (next && selectedTemplateId && !newTemplateName.trim()) {
+                                  const existing = templates.find((t) => String(t.id) === selectedTemplateId);
+                                  if (existing) setNewTemplateName(existing.name);
+                                }
+                                return next;
+                              });
+                            }}
                             className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
                           >
                             <Save className="w-4 h-4" />
-                            Salvar como modelo padrão
+                            {selectedTemplateId ? 'Atualizar ou salvar novo modelo' : 'Salvar como modelo padrão'}
                           </button>
                         </div>
 
@@ -2943,16 +3317,26 @@ export default function HorusFechamentoEventosPage() {
                               type="text"
                               value={newTemplateName}
                               onChange={(e) => setNewTemplateName(e.target.value)}
-                              placeholder="Nome do modelo (ex: Feira POA - Terceirizado)"
+                              placeholder="Nome do modelo (ex: Contrato USP / Feira POA)"
                               className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-[13px] bg-white dark:bg-slate-950"
                             />
+                            {selectedTemplateId && (
+                              <button
+                                type="button"
+                                disabled={savingTemplate}
+                                onClick={() => handleSaveTemplate(Number(selectedTemplateId))}
+                                className="px-4 py-2 rounded-lg border border-emerald-600 text-emerald-700 dark:text-emerald-300 text-[13px] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 cursor-pointer"
+                              >
+                                {savingTemplate ? 'Salvando...' : 'Atualizar Selecionado'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={savingTemplate}
-                              onClick={handleSaveTemplate}
+                              onClick={() => handleSaveTemplate(null)}
                               className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-[13px] font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                             >
-                              {savingTemplate ? 'Salvando...' : 'Salvar Modelo'}
+                              {savingTemplate ? 'Salvando...' : 'Salvar Novo Modelo'}
                             </button>
                           </div>
                         )}
@@ -3852,19 +4236,26 @@ export default function HorusFechamentoEventosPage() {
                               À vista (Dinheiro/PIX/Débito) usa sempre a data real da venda. Crédito parcelado calcula +{creditFirstDueDays}/+{creditFirstDueDays + creditIntervalDays}d a partir da data da venda.
                             </p>
                           </div>
+                          <button
+                            type="button"
+                            disabled={savingPaymentMapping}
+                            onClick={handleSavePaymentMappingDefault}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-400 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-50 disabled:opacity-50 self-start cursor-pointer"
+                          >
+                            {savingPaymentMapping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                            Salvar De/Para padrão
+                          </button>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                          {['CREDITO', 'DEBITO', 'DINHEIRO', 'PIX'].map((canon) => (
+                          {activeCanonicalPaymentKeys.map((canon) => (
                             <div key={canon}>
                               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                                 {canon} → Forma no Horus
                               </label>
                               <select
                                 value={paymentMethodMap[canon] || ''}
-                                onChange={(e) =>
-                                  setPaymentMethodMap((prev) => ({ ...prev, [canon]: Number(e.target.value) }))
-                                }
+                                onChange={(e) => handleChangePaymentDePara(canon, Number(e.target.value))}
                                 className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
                               >
                                 {pdvPaymentMethods.map((m) => (
@@ -4196,17 +4587,88 @@ export default function HorusFechamentoEventosPage() {
                   </div>
                 )}
 
-                {/* Orientação de Homologação e Proteção Anti-Duplicidade (Modo Individual PDV B2B) */}
-                {isIndividualPosMode && (
-                  <div className="rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                {/* Orientação de Homologação + Sincronização ao Vivo com Horus (Anti-Duplicidade) */}
+                <div className="rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
                     <p className="text-[13px] text-indigo-950 dark:text-indigo-200 leading-snug">
-                      <strong>Homologação Segura (Cupom Individual):</strong> Envie primeiro <strong>1 cupom para homologar</strong> e confira no PDV do Horus. Na sequência, clique em <strong>Enviar Selecionados</strong> — cupons já enviados ficam travados automaticamente e <strong>nunca são duplicados</strong>.
+                      {isIndividualPosMode ? (
+                        <>
+                          <strong>Homologação Segura (Cupom Individual):</strong> Envie primeiro <strong>1 cupom para homologar</strong> e confira no PDV do Horus. Cupons que já possuem número no Horus são detectados e <strong>travados automaticamente contra reenvio</strong>.
+                        </>
+                      ) : (
+                        <>
+                          <strong>Trava Anti-Duplicidade Horus:</strong> Cupons que já possuam número (<code>COD_SERIE</code>) gravado no Horus são bloqueados automaticamente contra reenvio.
+                        </>
+                      )}
                     </p>
-                    <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-indigo-800 dark:text-indigo-300 whitespace-nowrap self-start sm:self-auto">
-                      Enviados: {sentCouponsCount} / {plannedCoupons.length}
-                    </span>
+                    {lastHorusSyncAt && (
+                      <p className="text-xs text-indigo-800/80 dark:text-indigo-300/80">
+                        Sincronizado ao vivo com Horus e Cronuz às {fmtTimeBR(lastHorusSyncAt)}.
+                      </p>
+                    )}
                   </div>
-                )}
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    <span className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-indigo-800 dark:text-indigo-300 whitespace-nowrap">
+                      Enviados / Travados: {sentCouponsCount} / {plannedCoupons.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={syncingCouponsStatus || committing}
+                      onClick={() => syncPlannedCouponsWithHorus(plannedCoupons, selectedPdv, false)}
+                      title="Consultar ao vivo no Horus (NF_SERIE) e travar qualquer cupom que já possua número gerado"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100/70 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingCouponsStatus ? 'animate-spin' : ''}`} />
+                      {syncingCouponsStatus ? 'Sincronizando...' : 'Sincronizar Horus'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* De/Para de Formas de Pagamento (Cronuz -> Horus) direto na Etapa 4 */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <CreditCard className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                        De/Para de Formas de Pagamento (Cronuz → Horus)
+                      </h3>
+                      <span className="text-xs text-slate-500">
+                        Altera instantaneamente todos os cupons pendentes (não afeta cupons já enviados)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingPaymentMapping}
+                      onClick={handleSavePaymentMappingDefault}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-400 bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-50 disabled:opacity-50 self-start sm:self-auto shrink-0 cursor-pointer"
+                    >
+                      {savingPaymentMapping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                      Salvar De/Para padrão
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {activeCanonicalPaymentKeys.map((canon) => (
+                      <div key={canon}>
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                          {canon} (Cronuz) → Horus
+                        </label>
+                        <select
+                          value={paymentMethodMap[canon] || ''}
+                          disabled={committing || pendingCoupons.length === 0}
+                          onChange={(e) => handleChangePaymentDePara(canon, Number(e.target.value))}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] disabled:opacity-60"
+                        >
+                          {pdvPaymentMethods.map((m) => (
+                            <option key={m.cod_forma} value={m.cod_forma}>
+                              {m.cod_forma} — {m.nom_forma}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
                   <div>
@@ -4346,9 +4808,14 @@ export default function HorusFechamentoEventosPage() {
                               {fmtBRL(c.total_net)}
                             </span>
                             {alreadySent ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                Enviado {sendInfo?.horus_cod_serie ? `• COD_SERIE ${sendInfo.horus_cod_serie}` : ''}
+                              <span
+                                title="Este cupom já possui registro no Horus e está bloqueado contra reenvio."
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                              >
+                                <Lock className="w-3.5 h-3.5" />
+                                Já no Horus
+                                {sendInfo?.horus_cod_serie ? ` • COD_SERIE ${sendInfo.horus_cod_serie}` : ''}
+                                {sendInfo?.nro_coo ? ` • NFC-e ${sendInfo.nro_coo}` : ''}
                               </span>
                             ) : sendInfo?.status === 'FAILED' ? (
                               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-700" title={sendInfo.error_message || ''}>
