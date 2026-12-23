@@ -226,6 +226,18 @@ interface PlannedCoupon {
   payments_total: number;
 }
 
+interface StageErrorInfo {
+  stage: string;
+  severity: 'error' | 'warning';
+  title: string;
+  summary: string;
+  causes: string[];
+  action: string;
+  safetyNote: string;
+  isWriteHorus?: boolean;
+  technical?: string;
+}
+
 // ── Formatters ───────────────────────────────────────────────────────────────
 
 function fmtBRL(val: number | undefined | null): string {
@@ -238,6 +250,27 @@ function fmtDateBR(iso?: string | null): string {
   const parts = clean.split('-');
   if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
   return iso;
+}
+
+function fmtTimeBR(iso?: string | null): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function getPosClosingDraftKey(): string {
+  try {
+    const u = getUser();
+    const cid = u?.company_id || 'default';
+    return `cronuz_evt_closing_pos_draft_v1_${cid}`;
+  } catch {
+    return 'cronuz_evt_closing_pos_draft_v1_default';
+  }
 }
 
 function todayISO(): string {
@@ -261,10 +294,20 @@ export default function HorusFechamentoEventosPage() {
   const [templates, setTemplates] = useState<EventTemplate[]>([]);
   const [posSessions, setPosSessions] = useState<POSSessionSummary[]>([]);
 
-  // Barra de carregamento por etapa
+  // Barra de carregamento por etapa + Diagnóstico persistente de erros
   const [progressActive, setProgressActive] = useState(false);
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
+  const [stageError, setStageError] = useState<StageErrorInfo | null>(null);
+  const uploadedFileSnapshotRef = useRef<{ blob: Blob; name: string } | null>(null);
+  // Persistência automática de progresso exclusiva para fechamentos originados no PDV B2B Cronuz
+  const draftHydratedRef = useRef(false);
+  const [posDraftSavedAt, setPosDraftSavedAt] = useState<string | null>(null);
+  const [posDraftRestoredBanner, setPosDraftRestoredBanner] = useState<{
+    savedAt: string;
+    step: number;
+    title: string;
+  } | null>(null);
 
   // Etapa 1: Origem
   const [sourceType, setSourceType] = useState<'CRONUZ_POS' | 'SPREADSHEET_CONSOLIDATED' | 'SPREADSHEET_INDIVIDUAL'>('SPREADSHEET_CONSOLIDATED');
@@ -413,7 +456,7 @@ export default function HorusFechamentoEventosPage() {
     return enabled.length > 0 ? enabled : paymentMethods;
   }, [paymentMethods]);
 
-  const runWithProgress = async <T,>(steps: { pct: number; label: string }[], fn: () => Promise<T>): Promise<T> => {
+  const runWithProgress = async <T,>(steps: { pct: number; label: string }[], fn: () => Promise<T>): Promise<T | undefined> => {
     setProgressActive(true);
     setProgressPercent(steps[0]?.pct ?? 15);
     setProgressLabel(steps[0]?.label ?? 'Processando...');
@@ -430,6 +473,21 @@ export default function HorusFechamentoEventosPage() {
       setProgressPercent(100);
       setProgressLabel('Concluído!');
       return res;
+    } catch (err: any) {
+      // Rede de segurança final caso algum erro inesperado escape do callback
+      const msg = err?.message || 'Erro inesperado durante o processamento.';
+      setStageError({
+        stage: steps[0]?.label || 'Processamento',
+        severity: 'error',
+        title: 'Falha inesperada durante a operação',
+        summary: msg,
+        causes: ['Ocorreu uma falha não tratada durante a comunicação ou leitura dos dados.'],
+        action: 'Verifique os detalhes abaixo e tente novamente. Se persistir, acione o suporte com a mensagem técnica.',
+        safetyNote: 'Consulte o status da etapa atual antes de repetir o envio.',
+        technical: msg,
+      });
+      toast.error(msg);
+      return undefined;
     } finally {
       clearInterval(timer);
       setTimeout(() => {
@@ -439,6 +497,219 @@ export default function HorusFechamentoEventosPage() {
       }, 450);
     }
   };
+
+  /**
+   * Wrapper 100% seguro para TODAS as chamadas da tela de Fechamento de Eventos:
+   *  - Controla timeout via AbortController (evita travamentos infinitos)
+   *  - Traduz erros de rede / 504 Gateway Timeout / CORS / arquivo Excel modificado / 401 / 409 / 413 / 502
+   *  - Exibe diagnóstico estruturado com causa provável, ação recomendada e garantia de segurança no Horus
+   */
+  const safeApiFetch = useCallback(
+    async <T = any,>(
+      url: string,
+      options: RequestInit,
+      meta: {
+        stage: string;
+        isUpload?: boolean;
+        isWriteHorus?: boolean;
+        timeoutMs?: number;
+        silentToast?: boolean;
+      }
+    ): Promise<{ ok: true; data: T } | { ok: false; error: StageErrorInfo }> => {
+      const timeoutMs = meta.timeoutMs ?? 120000;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const safetyNote = meta.isWriteHorus
+        ? 'ATENÇÃO DE SEGURANÇA: Antes de enviar novamente, abra a aba "Histórico & Status Horus" e clique em "Atualizar Status" para confirmar se algum cupom chegou a ser gravado no Horus e evitar duplicidade.'
+        : 'Operação 100% segura: nenhum cupom ou dado financeiro foi gravado no Horus.';
+
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        if (res.ok) {
+          const data = (await res.json()) as T;
+          setStageError(null);
+          return { ok: true, data };
+        }
+
+        let serverDetail = '';
+        try {
+          const text = await res.text();
+          try {
+            const parsed = JSON.parse(text);
+            serverDetail = typeof parsed?.detail === 'string' ? parsed.detail : JSON.stringify(parsed?.detail || parsed);
+          } catch {
+            serverDetail = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+          }
+        } catch {
+          serverDetail = '';
+        }
+
+        let errInfo: StageErrorInfo;
+        if (res.status === 401 || res.status === 403) {
+          errInfo = {
+            stage: meta.stage,
+            severity: 'error',
+            title: 'Sessão expirada ou acesso sem permissão',
+            summary: serverDetail || 'Sua sessão de acesso expirou ou o usuário não possui permissão para esta rotina.',
+            causes: [
+              'Tempo de sessão expirado no navegador.',
+              'Módulo Horus Direct — Fechamento de Eventos não habilitado para este usuário/empresa.',
+            ],
+            action: 'Atualize a página ou faça login novamente e repita a operação.',
+            safetyNote,
+            isWriteHorus: meta.isWriteHorus,
+            technical: `HTTP ${res.status} — ${url}`,
+          };
+        } else if (res.status === 413) {
+          errInfo = {
+            stage: meta.stage,
+            severity: 'error',
+            title: 'Planilha acima do limite máximo permitido (10 MB)',
+            summary: serverDetail || 'O arquivo enviado ultrapassa o teto de 10 MB de proteção do servidor.',
+            causes: ['Planilha com muitas abas, imagens embutidas ou excesso de formatação em linhas vazias.'],
+            action: 'Salve uma cópia limpa contendo apenas a aba de itens e a aba de pagamentos (ou exporte em .CSV) e envie novamente.',
+            safetyNote,
+            isWriteHorus: meta.isWriteHorus,
+            technical: `HTTP 413 — ${url}`,
+          };
+        } else if (res.status === 409) {
+          errInfo = {
+            stage: meta.stage,
+            severity: 'warning',
+            title: 'Trava de segurança ativada (conflito ou duplicidade)',
+            summary: serverDetail || 'O sistema bloqueou a operação para proteger a integridade fiscal e evitar duplicidades.',
+            causes: [
+              'Venda(s) do PDV B2B já foram enviadas em outro lote anterior.',
+              'Ou o cupom no Horus já possui NFC-e/COO emitida e não pode mais ser removido.',
+            ],
+            action: 'Confira o detalhe acima e valide o histórico na aba "Histórico & Status Horus".',
+            safetyNote,
+            isWriteHorus: meta.isWriteHorus,
+            technical: `HTTP 409 — ${url}`,
+          };
+        } else if (res.status === 504 || res.status === 502 || res.status === 503) {
+          errInfo = {
+            stage: meta.stage,
+            severity: 'warning',
+            title:
+              res.status === 504
+                ? 'Tempo limite excedido na comunicação com o servidor / Horus (HTTP 504)'
+                : `Serviço temporariamente indisponível (HTTP ${res.status})`,
+            summary:
+              serverDetail ||
+              'A consulta ao servidor SQL do Horus levou mais tempo do que o limite de resposta do proxy ou houve instabilidade momentânea.',
+            causes: [
+              'Planilha com grande volume de linhas/ISBNs exigindo cruzamento extenso no Horus.',
+              'Lentidão momentânea ou manutenção no servidor SQL Server do Horus.',
+              'Reinício breve da API em produção.',
+            ],
+            action: meta.isWriteHorus
+              ? 'Abra a aba "Histórico & Status Horus" e clique em "Atualizar Status" antes de qualquer nova tentativa.'
+              : 'Aguarde 5 a 10 segundos e clique novamente no botão da etapa. Se a planilha tiver milhares de linhas, verifique se há abas ou linhas vazias desnecessárias.',
+            safetyNote,
+            isWriteHorus: meta.isWriteHorus,
+            technical: `HTTP ${res.status} — ${url}${serverDetail ? ` | ${serverDetail}` : ''}`,
+          };
+        } else if (res.status === 400 || res.status === 422) {
+          errInfo = {
+            stage: meta.stage,
+            severity: 'error',
+            title: 'Dados inválidos ou incompletos nesta etapa',
+            summary: serverDetail || 'Revise os campos obrigatórios ou o formato dos dados informados.',
+            causes: [
+              'Coluna obrigatória (ISBN, Quantidade ou Valor Líquido) não encontrada ou vazia na aba selecionada.',
+              'Planilha corrompida, protegida por senha ou valores financeiros sem batimento exato.',
+            ],
+            action: 'Corrija o ponto indicado acima e clique novamente para validar.',
+            safetyNote,
+            isWriteHorus: meta.isWriteHorus,
+            technical: `HTTP ${res.status} — ${url}`,
+          };
+        } else {
+          errInfo = {
+            stage: meta.stage,
+            severity: 'error',
+            title: `Erro no processamento (HTTP ${res.status})`,
+            summary: serverDetail || 'O servidor retornou um erro inesperado ao processar esta etapa.',
+            causes: ['Falha interna momentânea na API ou na conexão com o banco do Horus.'],
+            action: meta.isWriteHorus
+              ? 'Consulte a aba "Histórico & Status Horus" antes de tentar novamente.'
+              : 'Aguarde alguns segundos e tente novamente. Se o erro se repetir, envie o detalhe técnico abaixo ao suporte.',
+            safetyNote,
+            isWriteHorus: meta.isWriteHorus,
+            technical: `HTTP ${res.status} — ${url}${serverDetail ? ` | ${serverDetail}` : ''}`,
+          };
+        }
+
+        setStageError(errInfo);
+        if (!meta.silentToast) toast.error(errInfo.title);
+        return { ok: false, error: errInfo };
+      } catch (err: any) {
+        const isAbort = err?.name === 'AbortError';
+        const errInfo: StageErrorInfo = isAbort
+          ? {
+              stage: meta.stage,
+              severity: 'warning',
+              title: 'Tempo limite de espera atingido pelo navegador',
+              summary: `A etapa "${meta.stage}" excedeu ${Math.round(timeoutMs / 1000)} segundos sem resposta final do servidor.`,
+              causes: [
+                'O servidor do Horus está respondendo com lentidão momentânea.',
+                'Volume muito alto de itens sendo validados ou gravados de uma só vez.',
+              ],
+              action: meta.isWriteHorus
+                ? 'NÃO clique em enviar novamente ainda. Abra "Histórico & Status Horus" e clique em "Atualizar Status" para conferir o que foi gravado.'
+                : 'Aguarde alguns segundos e tente novamente.',
+              safetyNote,
+              isWriteHorus: meta.isWriteHorus,
+              technical: `AbortError (timeout ${Math.round(timeoutMs / 1000)}s) — ${url}`,
+            }
+          : {
+              stage: meta.stage,
+              severity: 'warning',
+              title: 'Falha de comunicação ou tempo limite excedido (Erro de Rede)',
+              summary: meta.isUpload
+                ? 'O navegador não conseguiu concluir o envio/processamento da planilha junto ao servidor.'
+                : 'Não foi possível concluir a comunicação com a API do Cronuz/Horus.',
+              causes: meta.isUpload
+                ? [
+                    'O cruzamento de muitos ISBNs no Horus ultrapassou o tempo limite do servidor (HTTP 504 sem cabeçalho CORS aparece no navegador como "Failed to fetch").',
+                    'A planilha foi editada ou salva no Excel após ter sido selecionada — o navegador bloqueia o reenvio do arquivo alterado.',
+                    'Oscilação momentânea da internet, firewall local ou reinício do servidor.',
+                  ]
+                : [
+                    'Tempo limite do servidor/proxy (HTTP 504) durante consulta longa ao Horus.',
+                    'Oscilação momentânea na conexão de internet ou VPN/firewall.',
+                    'Reinício breve da API em produção.',
+                  ],
+              action: meta.isWriteHorus
+                ? 'Antes de tentar novamente, abra a aba "Histórico & Status Horus" e clique em "Atualizar Status" para garantir que nenhum cupom seja duplicado.'
+                : meta.isUpload
+                ? 'Aguarde alguns segundos e clique em "Carregar e Validar no Horus" novamente. Se você salvou a planilha no Excel recentemente, clique para selecionar o arquivo novamente.'
+                : 'Verifique sua conexão de internet, aguarde alguns segundos e tente novamente.',
+              safetyNote,
+              isWriteHorus: meta.isWriteHorus,
+              technical: `${err?.name || 'NetworkError'}: ${err?.message || 'Failed to fetch'} — ${url}`,
+            };
+
+        setStageError(errInfo);
+        if (!meta.silentToast) toast.error(errInfo.title);
+        return { ok: false, error: errInfo };
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    },
+    []
+  );
+
+  const clearPosDraft = useCallback(() => {
+    try {
+      localStorage.removeItem(getPosClosingDraftKey());
+    } catch {
+      // silencioso
+    }
+    setPosDraftSavedAt(null);
+    setPosDraftRestoredBanner(null);
+  }, []);
 
   // ── Carrega contexto inicial ───────────────────────────────────────────────
 
@@ -460,16 +731,6 @@ export default function HorusFechamentoEventosPage() {
       setTemplates(data.templates || []);
       setPosSessions(data.pos_sessions || []);
 
-      // Pré-seleciona o primeiro PDV pronto
-      const firstReady = (data.pdvs || []).find((p: HorusPDVConfig) => p.ready) || (data.pdvs || [])[0];
-      if (firstReady) {
-        setSelectedPdveCode(firstReady.cod_pdve);
-        setSelectedCustomer({
-          cod_cli: firstReady.default_cod_cli || 1,
-          nom_cli: firstReady.default_nom_cli || 'CONSUMIDORES DIVERSOS',
-        });
-      }
-
       // Auto-mapeia formas canônicas (CREDITO, DEBITO, DINHEIRO, PIX)
       const methods: HorusPaymentMethod[] = data.payment_methods || [];
       const autoMap: Record<string, number> = {};
@@ -482,7 +743,109 @@ export default function HorusFechamentoEventosPage() {
       if (!autoMap.OUTROS && methods.length > 0) {
         autoMap.OUTROS = (methods.find((m) => m.habilita_pdv) || methods[0]).cod_forma;
       }
-      setPaymentMethodMap(autoMap);
+
+      const firstReady = (data.pdvs || []).find((p: HorusPDVConfig) => p.ready) || (data.pdvs || [])[0];
+
+      // Na carga inicial, tenta retomar automaticamente o fechamento em andamento do PDV B2B (se houver)
+      if (!draftHydratedRef.current) {
+        draftHydratedRef.current = true;
+        let restored = false;
+        try {
+          const rawDraft = localStorage.getItem(getPosClosingDraftKey());
+          if (rawDraft) {
+            const d = JSON.parse(rawDraft);
+            const sessionExists =
+              d?.sourceType === 'CRONUZ_POS' &&
+              d?.selectedSessionId &&
+              (data.pos_sessions || []).some((s: POSSessionSummary) => String(s.id) === String(d.selectedSessionId));
+            if (sessionExists) {
+              setSourceType('CRONUZ_POS');
+              setStep(([1, 2, 3, 4].includes(d.step) ? d.step : 1) as 1 | 2 | 3 | 4);
+              if (typeof d.eventTitle === 'string') setEventTitle(d.eventTitle);
+              if (typeof d.eventBaseDate === 'string') setEventBaseDate(d.eventBaseDate);
+              setSelectedSessionId(String(d.selectedSessionId));
+              setPosDateFrom(typeof d.posDateFrom === 'string' ? d.posDateFrom : '');
+              setPosDateTo(typeof d.posDateTo === 'string' ? d.posDateTo : '');
+              setIncludeAlreadySent(Boolean(d.includeAlreadySent));
+              if (d.posClosingMode === 'INDIVIDUAL' || d.posClosingMode === 'AUTO_CAP') {
+                setPosClosingMode(d.posClosingMode);
+              }
+              if (Array.isArray(d.items)) setItems(d.items);
+              setItemsDirty(Boolean(d.itemsDirty));
+              if (typeof d.effectiveFinancialTarget === 'number') setEffectiveFinancialTarget(d.effectiveFinancialTarget);
+              if (d.adjustmentStrategy === 'SMART_RANDOM' || d.adjustmentStrategy === 'SMART_PROPORTIONAL') {
+                setAdjustmentStrategy(d.adjustmentStrategy);
+              }
+              if (d.appliedAdjustmentMeta) setAppliedAdjustmentMeta(d.appliedAdjustmentMeta);
+              if (Array.isArray(d.individualSales)) setIndividualSales(d.individualSales);
+              if (Array.isArray(d.loadedPosSaleIds)) setLoadedPosSaleIds(d.loadedPosSaleIds);
+              if (Array.isArray(d.posPaymentsOverview)) setPosPaymentsOverview(d.posPaymentsOverview);
+              if (Array.isArray(d.posOriginalDetectedPayments)) setPosOriginalDetectedPayments(d.posOriginalDetectedPayments);
+
+              const validPdv = (data.pdvs || []).find((p: HorusPDVConfig) => p.cod_pdve === d.selectedPdveCode);
+              if (validPdv) {
+                setSelectedPdveCode(validPdv.cod_pdve);
+              } else if (firstReady) {
+                setSelectedPdveCode(firstReady.cod_pdve);
+              }
+              if (d.selectedCustomer?.cod_cli) {
+                setSelectedCustomer(d.selectedCustomer);
+              } else if (firstReady) {
+                setSelectedCustomer({
+                  cod_cli: firstReady.default_cod_cli || 1,
+                  nom_cli: firstReady.default_nom_cli || 'CONSUMIDORES DIVERSOS',
+                });
+              }
+
+              if (typeof d.maxCouponAmount === 'number' && d.maxCouponAmount > 0) setMaxCouponAmount(d.maxCouponAmount);
+              if (d.splitMode === 'AUTO_CAP' || d.splitMode === 'FIXED_COUNT' || d.splitMode === 'INDIVIDUAL') {
+                setSplitMode(d.splitMode);
+              }
+              if (typeof d.requestedCouponCount === 'number') setRequestedCouponCount(d.requestedCouponCount);
+              if (Array.isArray(d.paymentsSummary)) setPaymentsSummary(d.paymentsSummary);
+              setPaymentMethodMap({ ...autoMap, ...(d.paymentMethodMap || {}) });
+              if (typeof d.creditFirstDueDays === 'number') setCreditFirstDueDays(d.creditFirstDueDays);
+              if (typeof d.creditIntervalDays === 'number') setCreditIntervalDays(d.creditIntervalDays);
+
+              if (Array.isArray(d.plannedCoupons)) setPlannedCoupons(d.plannedCoupons);
+              if (typeof d.expandedCouponSeq === 'number' || d.expandedCouponSeq === null) {
+                setExpandedCouponSeq(d.expandedCouponSeq);
+              }
+              if (Array.isArray(d.selectedCouponSeqs)) setSelectedCouponSeqs(d.selectedCouponSeqs);
+              if (d.couponSendState && typeof d.couponSendState === 'object') setCouponSendState(d.couponSendState);
+              if (typeof d.activeBatchId === 'number' || d.activeBatchId === null) setActiveBatchId(d.activeBatchId);
+
+              const savedIso = typeof d.savedAt === 'string' ? d.savedAt : new Date().toISOString();
+              setPosDraftSavedAt(savedIso);
+              setPosDraftRestoredBanner({
+                savedAt: savedIso,
+                step: Number(d.step || 1),
+                title: d.eventTitle || `Sessão #${d.selectedSessionId}`,
+              });
+              restored = true;
+            } else {
+              localStorage.removeItem(getPosClosingDraftKey());
+            }
+          }
+        } catch {
+          try {
+            localStorage.removeItem(getPosClosingDraftKey());
+          } catch {
+            // silencioso
+          }
+        }
+
+        if (!restored) {
+          if (firstReady) {
+            setSelectedPdveCode(firstReady.cod_pdve);
+            setSelectedCustomer({
+              cod_cli: firstReady.default_cod_cli || 1,
+              nom_cli: firstReady.default_nom_cli || 'CONSUMIDORES DIVERSOS',
+            });
+          }
+          setPaymentMethodMap(autoMap);
+        }
+      }
     } catch (e: any) {
       setContextError(e?.message || 'Erro de conexão');
     } finally {
@@ -493,19 +856,18 @@ export default function HorusFechamentoEventosPage() {
   const loadBatches = useCallback(async () => {
     setLoadingBatches(true);
     try {
-      const res = await fetch(`${API_URL}/horus-event-closing/batches`, {
-        headers: authHeaders(),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setBatches(data.batches || []);
+      const result = await safeApiFetch<{ batches: any[] }>(
+        `${API_URL}/horus-event-closing/batches`,
+        { headers: authHeaders() },
+        { stage: 'Histórico — Consulta ao Vivo no Horus', timeoutMs: 90000 }
+      );
+      if (result.ok) {
+        setBatches(result.data.batches || []);
       }
-    } catch {
-      // silencioso
     } finally {
       setLoadingBatches(false);
     }
-  }, [authHeaders]);
+  }, [authHeaders, safeApiFetch]);
 
   const handleRemoveBatchFromPdv = async (batch: any) => {
     if (!batch?.can_remove_batch) {
@@ -522,23 +884,20 @@ export default function HorusFechamentoEventosPage() {
 
     setRemovingBatchId(batch.id);
     try {
-      const res = await fetch(`${API_URL}/horus-event-closing/batches/${batch.id}/remove-from-pdv`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        toast.error(data?.detail || 'Não foi possível remover o lote do PDV Horus.');
+      const result = await safeApiFetch<any>(
+        `${API_URL}/horus-event-closing/batches/${batch.id}/remove-from-pdv`,
+        { method: 'POST', headers: authHeaders() },
+        { stage: `Histórico — Remoção Segura do Lote #${batch.id}`, isWriteHorus: true, timeoutMs: 120000 }
+      );
+      if (!result.ok) {
         await loadBatches();
         return;
       }
       toast.success(
-        `Lote #${batch.id} removido com segurança do PDV Horus (${data.removed_count || 0} cupom(ns) estornado(s)).`
+        `Lote #${batch.id} removido com segurança do PDV Horus (${result.data.removed_count || 0} cupom(ns) estornado(s)).`
       );
       await loadBatches();
       loadContext();
-    } catch (e: any) {
-      toast.error(e?.message || 'Erro de comunicação ao remover lote.');
     } finally {
       setRemovingBatchId(null);
     }
@@ -557,13 +916,12 @@ export default function HorusFechamentoEventosPage() {
 
     setRemovingCouponId(cp.id);
     try {
-      const res = await fetch(`${API_URL}/horus-event-closing/coupons/${cp.id}/remove-from-pdv`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        toast.error(data?.detail || 'Não foi possível remover o cupom do PDV Horus.');
+      const result = await safeApiFetch<any>(
+        `${API_URL}/horus-event-closing/coupons/${cp.id}/remove-from-pdv`,
+        { method: 'POST', headers: authHeaders() },
+        { stage: `Histórico — Remoção Segura do Cupom #${cp.coupon_seq}`, isWriteHorus: true, timeoutMs: 120000 }
+      );
+      if (!result.ok) {
         await loadBatches();
         return;
       }
@@ -572,8 +930,6 @@ export default function HorusFechamentoEventosPage() {
       );
       await loadBatches();
       loadContext();
-    } catch (e: any) {
-      toast.error(e?.message || 'Erro de comunicação ao remover cupom.');
     } finally {
       setRemovingCouponId(null);
     }
@@ -682,13 +1038,41 @@ export default function HorusFechamentoEventosPage() {
 
   const handleFileSelected = async (file: File | null, customSheet?: string, customHeaderRow?: number) => {
     if (!file) return;
+    setStageError(null);
     if (file.size > MAX_FILE_SIZE_BYTES) {
+      setStageError({
+        stage: 'Etapa 1 — Leitura da Planilha',
+        severity: 'error',
+        title: 'Planilha acima do limite máximo permitido (10 MB)',
+        summary: `O arquivo "${file.name}" possui ${(file.size / (1024 * 1024)).toFixed(2)} MB e ultrapassa o limite seguro de 10 MB.`,
+        causes: ['Planilha com abas extras, imagens embutidas ou excesso de formatação.'],
+        action: 'Remova abas/imagens desnecessárias ou salve como .CSV e selecione novamente.',
+        safetyNote: 'Operação 100% segura: nenhum dado foi enviado ou gravado no Horus.',
+      });
       toast.error('O arquivo excede o limite máximo permitido de 10 MB para planilhas de eventos.');
       return;
     }
     setUploadedFile(file);
     if (!eventTitle.trim()) {
       setEventTitle(file.name.replace(/\.[^.]+$/, ''));
+    }
+
+    // Cria snapshot imutável em memória para impedir erro ERR_UPLOAD_FILE_CHANGED se o usuário salvar no Excel
+    let blobToSend: Blob = file;
+    try {
+      if (!customSheet && !customHeaderRow) {
+        const buf = await file.arrayBuffer();
+        blobToSend = new Blob([buf], { type: file.type || 'application/octet-stream' });
+        uploadedFileSnapshotRef.current = { blob: blobToSend, name: file.name };
+      } else if (uploadedFileSnapshotRef.current) {
+        blobToSend = uploadedFileSnapshotRef.current.blob;
+      } else {
+        const buf = await file.arrayBuffer();
+        blobToSend = new Blob([buf], { type: file.type || 'application/octet-stream' });
+        uploadedFileSnapshotRef.current = { blob: blobToSend, name: file.name };
+      }
+    } catch {
+      blobToSend = file;
     }
 
     await runWithProgress(
@@ -698,21 +1082,17 @@ export default function HorusFechamentoEventosPage() {
       ],
       async () => {
         const fd = new FormData();
-        fd.append('file', file);
+        fd.append('file', blobToSend, file.name);
         if (customSheet) fd.append('sheet_name', customSheet);
         fd.append('header_row', String(customHeaderRow || headerRow || 1));
 
-        const res = await fetch(`${API_URL}/horus-event-closing/spreadsheet/inspect`, {
-          method: 'POST',
-          headers: authHeaders(),
-          body: fd,
-        });
-        if (!res.ok) {
-          const b = await res.json().catch(() => ({}));
-          toast.error(b?.detail || 'Erro ao inspecionar planilha.');
-          return;
-        }
-        const data = await res.json();
+        const result = await safeApiFetch<any>(
+          `${API_URL}/horus-event-closing/spreadsheet/inspect`,
+          { method: 'POST', headers: authHeaders(), body: fd },
+          { stage: 'Etapa 1 — Inspeção da Planilha', isUpload: true, isWriteHorus: false, timeoutMs: 90000 }
+        );
+        if (!result.ok) return;
+        const data = result.data;
         setInspectData(data);
         setSheetName(data.active_sheet || '');
         if (!customSheet && data.detected_payment_sheet) {
@@ -814,15 +1194,13 @@ export default function HorusFechamentoEventosPage() {
             if (selectedPdv.cod_local) qs.set('cod_local', String(selectedPdv.cod_local));
             if (selectedPdv.valida_saldo) qs.set('valida_saldo', 'true');
           }
-          const res = await fetch(`${API_URL}/horus-event-closing/pos-sessions/${selectedSessionId}/sales?${qs.toString()}`, {
-            headers: authHeaders(),
-          });
-          if (!res.ok) {
-            const b = await res.json().catch(() => ({}));
-            toast.error(b?.detail || 'Erro ao carregar vendas do PDV Cronuz.');
-            return;
-          }
-          const data = await res.json();
+          const result = await safeApiFetch<any>(
+            `${API_URL}/horus-event-closing/pos-sessions/${selectedSessionId}/sales?${qs.toString()}`,
+            { headers: authHeaders() },
+            { stage: 'Etapa 1 — Carregamento do PDV B2B e Cruzamento no Horus', isWriteHorus: false, timeoutMs: 120000 }
+          );
+          if (!result.ok) return;
+          const data = result.data;
           if (!eventTitle.trim() && data.session?.title) {
             setEventTitle(`PDV Cronuz — ${data.session.title}`);
           }
@@ -884,7 +1262,12 @@ export default function HorusFechamentoEventosPage() {
       ],
       async () => {
         const fd = new FormData();
-        fd.append('file', uploadedFile);
+        const snap = uploadedFileSnapshotRef.current;
+        if (snap) {
+          fd.append('file', snap.blob, snap.name);
+        } else {
+          fd.append('file', uploadedFile);
+        }
         fd.append('mode', sourceType === 'SPREADSHEET_INDIVIDUAL' ? 'INDIVIDUAL_COUPONS' : 'CONSOLIDATED');
         if (sheetName) fd.append('sheet_name', sheetName);
         if (paymentSheetName) fd.append('payment_sheet_name', paymentSheetName);
@@ -897,17 +1280,13 @@ export default function HorusFechamentoEventosPage() {
           fd.append('valida_saldo', String(selectedPdv.valida_saldo));
         }
 
-        const res = await fetch(`${API_URL}/horus-event-closing/spreadsheet/parse`, {
-          method: 'POST',
-          headers: authHeaders(),
-          body: fd,
-        });
-        if (!res.ok) {
-          const b = await res.json().catch(() => ({}));
-          toast.error(b?.detail || 'Erro ao processar planilha.');
-          return;
-        }
-        const data = await res.json();
+        const result = await safeApiFetch<any>(
+          `${API_URL}/horus-event-closing/spreadsheet/parse`,
+          { method: 'POST', headers: authHeaders(), body: fd },
+          { stage: 'Etapa 1 — Processamento da Planilha e Cruzamento de ISBNs no Horus', isUpload: true, isWriteHorus: false, timeoutMs: 150000 }
+        );
+        if (!result.ok) return;
+        const data = result.data;
         setItems(data.items || []);
         setPreAdjustmentItems(null);
         setAppliedAdjustmentMeta(null);
@@ -944,23 +1323,23 @@ export default function HorusFechamentoEventosPage() {
         { pct: 80, label: 'Etapa 2/2: Atualizando saldos do local e recalculando divergências...' },
       ],
       async () => {
-        const res = await fetch(`${API_URL}/horus-event-closing/validate-items`, {
-          method: 'POST',
-          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            cod_empresa: pdv?.cod_empresa || null,
-            cod_filial: pdv?.cod_filial || null,
-            cod_local: pdv?.cod_local || null,
-            valida_saldo: pdv?.valida_saldo || false,
-            items: targetItems,
-          }),
-        });
-        if (!res.ok) {
-          const b = await res.json().catch(() => ({}));
-          toast.error(b?.detail || 'Erro ao revalidar itens no Horus.');
-          return;
-        }
-        const data = await res.json();
+        const result = await safeApiFetch<any>(
+          `${API_URL}/horus-event-closing/validate-items`,
+          {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              cod_empresa: pdv?.cod_empresa || null,
+              cod_filial: pdv?.cod_filial || null,
+              cod_local: pdv?.cod_local || null,
+              valida_saldo: pdv?.valida_saldo || false,
+              items: targetItems,
+            }),
+          },
+          { stage: 'Etapa 2 — Revalidação de ISBNs e Saldos no Horus', isWriteHorus: false, timeoutMs: 120000 }
+        );
+        if (!result.ok) return;
+        const data = result.data;
         setItems(data.items || []);
         setItemsDirty(false);
         toast.success(`Revalidação concluída: ${data.summary?.errors_count || 0} erro(s), ${data.summary?.warnings_count || 0} alerta(s).`);
@@ -1021,21 +1400,21 @@ export default function HorusFechamentoEventosPage() {
 
     setApplyingTarget(true);
     try {
-      const res = await fetch(`${API_URL}/horus-event-closing/reconcile-financial-target`, {
-        method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          target_financial_amount: effectiveFinancialTarget,
-          strategy: adjustmentStrategy,
-          items: baseItems,
-        }),
-      });
-      if (!res.ok) {
-        const b = await res.json().catch(() => ({}));
-        toast.error(b?.detail || 'Erro ao aplicar ajuste inteligente.');
-        return;
-      }
-      const data = await res.json();
+      const result = await safeApiFetch<any>(
+        `${API_URL}/horus-event-closing/reconcile-financial-target`,
+        {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target_financial_amount: effectiveFinancialTarget,
+            strategy: adjustmentStrategy,
+            items: baseItems,
+          }),
+        },
+        { stage: 'Etapa 2 — Ajuste Inteligente pelo Financeiro Efetivado', isWriteHorus: false, timeoutMs: 60000 }
+      );
+      if (!result.ok) return;
+      const data = result.data;
       if (!preAdjustmentItems) {
         setPreAdjustmentItems(baseItems);
       }
@@ -1242,30 +1621,30 @@ export default function HorusFechamentoEventosPage() {
         paymentMethods.forEach((m) => {
           payNames[m.cod_forma] = m.nom_forma;
         });
-        const res = await fetch(`${API_URL}/horus-event-closing/plan-coupons`, {
-          method: 'POST',
-          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            source_type: sourceType,
-            split_mode: splitMode,
-            max_coupon_amount: maxCouponAmount,
-            requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
-            event_base_date: eventBaseDate,
-            items,
-            payments_summary: paymentsSummary,
-            individual_sales: individualSales,
-            payment_method_map: paymentMethodMap,
-            payment_method_names: payNames,
-            credit_first_due_days: creditFirstDueDays,
-            credit_interval_days: creditIntervalDays,
-          }),
-        });
-        if (!res.ok) {
-          const b = await res.json().catch(() => ({}));
-          toast.error(b?.detail || 'Erro ao gerar prévia dos cupons.');
-          return;
-        }
-        const data = await res.json();
+        const result = await safeApiFetch<any>(
+          `${API_URL}/horus-event-closing/plan-coupons`,
+          {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              source_type: sourceType,
+              split_mode: splitMode,
+              max_coupon_amount: maxCouponAmount,
+              requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
+              event_base_date: eventBaseDate,
+              items,
+              payments_summary: paymentsSummary,
+              individual_sales: individualSales,
+              payment_method_map: paymentMethodMap,
+              payment_method_names: payNames,
+              credit_first_due_days: creditFirstDueDays,
+              credit_interval_days: creditIntervalDays,
+            }),
+          },
+          { stage: 'Etapa 3 — Cálculo de Divisão de Cupons e Rateio Financeiro', isWriteHorus: false, timeoutMs: 90000 }
+        );
+        if (!result.ok) return;
+        const data = result.data;
         const list: PlannedCoupon[] = data.coupons || [];
         setPlannedCoupons(list);
         setSelectedCouponSeqs(list.map((c) => c.coupon_seq));
@@ -1392,48 +1771,51 @@ export default function HorusFechamentoEventosPage() {
     if (!selectedPdv || !selectedCustomer) {
       throw new Error('PDV ou Cliente não selecionado.');
     }
-    const res = await fetch(`${API_URL}/horus-event-closing/commit`, {
-      method: 'POST',
-      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: eventTitle.trim() || `Fechamento Evento ${fmtDateBR(eventBaseDate)}`,
-        source_type: sourceType,
-        source_reference:
-          sourceType === 'CRONUZ_POS'
-            ? `Sessão PDV #${selectedSessionId}`
-            : uploadedFile?.name || null,
-        pos_session_id: sourceType === 'CRONUZ_POS' && selectedSessionId ? Number(selectedSessionId) : null,
-        template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
-        event_base_date: eventBaseDate,
-        cod_empresa: selectedPdv.cod_empresa,
-        cod_filial: selectedPdv.cod_filial,
-        cod_pdve: selectedPdv.cod_pdve,
-        nom_pdve: selectedPdv.nom_pdve,
-        cod_pdv: selectedPdv.cod_pdv,
-        nf_serieparam: selectedPdv.nf_serieparam,
-        cod_local: selectedPdv.cod_local,
-        nro_caixa: selectedPdv.num_caixa,
-        tpo_nf: selectedPdv.tpo_conf || 'NFCe',
-        cod_natureza: selectedPdv.cod_natureza || '5.102',
-        cod_cli: selectedCustomer.cod_cli,
-        nom_cli: selectedCustomer.nom_cli,
-        max_coupon_amount: maxCouponAmount,
-        split_mode: splitMode,
-        requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
-        coupons: couponsToSend,
-        is_test_coupon: opts.isTestCoupon,
-        financial_adjustment_meta: appliedAdjustmentMeta,
-        source_pos_sale_ids: opts.includeConsolidatedSaleIds ? loadedPosSaleIds : null,
-        allow_duplicate_pos_sales: includeAlreadySent,
-        existing_batch_id: opts.existingBatchId,
-        skip_already_sent: opts.skipAlreadySent,
-      }),
-    });
-    if (!res.ok) {
-      const b = await res.json().catch(() => ({}));
-      throw new Error(b?.detail || 'Erro ao gravar cupom no Horus.');
+    const result = await safeApiFetch<any>(
+      `${API_URL}/horus-event-closing/commit`,
+      {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: eventTitle.trim() || `Fechamento Evento ${fmtDateBR(eventBaseDate)}`,
+          source_type: sourceType,
+          source_reference:
+            sourceType === 'CRONUZ_POS'
+              ? `Sessão PDV #${selectedSessionId}`
+              : uploadedFile?.name || null,
+          pos_session_id: sourceType === 'CRONUZ_POS' && selectedSessionId ? Number(selectedSessionId) : null,
+          template_id: selectedTemplateId ? Number(selectedTemplateId) : null,
+          event_base_date: eventBaseDate,
+          cod_empresa: selectedPdv.cod_empresa,
+          cod_filial: selectedPdv.cod_filial,
+          cod_pdve: selectedPdv.cod_pdve,
+          nom_pdve: selectedPdv.nom_pdve,
+          cod_pdv: selectedPdv.cod_pdv,
+          nf_serieparam: selectedPdv.nf_serieparam,
+          cod_local: selectedPdv.cod_local,
+          nro_caixa: selectedPdv.num_caixa,
+          tpo_nf: selectedPdv.tpo_conf || 'NFCe',
+          cod_natureza: selectedPdv.cod_natureza || '5.102',
+          cod_cli: selectedCustomer.cod_cli,
+          nom_cli: selectedCustomer.nom_cli,
+          max_coupon_amount: maxCouponAmount,
+          split_mode: splitMode,
+          requested_coupon_count: splitMode === 'FIXED_COUNT' ? requestedCouponCount : null,
+          coupons: couponsToSend,
+          is_test_coupon: opts.isTestCoupon,
+          financial_adjustment_meta: appliedAdjustmentMeta,
+          source_pos_sale_ids: opts.includeConsolidatedSaleIds ? loadedPosSaleIds : null,
+          allow_duplicate_pos_sales: includeAlreadySent,
+          existing_batch_id: opts.existingBatchId,
+          skip_already_sent: opts.skipAlreadySent,
+        }),
+      },
+      { stage: 'Etapa 4 — Gravação Pré-Salva no PDV Horus (NF_SERIE)', isWriteHorus: true, timeoutMs: 180000 }
+    );
+    if (!result.ok) {
+      throw new Error(result.error.summary || result.error.title);
     }
-    return await res.json();
+    return result.data;
   };
 
   // Envia 1 cupom individual real para homologação (com trava anti-duplicidade)
@@ -1635,6 +2017,18 @@ export default function HorusFechamentoEventosPage() {
       if (okCount > 0) {
         loadContext();
       }
+      // Se todos os cupons do fechamento PDV B2B já foram concluídos, limpa o rascunho automático
+      if (sourceType === 'CRONUZ_POS' && errCount === 0 && !cancelQueueRef.current) {
+        const sentNowSet = new Set(
+          Object.entries(couponSendState)
+            .filter(([, v]) => v.status === 'SENT' || v.status === 'SKIPPED_DUPLICATE')
+            .map(([k]) => Number(k))
+        );
+        queue.forEach((q) => sentNowSet.add(q.coupon_seq));
+        if (plannedCoupons.length > 0 && plannedCoupons.every((cp) => sentNowSet.has(cp.coupon_seq))) {
+          clearPosDraft();
+        }
+      }
       if (errCount === 0) {
         toast.success(
           `Fila concluída! ${okCount} cupom(ns) enviado(s)` +
@@ -1694,6 +2088,9 @@ export default function HorusFechamentoEventosPage() {
           setCommitResult(data);
           if (data.sent_err === 0) {
             toast.success(`${data.sent_ok} cupom(ns) pré-salvo(s) no PDV do Horus com sucesso!`);
+            if (sourceType === 'CRONUZ_POS' && !onlyFirstAsTest) {
+              clearPosDraft();
+            }
             loadContext();
           } else {
             toast.warning(`${data.sent_ok} enviado(s), ${data.sent_err} com erro. Verifique os detalhes.`);
@@ -1707,8 +2104,115 @@ export default function HorusFechamentoEventosPage() {
     }
   };
 
+  // Auto-save contínuo (debounce 400ms) EXCLUSIVO para fechamentos originados no PDV B2B Cronuz
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    if (sourceType !== 'CRONUZ_POS' || !selectedSessionId) return;
+    // Não sobrescreve rascunho quando o fechamento inteiro já foi concluído com sucesso
+    if (
+      commitResult &&
+      commitResult.sent_err === 0 &&
+      (splitMode !== 'INDIVIDUAL' || (plannedCoupons.length > 0 && pendingCoupons.length === 0))
+    ) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        const nowIso = new Date().toISOString();
+        const payload = {
+          version: 1,
+          sourceType: 'CRONUZ_POS',
+          savedAt: nowIso,
+          step,
+          eventTitle,
+          eventBaseDate,
+          selectedSessionId,
+          posDateFrom,
+          posDateTo,
+          includeAlreadySent,
+          posClosingMode,
+          items,
+          itemsDirty,
+          effectiveFinancialTarget,
+          adjustmentStrategy,
+          appliedAdjustmentMeta,
+          individualSales,
+          loadedPosSaleIds,
+          posPaymentsOverview,
+          posOriginalDetectedPayments,
+          selectedPdveCode,
+          selectedCustomer,
+          maxCouponAmount,
+          splitMode,
+          requestedCouponCount,
+          paymentsSummary,
+          paymentMethodMap,
+          creditFirstDueDays,
+          creditIntervalDays,
+          plannedCoupons,
+          expandedCouponSeq,
+          selectedCouponSeqs,
+          couponSendState,
+          activeBatchId,
+        };
+        const serialized = JSON.stringify(payload);
+        // Trava de segurança de tamanho no localStorage (~3.5 MB)
+        if (serialized.length <= 3_500_000) {
+          localStorage.setItem(getPosClosingDraftKey(), serialized);
+          setPosDraftSavedAt(nowIso);
+        }
+      } catch {
+        // Quota excedida ou modo privado — falha silenciosa sem impactar operação
+      }
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [
+    sourceType,
+    step,
+    eventTitle,
+    eventBaseDate,
+    selectedSessionId,
+    posDateFrom,
+    posDateTo,
+    includeAlreadySent,
+    posClosingMode,
+    items,
+    itemsDirty,
+    effectiveFinancialTarget,
+    adjustmentStrategy,
+    appliedAdjustmentMeta,
+    individualSales,
+    loadedPosSaleIds,
+    posPaymentsOverview,
+    posOriginalDetectedPayments,
+    selectedPdveCode,
+    selectedCustomer,
+    maxCouponAmount,
+    splitMode,
+    requestedCouponCount,
+    paymentsSummary,
+    paymentMethodMap,
+    creditFirstDueDays,
+    creditIntervalDays,
+    plannedCoupons,
+    expandedCouponSeq,
+    selectedCouponSeqs,
+    couponSendState,
+    activeBatchId,
+    commitResult,
+    pendingCoupons.length,
+  ]);
+
   const resetWizard = () => {
+    clearPosDraft();
     setStep(1);
+    setStageError(null);
+    uploadedFileSnapshotRef.current = null;
+    setSelectedSessionId('');
+    setPosDateFrom('');
+    setPosDateTo('');
     setItems([]);
     setIndividualSales([]);
     setPlannedCoupons([]);
@@ -1836,8 +2340,168 @@ export default function HorusFechamentoEventosPage() {
         </div>
       )}
 
+      {/* Painel Persistente de Diagnóstico Claro de Erros & Segurança da Operação */}
+      {stageError && (
+        <div
+          className={`rounded-2xl border p-4 sm:p-5 space-y-3 shadow-sm ${
+            stageError.severity === 'warning'
+              ? 'border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30'
+              : 'border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              {stageError.severity === 'warning' ? (
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              ) : (
+                <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                      stageError.severity === 'warning'
+                        ? 'bg-amber-200/80 text-amber-900 dark:bg-amber-900 dark:text-amber-200'
+                        : 'bg-rose-200/80 text-rose-900 dark:bg-rose-900 dark:text-rose-200'
+                    }`}
+                  >
+                    {stageError.stage}
+                  </span>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {stageError.title}
+                  </h3>
+                </div>
+                <p className="text-[13px] text-slate-800 dark:text-slate-200 leading-relaxed">
+                  {stageError.summary}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStageError(null)}
+              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-white cursor-pointer shrink-0"
+            >
+              Fechar
+            </button>
+          </div>
+
+          {stageError.causes.length > 0 && (
+            <div className="rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 p-3 space-y-1">
+              <p className="text-xs font-bold text-slate-700 dark:text-slate-300">O que pode causar isso:</p>
+              <ul className="list-disc pl-5 space-y-0.5 text-[13px] text-slate-700 dark:text-slate-300">
+                {stageError.causes.map((c, idx) => (
+                  <li key={idx}>{c}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="space-y-1">
+              <p className="text-[13px] font-semibold text-slate-900 dark:text-white">
+                O que fazer agora: <span className="font-normal">{stageError.action}</span>
+              </p>
+              <p
+                className={`inline-flex items-center gap-1.5 text-xs font-bold ${
+                  stageError.isWriteHorus
+                    ? 'text-amber-800 dark:text-amber-300'
+                    : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                {stageError.isWriteHorus ? (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{stageError.safetyNote}</span>
+              </p>
+            </div>
+            {stageError.isWriteHorus && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStageError(null);
+                  setMainTab('history');
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[13px] font-semibold shrink-0 cursor-pointer"
+              >
+                <History className="w-4 h-4" />
+                Abrir Histórico & Status Horus
+              </button>
+            )}
+          </div>
+
+          {stageError.technical && (
+            <details className="text-xs text-slate-500 dark:text-slate-400">
+              <summary className="cursor-pointer font-semibold hover:text-slate-700">
+                Ver detalhe técnico (para suporte)
+              </summary>
+              <p className="mt-1 font-mono break-all bg-white/70 dark:bg-slate-950 p-2 rounded-lg border border-slate-200 dark:border-slate-800">
+                {stageError.technical}
+              </p>
+            </details>
+          )}
+        </div>
+      )}
+
       {mainTab === 'wizard' ? (
         <div className="space-y-5">
+          {/* Banner de Progresso Salvo / Retomado Automaticamente (somente PDV B2B Cronuz) */}
+          {sourceType === 'CRONUZ_POS' && posDraftRestoredBanner ? (
+            <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start sm:items-center gap-2.5">
+                <CheckCircle2 className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="text-[13px] text-slate-800 dark:text-slate-200">
+                  <span className="font-bold text-indigo-900 dark:text-indigo-200">
+                    Fechamento do PDV B2B retomado automaticamente
+                  </span>{' '}
+                  — você parou na <strong>Etapa {posDraftRestoredBanner.step}</strong> ({posDraftRestoredBanner.title} • salvo às{' '}
+                  {fmtTimeBR(posDraftRestoredBanner.savedAt)}).
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPosDraftRestoredBanner(null)}
+                  className="px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-800 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-50 cursor-pointer"
+                >
+                  Continuar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm('Descartar o fechamento em andamento do PDV B2B e começar do zero?')) {
+                      resetWizard();
+                      toast.info('Rascunho descartado. Você pode iniciar um novo fechamento.');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-xs font-bold hover:bg-rose-50 cursor-pointer"
+                >
+                  Descartar e começar do zero
+                </button>
+              </div>
+            </div>
+          ) : sourceType === 'CRONUZ_POS' && selectedSessionId && posDraftSavedAt ? (
+            <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-semibold">
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                Progresso do PDV B2B salvo automaticamente às {fmtTimeBR(posDraftSavedAt)} — se sair ou recarregar, você retoma exatamente desta etapa.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm('Descartar o fechamento em andamento do PDV B2B e começar do zero?')) {
+                    resetWizard();
+                    toast.info('Rascunho descartado.');
+                  }
+                }}
+                className="text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-rose-600 underline cursor-pointer"
+              >
+                Descartar rascunho
+              </button>
+            </div>
+          ) : null}
+
           {/* Stepper Horizontal */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
             {[
