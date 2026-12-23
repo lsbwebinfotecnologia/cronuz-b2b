@@ -26,10 +26,14 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 import os
+import shutil
 import tempfile
+import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -70,7 +74,7 @@ from app.core.horus_semantic_catalog import (
     get_system_presets,
     make_default_spec_for_dataset,
 )
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.integrators.horus_sql_client import HorusSQLClient, HorusSQLConfigError
 from app.models.company_settings import CompanySettings
 from app.models.horus_dynamic_report import HorusReportRun, HorusReportTemplate
@@ -82,12 +86,167 @@ router = APIRouter(prefix="/horus-direct/reports", tags=["horus-dynamic-reports"
 
 BRT_TZ = timezone(timedelta(hours=-3))
 EXPORT_FETCH_CHUNK = 2000
+EXPORT_JOBS_ROOT = os.path.join(tempfile.gettempdir(), "cronuz_horus_report_exports")
+EXPORT_JOB_TTL_SECONDS = 1800  # 30 minutos
 
 
 def _safe_unlink(path: str) -> None:
     try:
         if path and os.path.exists(path):
             os.unlink(path)
+    except Exception:
+        pass
+
+
+def _build_friendly_horus_error(
+    exc: Any,
+    context: Literal["consulta", "exportacao_xlsx", "exportacao_csv"] = "consulta",
+    is_master: bool = False,
+) -> Dict[str, Any]:
+    """
+    Regra 19 (AGENTS.md): Traduz qualquer falha técnica em uma mensagem clara
+    a nível de usuário, explicando possíveis causas e passos práticos de ajuste.
+    """
+    raw = str(exc or "").strip()
+    low = raw.lower()
+
+    if context == "exportacao_xlsx":
+        title = "Não foi possível concluir a exportação da planilha Excel (.xlsx)"
+    elif context == "exportacao_csv":
+        title = "Não foi possível concluir a exportação da planilha CSV"
+    else:
+        title = "Não foi possível gerar o relatório no momento"
+
+    if isinstance(exc, HorusSQLConfigError) or "configuração horus sql" in low or "horus sql direct" in low:
+        guide = {
+            "title": "Integração Horus Direct não configurada ou incompleta",
+            "message": "Os dados de acesso ao servidor do Horus ERP precisam ser revisados antes de executar o relatório.",
+            "possible_causes": [
+                "O acesso Horus SQL Direct está desativado ou faltam credenciais (servidor, porta, banco ou usuário).",
+            ],
+            "suggested_actions": [
+                "Verifique em Configurações / Painel Master se o Horus Direct está ativo e com teste de conexão aprovado.",
+                "Se você não tem acesso às configurações, acione o administrador do sistema.",
+            ],
+        }
+    elif any(k in low for k in ("timeout", "timed out", "expired", "tempo limite", "deadlock")):
+        guide = {
+            "title": title,
+            "message": "A consulta demorou mais do que o tempo limite permitido pelo servidor do Horus.",
+            "possible_causes": [
+                "Volume muito grande de registros sem filtro (ex.: estoque total com itens zerados ou período muito longo).",
+                "O servidor do Horus ERP está com alta carga de acessos simultâneos neste instante.",
+                "Oscilação temporária de rede entre o Cronuz e o servidor do Horus.",
+            ],
+            "suggested_actions": [
+                "Aplique filtros para reduzir o volume (ex.: Saldo > 0, uma filial específica, uma editora ou um período menor).",
+                "Para planilhas com mais de 100.000 linhas, utilize 'CSV Rápido (Excel Brasil)' — gera até 10× mais rápido e abre direto no Excel.",
+                "Aguarde alguns segundos e clique em Tentar Novamente.",
+            ],
+        }
+    elif any(k in low for k in ("connection", "refused", "unreachable", "reset", "broken pipe", "login failed", "socket", "econn", "eof")):
+        guide = {
+            "title": "Conexão com o servidor do Horus indisponível no momento",
+            "message": "Não conseguimos manter comunicação estável com o banco de dados do Horus ERP.",
+            "possible_causes": [
+                "Instabilidade momentânea na internet ou no link do servidor onde o Horus está hospedado.",
+                "O servidor do Horus ERP pode estar em manutenção ou reiniciando.",
+                "A senha/usuário de leitura do Horus foi alterada recentemente.",
+            ],
+            "suggested_actions": [
+                "Aguarde cerca de 30 segundos e tente novamente.",
+                "Se o problema persistir por mais de 5 minutos, verifique se o Horus ERP está operando normalmente e avise o suporte.",
+            ],
+        }
+    elif any(k in low for k in ("memory", "oom", "no space", "disk")):
+        guide = {
+            "title": "Volume de dados excedeu a capacidade da planilha Excel (.xlsx)",
+            "message": "A quantidade de linhas/colunas selecionada gerou um arquivo muito grande para o formato .xlsx.",
+            "possible_causes": [
+                "O relatório possui centenas de milhares de registros sem filtros restritivos.",
+            ],
+            "suggested_actions": [
+                "Utilize a opção 'CSV Rápido (Excel Brasil)' — ela usa baixíssima memória e suporta volumes ilimitados.",
+                "Ou filtre por Filial, Editora, Gênero ou Saldo > 0 antes de exportar em Excel (.xlsx).",
+            ],
+        }
+    else:
+        guide = {
+            "title": title,
+            "message": "Ocorreu uma instabilidade ao processar os dados solicitados no Horus Direct.",
+            "possible_causes": [
+                "Algum filtro digitado pode estar fora do formato esperado (ex.: data inválida ou texto em campo numérico).",
+                "Oscilação momentânea na consulta ao banco do Horus ou alto volume de linhas.",
+                "A filial selecionada pode estar com código desatualizado em Logística Horus → Filiais.",
+            ],
+            "suggested_actions": [
+                "Revise os filtros ativos e o período selecionado na aba 'Colunas & Filtros (Alt+2)'.",
+                "Se estiver exportando um volume muito alto (ex.: > 100.000 linhas), prefira 'CSV Rápido (Excel Brasil)'.",
+                "Tente executar novamente; caso persista, informe o suporte com o horário da tentativa.",
+            ],
+        }
+
+    if is_master and raw:
+        guide["technical_detail"] = raw[:600]
+    return guide
+
+
+def _format_friendly_error_text(guide: Dict[str, Any]) -> str:
+    causes = " • ".join(guide.get("possible_causes") or [])
+    actions = " • ".join(guide.get("suggested_actions") or [])
+    parts = [guide.get("message") or guide.get("title") or "Erro ao processar solicitação."]
+    if causes:
+        parts.append(f"Possíveis causas: {causes}")
+    if actions:
+        parts.append(f"Como ajustar: {actions}")
+    return " ".join(parts)
+
+
+def _export_job_dir(job_id: str) -> str:
+    safe_id = "".join(ch for ch in str(job_id or "") if ch.isalnum())
+    return os.path.join(EXPORT_JOBS_ROOT, safe_id)
+
+
+def _write_export_job_status(job_id: str, data: Dict[str, Any]) -> None:
+    jdir = _export_job_dir(job_id)
+    os.makedirs(jdir, exist_ok=True)
+    status_path = os.path.join(jdir, "status.json")
+    tmp_path = os.path.join(jdir, f"status.{os.getpid()}.{threading.get_ident()}.tmp")
+    data["updated_at_ts"] = time.time()
+    if data.get("started_at_ts"):
+        data["elapsed_seconds"] = round(max(0.0, data["updated_at_ts"] - float(data["started_at_ts"])), 1)
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp_path, status_path)
+
+
+def _read_export_job_status(job_id: str) -> Optional[Dict[str, Any]]:
+    status_path = os.path.join(_export_job_dir(job_id), "status.json")
+    if not os.path.exists(status_path):
+        return None
+    try:
+        with open(status_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _is_export_job_cancelled(job_id: str) -> bool:
+    return os.path.exists(os.path.join(_export_job_dir(job_id), "cancel.flag"))
+
+
+def _cleanup_expired_export_jobs() -> None:
+    try:
+        if not os.path.isdir(EXPORT_JOBS_ROOT):
+            return
+        now = time.time()
+        for entry in os.listdir(EXPORT_JOBS_ROOT):
+            full = os.path.join(EXPORT_JOBS_ROOT, entry)
+            try:
+                if os.path.isdir(full) and (now - os.path.getmtime(full)) > EXPORT_JOB_TTL_SECONDS:
+                    shutil.rmtree(full, ignore_errors=True)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -305,6 +464,14 @@ class ExecuteReportRequest(BaseModel):
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=100, ge=10, le=200)
     template_id: Optional[int] = None
+    company_id: Optional[int] = None
+
+
+class ExportJobCreateRequest(BaseModel):
+    spec: ReportSpec
+    format: Literal["xlsx", "csv"] = "xlsx"
+    template_id: Optional[int] = None
+    estimated_total_rows: Optional[int] = Field(default=None, ge=0)
     company_id: Optional[int] = None
 
 
@@ -678,7 +845,8 @@ def execute_dynamic_report(
         summary_rows = sql_client.query(compiled["summary_sql"], compiled["params"] or None, max_rows=1)
         data_rows = sql_client.query(compiled["data_sql"], compiled["params"] or None, max_rows=payload.page_size)
     except HorusSQLConfigError as cfg_err:
-        raise HTTPException(status_code=400, detail=f"Configuração Horus SQL Direct incompleta: {cfg_err}")
+        guide = _build_friendly_horus_error(cfg_err, context="consulta", is_master=is_master)
+        raise HTTPException(status_code=400, detail=_format_friendly_error_text(guide))
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         err_msg = f"Falha ao executar relatório no banco do Horus: {exc}"
@@ -698,7 +866,8 @@ def execute_dynamic_report(
             )
         )
         db.commit()
-        raise HTTPException(status_code=502, detail=err_msg)
+        guide = _build_friendly_horus_error(exc, context="consulta", is_master=is_master)
+        raise HTTPException(status_code=502, detail=_format_friendly_error_text(guide))
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     s0 = (summary_rows or [{}])[0]
@@ -743,6 +912,442 @@ def execute_dynamic_report(
             "sql_preview": compiled["data_sql"] if is_master else None,
         },
     }
+
+
+# ── Exportação Segura em Segundo Plano com Progresso Real (Multi-Worker Safe) ─
+def _run_export_job_worker(
+    job_id: str,
+    cid: int,
+    user_id: Optional[int],
+    template_id: Optional[int],
+    fmt: Literal["xlsx", "csv"],
+    compiled: Dict[str, Any],
+    target_branches: List[Dict[str, Any]],
+    initial_state: Dict[str, Any],
+) -> None:
+    state = dict(initial_state)
+    ds_id = compiled["spec"].dataset_id
+    ds_meta = get_dataset_meta(ds_id)
+    ds_fields = ds_meta["fields"]
+    cols = compiled["spec"].columns
+    jdir = _export_job_dir(job_id)
+    out_path = os.path.join(jdir, f"output.{fmt}")
+    started = time.perf_counter()
+
+    db = SessionLocal()
+    conn = None
+    try:
+        state["stage"] = "CONNECTING"
+        state["stage_label"] = "Conectando ao Horus Direct em modo somente-leitura..."
+        state["percent"] = 5
+        _write_export_job_status(job_id, state)
+
+        sql_client = HorusSQLClient(db, cid, pool_slot="dynamic_reports_export")
+
+        # Se o total estimado não veio da tela, apura rapidamente para exibir percentual real
+        total_est = int(state.get("total_rows") or 0)
+        if total_est <= 0:
+            state["stage"] = "COUNTING"
+            state["stage_label"] = "Apurando volume total de registros no Horus..."
+            state["percent"] = 8
+            _write_export_job_status(job_id, state)
+            try:
+                s_rows = sql_client.query(compiled["summary_sql"], compiled["params"] or None, max_rows=1)
+                total_est = int((s_rows or [{}])[0].get("total_rows") or 0)
+                if fmt == "xlsx" and total_est > MAX_EXPORT_XLSX_ROWS:
+                    total_est = MAX_EXPORT_XLSX_ROWS
+                state["total_rows"] = total_est
+            except Exception:
+                total_est = 0
+
+        if _is_export_job_cancelled(job_id):
+            raise InterruptedError("CANCELLED_BY_USER")
+
+        state["stage"] = "QUERYING_HORUS"
+        state["stage_label"] = (
+            f"Consultando {total_est:,} registros no Horus Direct...".replace(",", ".")
+            if total_est > 0
+            else "Consultando registros no Horus Direct..."
+        )
+        state["percent"] = 14
+        _write_export_job_status(job_id, state)
+
+        conn = sql_client.create_dedicated_connection(autocommit=True, timeout=600)
+        total_written = 0
+
+        if fmt == "csv":
+            with conn.cursor() as cur, open(out_path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+                writer.writerow([ds_fields[c]["label"] for c in cols])
+
+                if compiled["params"]:
+                    cur.execute(compiled["data_sql"], compiled["params"])
+                else:
+                    cur.execute(compiled["data_sql"])
+
+                state["stage"] = "WRITING_FILE"
+                state["percent"] = 18
+                state["stage_label"] = "Gravando planilha CSV (Excel Brasil)..."
+                _write_export_job_status(job_id, state)
+
+                while True:
+                    if _is_export_job_cancelled(job_id):
+                        raise InterruptedError("CANCELLED_BY_USER")
+                    batch = cur.fetchmany(EXPORT_FETCH_CHUNK)
+                    if not batch:
+                        break
+                    for raw in batch:
+                        clean_row = serialize_report_row(raw, ds_id, cols)
+                        out_vals = []
+                        for c in cols:
+                            val = clean_row[c]
+                            if ds_fields[c]["type"] in ("currency", "percent", "decimal"):
+                                out_vals.append(f"{float(val):.2f}".replace(".", ","))
+                            else:
+                                out_vals.append(val)
+                        writer.writerow(out_vals)
+                        total_written += 1
+
+                    state["rows_processed"] = total_written
+                    if total_est > 0:
+                        pct = 18 + int(min(1.0, total_written / max(total_est, 1)) * 78)
+                        state["percent"] = min(96, pct)
+                        state["stage_label"] = (
+                            f"Gravando CSV: {total_written:,} de {total_est:,} linhas...".replace(",", ".")
+                        )
+                    else:
+                        state["percent"] = min(92, 18 + (total_written // 5000) * 2)
+                        state["stage_label"] = f"Gravando CSV: {total_written:,} linhas processadas...".replace(",", ".")
+                    _write_export_job_status(job_id, state)
+        else:
+            from openpyxl import Workbook
+
+            wb = Workbook(write_only=True)
+            ws = wb.create_sheet(title="Relatorio_Horus")
+            ws.append([ds_fields[c]["label"] for c in cols])
+
+            with conn.cursor() as cur:
+                if compiled["params"]:
+                    cur.execute(compiled["data_sql"], compiled["params"])
+                else:
+                    cur.execute(compiled["data_sql"])
+
+                state["stage"] = "WRITING_FILE"
+                state["percent"] = 18
+                state["stage_label"] = "Montando planilha Excel (.xlsx) em lotes seguros..."
+                _write_export_job_status(job_id, state)
+
+                while True:
+                    if _is_export_job_cancelled(job_id):
+                        raise InterruptedError("CANCELLED_BY_USER")
+                    batch = cur.fetchmany(EXPORT_FETCH_CHUNK)
+                    if not batch:
+                        break
+                    for raw in batch:
+                        clean_row = serialize_report_row(raw, ds_id, cols)
+                        ws.append([clean_row[c] for c in cols])
+                        total_written += 1
+
+                    state["rows_processed"] = total_written
+                    if total_est > 0:
+                        pct = 18 + int(min(1.0, total_written / max(total_est, 1)) * 70)
+                        state["percent"] = min(88, pct)
+                        state["stage_label"] = (
+                            f"Montando Excel (.xlsx): {total_written:,} de {total_est:,} linhas...".replace(",", ".")
+                        )
+                    else:
+                        state["percent"] = min(85, 18 + (total_written // 5000) * 2)
+                        state["stage_label"] = f"Montando Excel (.xlsx): {total_written:,} linhas...".replace(",", ".")
+                    _write_export_job_status(job_id, state)
+
+            if _is_export_job_cancelled(job_id):
+                raise InterruptedError("CANCELLED_BY_USER")
+
+            state["stage"] = "FINALIZING"
+            state["percent"] = 93
+            state["stage_label"] = "Compactando e validando integridade do arquivo Excel (.xlsx)..."
+            _write_export_job_status(job_id, state)
+
+            ws_meta = wb.create_sheet(title="Resumo_Relatorio")
+            ws_meta.append(["Relatório", ds_meta["label"]])
+            ws_meta.append(["Gerado em", datetime.now(BRT_TZ).strftime("%d/%m/%Y %H:%M:%S (Brasília)")])
+            if compiled["spec"].date_from or compiled["spec"].date_to:
+                ws_meta.append(["Período", f"{compiled['spec'].date_from or '—'} até {compiled['spec'].date_to or '—'}"])
+            ws_meta.append(["Filiais Consideradas", " | ".join(b["nome"] for b in target_branches)])
+            ws_meta.append(["Total de Linhas Exportadas", total_written])
+            if total_written >= MAX_EXPORT_XLSX_ROWS:
+                ws_meta.append([
+                    "Observação",
+                    f"Limite de {MAX_EXPORT_XLSX_ROWS:,} linhas do formato .xlsx atingido. Utilize Exportar CSV (Excel Brasil) para exportação sem limite.",
+                ])
+
+            wb.save(out_path)
+
+        # Validação final obrigatória antes de marcar como 100% concluído com segurança (Regra 18)
+        if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+            raise RuntimeError("O arquivo final de exportação ficou vazio ou não pôde ser gravado em disco.")
+
+        file_size = os.path.getsize(out_path)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        db.add(
+            HorusReportRun(
+                company_id=cid,
+                user_id=user_id,
+                template_id=template_id,
+                run_type="EXPORT_CSV" if fmt == "csv" else "EXPORT_XLSX",
+                ai_provider="NONE",
+                dataset_id=ds_id,
+                spec_json=compiled["spec"].model_dump(),
+                row_count=total_written,
+                duration_ms=elapsed_ms,
+                status="SUCCESS",
+            )
+        )
+        db.commit()
+
+        state["status"] = "completed"
+        state["stage"] = "DONE"
+        state["percent"] = 100
+        state["rows_processed"] = total_written
+        state["total_rows"] = max(total_est, total_written)
+        state["file_size_bytes"] = file_size
+        state["completed_safely"] = True
+        state["stage_label"] = (
+            f"Exportação 100% concluída com segurança ({total_written:,} linhas)!".replace(",", ".")
+        )
+        _write_export_job_status(job_id, state)
+
+    except InterruptedError:
+        _safe_unlink(out_path)
+        state["status"] = "cancelled"
+        state["stage"] = "CANCELLED"
+        state["completed_safely"] = False
+        state["stage_label"] = "Exportação cancelada com segurança pelo usuário."
+        _write_export_job_status(job_id, state)
+    except Exception as exc:
+        _safe_unlink(out_path)
+        logger.error("[HorusDynamicReports] Erro no job de exportação %s (%s): %s", job_id, fmt, exc)
+        ctx = "exportacao_csv" if fmt == "csv" else "exportacao_xlsx"
+        guide = _build_friendly_horus_error(exc, context=ctx, is_master=True)
+        try:
+            db.add(
+                HorusReportRun(
+                    company_id=cid,
+                    user_id=user_id,
+                    template_id=template_id,
+                    run_type="EXPORT_CSV" if fmt == "csv" else "EXPORT_XLSX",
+                    ai_provider="NONE",
+                    dataset_id=ds_id,
+                    spec_json=compiled["spec"].model_dump(),
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    status="ERROR",
+                    error_detail=str(exc)[:2000],
+                )
+            )
+            db.commit()
+        except Exception:
+            pass
+        state["status"] = "error"
+        state["stage"] = "ERROR"
+        state["completed_safely"] = False
+        state["stage_label"] = guide["title"]
+        state["error_message"] = guide["message"]
+        state["error_guide"] = guide
+        _write_export_job_status(job_id, state)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+@router.post("/export-jobs")
+def start_export_job(
+    payload: ExportJobCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """
+    Inicia uma exportação segura em segundo plano (.xlsx ou .csv) com progresso real
+    compartilhado entre todos os workers Gunicorn (elimina timeouts / Failed to fetch).
+    """
+    _cleanup_expired_export_jobs()
+
+    user_id, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, payload.company_id)
+    settings = _assert_feature_access(db, cid, is_master)
+
+    if not settings.horus_sql_enabled:
+        guide = _build_friendly_horus_error(
+            HorusSQLConfigError("Horus SQL Direct não está habilitado para esta empresa."),
+            context="exportacao_csv" if payload.format == "csv" else "exportacao_xlsx",
+            is_master=is_master,
+        )
+        raise HTTPException(status_code=400, detail=_format_friendly_error_text(guide))
+
+    branches = _load_seller_branches(db, cid, settings, is_master=is_master, current_user=current_user)
+    spec = payload.spec.sanitize()
+    assert_report_topic_allowed(spec.dataset_id, current_user)
+    target_branches = resolve_target_branches_for_user(branches, spec.branch_ids, current_user)
+    if not target_branches:
+        raise HTTPException(
+            status_code=400,
+            detail="Nenhuma filial válida foi selecionada para exportação. Verifique as filiais selecionadas na aba Colunas & Filtros ou em Logística Horus → Filiais.",
+        )
+
+    export_limit = None if payload.format == "csv" else MAX_EXPORT_XLSX_ROWS
+    compiled = compile_report_sql(
+        spec=spec,
+        target_branches=target_branches,
+        legacy_pagination=bool(getattr(settings, "horus_legacy_pagination", False)),
+        page=1,
+        page_size=export_limit or 100,
+        for_export=True,
+        export_limit=export_limit,
+        sales_cfops_raw=getattr(settings, "sales_cfops", None),
+    )
+
+    ds_meta = get_dataset_meta(compiled["spec"].dataset_id)
+    job_id = uuid.uuid4().hex
+    ts_file = datetime.now(BRT_TZ).strftime("%Y%m%d_%H%M%S")
+    ext = "csv" if payload.format == "csv" else "xlsx"
+    filename = f"relatorio_horus_{compiled['spec'].dataset_id}_{ts_file}.{ext}"
+
+    est_total = int(payload.estimated_total_rows or 0)
+    if ext == "xlsx" and est_total > MAX_EXPORT_XLSX_ROWS:
+        est_total = MAX_EXPORT_XLSX_ROWS
+
+    now_ts = time.time()
+    initial_state: Dict[str, Any] = {
+        "job_id": job_id,
+        "company_id": cid,
+        "user_id": user_id,
+        "dataset_id": compiled["spec"].dataset_id,
+        "dataset_label": ds_meta["label"],
+        "format": ext,
+        "status": "running",
+        "stage": "PREPARING",
+        "stage_label": "Iniciando exportação segura em segundo plano...",
+        "percent": 2,
+        "rows_processed": 0,
+        "total_rows": est_total,
+        "completed_safely": False,
+        "filename": filename,
+        "file_size_bytes": 0,
+        "started_at_ts": now_ts,
+        "updated_at_ts": now_ts,
+        "elapsed_seconds": 0.0,
+        "error_message": None,
+        "error_guide": None,
+    }
+    _write_export_job_status(job_id, initial_state)
+
+    worker = threading.Thread(
+        target=_run_export_job_worker,
+        args=(job_id, cid, user_id, payload.template_id, ext, compiled, target_branches, initial_state),
+        daemon=True,
+    )
+    worker.start()
+
+    return initial_state
+
+
+@router.get("/export-jobs/{job_id}")
+def get_export_job_status(
+    job_id: str,
+    company_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    _, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, company_id)
+    _assert_feature_access(db, cid, is_master)
+
+    state = _read_export_job_status(job_id)
+    if not state or int(state.get("company_id") or 0) != cid:
+        raise HTTPException(
+            status_code=404,
+            detail="Exportação não encontrada ou expirada. Clique em Exportar novamente para gerar uma nova planilha.",
+        )
+
+    out = dict(state)
+    if out.get("status") == "running" and out.get("started_at_ts"):
+        out["elapsed_seconds"] = round(max(0.0, time.time() - float(out["started_at_ts"])), 1)
+    if not is_master and isinstance(out.get("error_guide"), dict):
+        sanitized_guide = dict(out["error_guide"])
+        sanitized_guide.pop("technical_detail", None)
+        out["error_guide"] = sanitized_guide
+    return out
+
+
+@router.post("/export-jobs/{job_id}/cancel")
+def cancel_export_job(
+    job_id: str,
+    company_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    _, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, company_id)
+    _assert_feature_access(db, cid, is_master)
+
+    state = _read_export_job_status(job_id)
+    if not state or int(state.get("company_id") or 0) != cid:
+        raise HTTPException(status_code=404, detail="Exportação não encontrada.")
+
+    jdir = _export_job_dir(job_id)
+    os.makedirs(jdir, exist_ok=True)
+    with open(os.path.join(jdir, "cancel.flag"), "w", encoding="utf-8") as fh:
+        fh.write("1")
+    return {"status": "cancelling", "job_id": job_id}
+
+
+@router.get("/export-jobs/{job_id}/download")
+def download_export_job_file(
+    job_id: str,
+    company_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    _, is_master, _ = _extract_user_info(current_user)
+    cid = _resolve_company_id(current_user, company_id)
+    _assert_feature_access(db, cid, is_master)
+
+    state = _read_export_job_status(job_id)
+    if not state or int(state.get("company_id") or 0) != cid:
+        raise HTTPException(
+            status_code=404,
+            detail="Arquivo de exportação não encontrado ou expirado. Gere a exportação novamente.",
+        )
+    if state.get("status") != "completed" or not state.get("completed_safely"):
+        raise HTTPException(
+            status_code=409,
+            detail="A exportação ainda não foi finalizada com segurança. Aguarde atingir 100%.",
+        )
+
+    ext = "csv" if state.get("format") == "csv" else "xlsx"
+    out_path = os.path.join(_export_job_dir(job_id), f"output.{ext}")
+    if not os.path.exists(out_path):
+        raise HTTPException(
+            status_code=404,
+            detail="O arquivo temporário da exportação já expirou. Clique em Exportar para gerar novamente.",
+        )
+
+    media_type = (
+        "text/csv; charset=utf-8"
+        if ext == "csv"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    return FileResponse(
+        path=out_path,
+        media_type=media_type,
+        filename=str(state.get("filename") or f"relatorio_horus.{ext}"),
+    )
 
 
 @router.post("/export-xlsx")

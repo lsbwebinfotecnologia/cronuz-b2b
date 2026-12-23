@@ -619,6 +619,25 @@ Quando um Seller seleciona produtos do catálogo/Horus e ativa a integração pa
 4. **Linguagem Limpa para o Seller (Sem Jargão SQL Técnico na UI)**:
    - Nas telas voltadas ao Seller, exibir descrições objetivas e funcionais do que será processado (ex.: *"Importa ISBN, Título, Editora, Categoria e Gavetas."*), **nunca** expondo nomes técnicos de tabelas/colunas SQL (`ITENS_LOCAL`, `NOM_GAVETA`, nome de banco SQL Server, etc.) em textos de interface do usuário final.
 
+---
+
+## 🧭 19. Regra Mandatória de Mensagens de Erro Orientadas ao Usuário (Possíveis Causas e Guia de Correção)
+
+> [!IMPORTANT]
+> **Sempre que ocorrer qualquer erro (em APIs, exportações, consultas ao Horus, integrações, formulários ou ações na interface), o sistema DEVE obrigatoriamente retornar e exibir uma mensagem amigável a nível de usuário explicando o que aconteceu, listando as possíveis causas e guiando o usuário sobre como ajustar ou corrigir o problema.**
+
+### Diretrizes Obrigatórias (Backend e Frontend):
+1. **Proibição de Mensagens Cruas / Técnicas ao Usuário Final**:
+   - **NUNCA** exiba ao usuário apenas erros genéricos ou técnicos crus como `Failed to fetch`, `NetworkError`, `Internal Server Error`, `HTTP 502`, `504 Gateway Timeout`, URLs internas de API ou tracebacks Python/SQL.
+2. **Estrutura Padrão de Toda Mensagem de Erro Orientativa**:
+   - Toda resposta de erro (tanto gerada no Backend quanto tratada no Frontend em blocos `catch` / `!res.ok`) deve orientar o usuário em linguagem clara com:
+     - **Título objetivo**: o que não pôde ser concluído (ex.: *"Não foi possível concluir a exportação da planilha"*).
+     - **Explicação simples**: por que isso provavelmente ocorreu (ex.: oscilação momentânea de rede, tempo limite excedido pelo volume muito alto de registros, banco Horus momentaneamente indisponível, sessão expirada ou filtro sem permissão).
+     - **Guia prático de correção (Ações recomendadas)**: lista curta e acionável de ajustes que o próprio usuário pode fazer imediatamente (ex.: *"Reduza o período ou filtre por Saldo > 0 / Filial específica"*, *"Para volumes acima de 100.000 linhas, prefira CSV Rápido (Excel Brasil)"*, *"Verifique sua conexão e tente novamente"* ou *"Faça login novamente caso a sessão tenha expirado"*).
+3. **Separação de Detalhes Técnicos (Seller vs. Master / Logs)**:
+   - O erro técnico original deve sempre ser registrado nos logs do backend (`logger.error(...)`) para auditoria e suporte; na interface do **Seller**, exibe-se apenas o diagnóstico amigável e orientativo (detalhes técnicos só podem aparecer opcionalmente em seção recolhida para perfil `MASTER`).
+
+
 
 
 
