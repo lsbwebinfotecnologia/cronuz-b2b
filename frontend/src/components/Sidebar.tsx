@@ -168,6 +168,7 @@ const sellerNavigation: NavItem[] = [
     icon: Layers,
     subItems: [
        { name: 'Bookinfo (Pedidos Venda)', href: '/bookinfo/orders' },
+       { name: 'Campanhas (Planilhas)', href: '/bookinfo/campaigns' },
        { name: 'Bookinfo (Pedidos Compra)', href: '/bookinfo/purchases' },
        { name: 'Automação de Compras', href: '/bookinfo/purchases/automation' }
     ]

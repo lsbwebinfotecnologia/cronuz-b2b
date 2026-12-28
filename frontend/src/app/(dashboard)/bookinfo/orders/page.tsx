@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { getToken } from '@/lib/auth';
-import { Layers, Search, Eye, Calendar, Filter, ArchiveX, CloudDownload, Loader2, DollarSign, Users, ShoppingBag, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Globe, X, RefreshCw, ArrowUpDown } from 'lucide-react';
+import { Layers, Search, Eye, Calendar, Filter, ArchiveX, CloudDownload, Loader2, DollarSign, Users, ShoppingBag, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Globe, X, RefreshCw, ArrowUpDown, FileSpreadsheet } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
 
@@ -53,6 +53,25 @@ export default function BookinfoOrdersPage() {
   const [apiSearchInput, setApiSearchInput] = useState('');
   const [activeApiQuery, setActiveApiQuery] = useState<{ mode: 'cnpj' | 'pedido_cliente'; value: string } | null>(null);
   const [apiScanMeta, setApiScanMeta] = useState<{ scanned: number; available: number; truncated: boolean } | null>(null);
+  const [activeCampaignCnpjs, setActiveCampaignCnpjs] = useState<Record<string, { campaign_id: number; campaign_name: string; pending_units: number; total_units: number }[]>>({});
+  const [activeCampaignsCount, setActiveCampaignsCount] = useState<number>(0);
+
+  useEffect(() => {
+    const loadActiveCampaigns = async () => {
+      try {
+        const token = getToken();
+        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/bookinfo/campaigns/active-cnpjs`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setActiveCampaignCnpjs(data.cnpjs || {});
+          setActiveCampaignsCount(Number(data.active_campaigns_count || 0));
+        }
+      } catch (_) {}
+    };
+    loadActiveCampaigns();
+  }, []);
 
   const fetchOrders = async (
     targetPage = page,
@@ -247,6 +266,19 @@ export default function BookinfoOrdersPage() {
             Gestão e Sincronização de Pedidos B2B
           </p>
         </div>
+
+        <Link
+          href="/bookinfo/campaigns"
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-[13px] font-bold transition shadow-xs"
+        >
+          <FileSpreadsheet className="w-4 h-4" />
+          <span>Campanhas (Planilhas)</span>
+          {activeCampaignsCount > 0 && (
+            <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-xs font-bold">
+              {activeCampaignsCount} ativa{activeCampaignsCount > 1 ? 's' : ''}
+            </span>
+          )}
+        </Link>
 
       </div>
 
@@ -502,8 +534,23 @@ export default function BookinfoOrdersPage() {
                     <tr key={i} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors group">
                       {/* COL 1: Cliente & Identificadores */}
                       <td className="px-6 py-4">
-                        <div className="font-semibold text-slate-900 dark:text-white text-base">
-                            {order.nomeComprador || 'Não informado'}
+                        <div className="font-semibold text-slate-900 dark:text-white text-base flex flex-wrap items-center gap-2">
+                            <span>{order.nomeComprador || 'Não informado'}</span>
+                            {(() => {
+                              const cnpjDigits = String(order.cnpjComprador || '').replace(/\D/g, '');
+                              const matchedCamps = cnpjDigits ? activeCampaignCnpjs[cnpjDigits] : undefined;
+                              if (!matchedCamps || matchedCamps.length === 0) return null;
+                              const titleTip = matchedCamps.map((c) => `${c.campaign_name} (${c.pending_units}/${c.total_units} un. pend.)`).join(' | ');
+                              return (
+                                <span
+                                  title={titleTip}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800"
+                                >
+                                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                                  {matchedCamps.length === 1 ? 'Campanha Ativa' : `${matchedCamps.length} Campanhas Ativas`}
+                                </span>
+                              );
+                            })()}
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 mb-2 flex flex-col sm:flex-row sm:items-center gap-2">
                             <span>CNPJ: {formatCnpj(order.cnpjComprador)}</span>

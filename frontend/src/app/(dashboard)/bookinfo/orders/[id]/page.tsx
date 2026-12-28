@@ -15,6 +15,7 @@ import Link from 'next/link';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
 import { CurrencyInput } from '@/components/CurrencyInput';
+import { BookinfoCampaignConfrontPanel } from '@/components/BookinfoCampaignConfrontPanel';
 
 // ─── Helpers & Constantes ───────────────────────────────────────────────────
 
@@ -215,6 +216,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const [editOriginDiscount, setEditOriginDiscount] = useState<number>(0);
   const [savingOriginEdit, setSavingOriginEdit] = useState(false);
   const [removingItemId, setRemovingItemId] = useState<number | null>(null);
+  const [campaignRefreshKey, setCampaignRefreshKey] = useState<number>(0);
 
   // Estados de loading por ação
   const [isAnalysing,         setIsAnalysing]         = useState(false);
@@ -270,6 +272,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
       if (!res.ok) throw new Error('Falha ao buscar detalhes do pedido');
       const data = await res.json();
       setOrderData(data);
+      setCampaignRefreshKey(prev => prev + 1);
 
       const items: any[] = data.order_internal?.analysed_items || [];
       if (items.length > 0) {
@@ -841,9 +844,9 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     setShowAddItemModal(true);
   };
 
-  const searchHorusCatalog = async (e?: React.FormEvent) => {
+  const searchHorusCatalog = async (e?: React.FormEvent, overrideQuery?: string) => {
     if (e) e.preventDefault();
-    const q = horusCatalogQuery.trim();
+    const q = (overrideQuery !== undefined ? overrideQuery : horusCatalogQuery).trim();
     if (q.length < 2) {
       toast.error('Digite pelo menos 2 caracteres (ISBN ou título) para pesquisar na API do Hórus.');
       return;
@@ -875,6 +878,16 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     } finally {
       setSearchingHorusCatalog(false);
     }
+  };
+
+  const handleQuickSearchIsbn = (isbn: string) => {
+    setHorusCatalogQuery(isbn);
+    setHorusCatalogResults([]);
+    setHorusCatalogSearched(false);
+    setHorusCatalogError(null);
+    setAddItemDrafts({});
+    setShowAddItemModal(true);
+    void searchHorusCatalog(undefined, isbn);
   };
 
   const addItemToOrder = async (item: any) => {
@@ -1898,6 +1911,17 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
         </div>
         )}
       </div>
+
+      {/* ── 3.5. Confronto Automático com Campanhas Ativas (Planilhas Consolidadas) ── */}
+      {(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador) && (
+        <BookinfoCampaignConfrontPanel
+          orderId={String(params.id)}
+          cnpj={String(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador || '')}
+          refreshKey={campaignRefreshKey}
+          canAddMissingItem={Boolean(canEditOriginOrder && isCustomerLinked)}
+          onQuickSearchIsbn={handleQuickSearchIsbn}
+        />
+      )}
 
       {/* ── 4. Painel Principal de Itens e Conferência (Full Width 100%) ── */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden flex flex-col">
