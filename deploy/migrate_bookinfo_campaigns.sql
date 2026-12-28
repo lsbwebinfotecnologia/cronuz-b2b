@@ -3,6 +3,9 @@
 -- e confrontá-las automaticamente na tela de validação de pedidos Bookinfo.
 -- Idempotente (IF NOT EXISTS). PostgreSQL.
 
+ALTER TABLE cmp_settings
+    ADD COLUMN IF NOT EXISTS bookinfo_campaigns_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE TABLE IF NOT EXISTS bookinfo_campaign (
     id SERIAL PRIMARY KEY,
     company_id INTEGER NOT NULL REFERENCES cmp_company(id) ON DELETE CASCADE,

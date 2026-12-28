@@ -3,6 +3,8 @@
 Este roteiro descreve a implantação da funcionalidade de **Campanhas / Planilhas Consolidadas** dentro do módulo **Bookinfo Hub**.
 
 ## 1. O que foi implementado
+- **Flag de ativação por Seller (`cmp_settings.bookinfo_campaigns_enabled`)**:
+  - Desativada por padrão (`FALSE`). O módulo **Campanhas Bookinfo (Planilhas Consolidadas)** aparece no menu, na listagem e no painel de confronto apenas para sellers que tiverem essa flag ativada em **Configurações > Bookinfo** (Master ou Seller).
 - **Novas tabelas PostgreSQL**:
   - `bookinfo_campaign`: cabeçalho da campanha/planilha (`EM_ANDAMENTO` ou `FINALIZADA`), suportando múltiplas campanhas ativas simultaneamente por seller.
   - `bookinfo_campaign_item`: itens consolidados por `(campaign_id, cnpj, isbn13)` somando quantidades repetidas na planilha.

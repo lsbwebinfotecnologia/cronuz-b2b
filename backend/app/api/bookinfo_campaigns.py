@@ -25,6 +25,7 @@ from app.models.bookinfo_campaign import (
     BookinfoCampaignItem,
     BookinfoCampaignOrderLink,
 )
+from app.models.company_settings import CompanySettings
 from app.models.customer import Customer
 from app.models.order import Order, OrderItem
 from app.models.user import User, UserRole
@@ -53,6 +54,19 @@ def _require_seller_or_master(current_user: User) -> int:
     if not current_user.company_id:
         raise HTTPException(status_code=400, detail="Empresa do usuário não identificada.")
     return int(current_user.company_id)
+
+
+def _is_campaigns_module_enabled(db: Session, company_id: int) -> bool:
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == company_id).first()
+    return bool(settings and getattr(settings, "bookinfo_campaigns_enabled", False))
+
+
+def _require_campaigns_module(db: Session, company_id: int) -> None:
+    if not _is_campaigns_module_enabled(db, company_id):
+        raise HTTPException(
+            status_code=403,
+            detail="O módulo 'Campanhas Bookinfo (Planilhas Consolidadas)' não está ativo para esta empresa. Ative-o em Configurações > Bookinfo.",
+        )
 
 
 def _normalize_header(raw: Any) -> str:
@@ -392,6 +406,7 @@ def list_campaigns(
     current_user: User = Depends(get_current_user),
 ):
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
     q = db.query(BookinfoCampaign).filter(BookinfoCampaign.company_id == company_id)
     status_norm = (status or "ALL").strip().upper()
     if status_norm in ("EM_ANDAMENTO", "FINALIZADA"):
@@ -483,6 +498,12 @@ def get_active_campaign_cnpjs(
     uma ou mais campanhas EM_ANDAMENTO aguardando confronto.
     """
     company_id = _require_seller_or_master(current_user)
+    if not _is_campaigns_module_enabled(db, company_id):
+        return {
+            "module_enabled": False,
+            "active_campaigns_count": 0,
+            "cnpjs": {},
+        }
     rows = (
         db.query(
             BookinfoCampaign.id,
@@ -517,6 +538,7 @@ def get_active_campaign_cnpjs(
         )
 
     return {
+        "module_enabled": True,
         "active_campaigns_count": len({r[0] for r in rows}),
         "cnpjs": cnpjs_map,
     }
@@ -535,6 +557,7 @@ async def upload_campaign_spreadsheet(
     por (CNPJ, ISBN) somando as quantidades e cria a campanha em status EM_ANDAMENTO.
     """
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
 
     clean_name = (name or "").strip()
     if not clean_name:
@@ -644,6 +667,7 @@ def get_campaign_detail(
     current_user: User = Depends(get_current_user),
 ):
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
     campaign = (
         db.query(BookinfoCampaign)
         .filter(
@@ -789,6 +813,7 @@ def update_campaign_status(
     current_user: User = Depends(get_current_user),
 ):
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
     new_status = (body.status or "").strip().upper()
     if new_status not in ("EM_ANDAMENTO", "FINALIZADA"):
         raise HTTPException(status_code=400, detail="Status inválido. Use EM_ANDAMENTO ou FINALIZADA.")
@@ -825,6 +850,7 @@ def delete_campaign(
     current_user: User = Depends(get_current_user),
 ):
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
     campaign = (
         db.query(BookinfoCampaign)
         .filter(BookinfoCampaign.id == campaign_id, BookinfoCampaign.company_id == company_id)
@@ -1115,6 +1141,15 @@ async def confront_order_with_active_campaigns(
     para o mesmo CNPJ aguardando análise/confronto.
     """
     company_id = _require_seller_or_master(current_user)
+    if not _is_campaigns_module_enabled(db, company_id):
+        return {
+            "module_enabled": False,
+            "has_active_campaigns": False,
+            "cnpj": _clean_numeric_code(cnpj, pad_cnpj=True),
+            "order_id": str(order_id),
+            "campaigns": [],
+            "other_pending_orders": [],
+        }
     cnpj_hint_clean = _clean_numeric_code(cnpj, pad_cnpj=True)
 
     # Caminho ultra-rápido: se já temos o CNPJ, checa primeiro no PostgreSQL se há alguma campanha ativa para ele
@@ -1390,6 +1425,7 @@ async def reconcile_order_in_campaign(
     Marca os itens deste pedido Bookinfo como conciliados na campanha (idempotente).
     """
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
     campaign = (
         db.query(BookinfoCampaign)
         .filter(BookinfoCampaign.id == campaign_id, BookinfoCampaign.company_id == company_id)
@@ -1471,6 +1507,7 @@ def undo_reconcile_order_in_campaign(
     Desfaz a conciliação de um pedido na campanha e recalcula os saldos pendentes com precisão.
     """
     company_id = _require_seller_or_master(current_user)
+    _require_campaigns_module(db, company_id)
     link = (
         db.query(BookinfoCampaignOrderLink)
         .filter(

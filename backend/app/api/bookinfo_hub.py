@@ -1006,6 +1006,7 @@ async def get_order_detail(
                 "bookinfo_max_consign_client_units": cmp_settings.bookinfo_max_consign_client_units if cmp_settings else None,
                 "bookinfo_allow_partial_fulfill": cmp_settings.bookinfo_allow_partial_fulfill if cmp_settings and cmp_settings.bookinfo_allow_partial_fulfill is not None else True,
                 "bookinfo_allow_edit_origin_order": bool(getattr(cmp_settings, "bookinfo_allow_edit_origin_order", False)),
+                "bookinfo_campaigns_enabled": bool(getattr(cmp_settings, "bookinfo_campaigns_enabled", False)),
                 "has_commercial_supervisor_password": has_commercial_supervisor_password(cmp_settings),
                 "horus_sql_enabled": bool(getattr(cmp_settings, "horus_sql_enabled", False)),
             }

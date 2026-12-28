@@ -1913,7 +1913,7 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
       </div>
 
       {/* ── 3.5. Confronto Automático com Campanhas Ativas (Planilhas Consolidadas) ── */}
-      {(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador) && (
+      {Boolean(orderSettings.bookinfo_campaigns_enabled) && (orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador) && (
         <BookinfoCampaignConfrontPanel
           orderId={String(params.id)}
           cnpj={String(orderData?.customer?.document || orderData?.bookinfo_api?.cnpjComprador || '')}

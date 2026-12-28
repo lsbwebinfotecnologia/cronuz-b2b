@@ -196,6 +196,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
   const [openMenus, setOpenMenus] = useState<Record<string, boolean>>({});
   const [usesHorus, setUsesHorus] = useState(false);
   const [usesBookinfo, setUsesBookinfo] = useState(false);
+  const [bookinfoCampaignsEnabled, setBookinfoCampaignsEnabled] = useState(false);
   const [moduleProducts, setModuleProducts] = useState(true);
   const [moduleOrders, setModuleOrders] = useState(true);
   const [moduleCustomers, setModuleCustomers] = useState(true);
@@ -363,6 +364,7 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
                const data = await res.json();
                setUsesHorus(data.uses_horus || false);
                setUsesBookinfo(data.uses_bookinfo || false);
+               setBookinfoCampaignsEnabled(data.bookinfo_campaigns_enabled || false);
                setModuleProducts(data.module_products ?? true);
                setModuleOrders(data.module_orders ?? true);
                setModuleCustomers(data.module_customers ?? true);
@@ -477,6 +479,12 @@ export function Sidebar({ isMobileOpen = false, onCloseMobile }: SidebarProps) {
       return {
         ...nav,
         subItems: nav.subItems?.filter(sub => sub.name !== 'Promoções')
+      };
+    }
+    if (nav.name === 'Bookinfo' && !bookinfoCampaignsEnabled) {
+      return {
+        ...nav,
+        subItems: nav.subItems?.filter(sub => sub.href !== '/bookinfo/campaigns')
       };
     }
 

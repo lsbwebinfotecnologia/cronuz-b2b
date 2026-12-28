@@ -55,6 +55,7 @@ export default function BookinfoOrdersPage() {
   const [apiScanMeta, setApiScanMeta] = useState<{ scanned: number; available: number; truncated: boolean } | null>(null);
   const [activeCampaignCnpjs, setActiveCampaignCnpjs] = useState<Record<string, { campaign_id: number; campaign_name: string; pending_units: number; total_units: number }[]>>({});
   const [activeCampaignsCount, setActiveCampaignsCount] = useState<number>(0);
+  const [campaignsModuleEnabled, setCampaignsModuleEnabled] = useState<boolean>(false);
 
   useEffect(() => {
     const loadActiveCampaigns = async () => {
@@ -65,6 +66,7 @@ export default function BookinfoOrdersPage() {
         });
         if (res.ok) {
           const data = await res.json();
+          setCampaignsModuleEnabled(Boolean(data.module_enabled));
           setActiveCampaignCnpjs(data.cnpjs || {});
           setActiveCampaignsCount(Number(data.active_campaigns_count || 0));
         }
@@ -267,18 +269,20 @@ export default function BookinfoOrdersPage() {
           </p>
         </div>
 
-        <Link
-          href="/bookinfo/campaigns"
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-[13px] font-bold transition shadow-xs"
-        >
-          <FileSpreadsheet className="w-4 h-4" />
-          <span>Campanhas (Planilhas)</span>
-          {activeCampaignsCount > 0 && (
-            <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-xs font-bold">
-              {activeCampaignsCount} ativa{activeCampaignsCount > 1 ? 's' : ''}
-            </span>
-          )}
-        </Link>
+        {campaignsModuleEnabled && (
+          <Link
+            href="/bookinfo/campaigns"
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-[13px] font-bold transition shadow-xs"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Campanhas (Planilhas)</span>
+            {activeCampaignsCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-xs font-bold">
+                {activeCampaignsCount} ativa{activeCampaignsCount > 1 ? 's' : ''}
+              </span>
+            )}
+          </Link>
+        )}
 
       </div>
 

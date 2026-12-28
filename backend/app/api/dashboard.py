@@ -410,6 +410,7 @@ def get_dashboard_metrics(
         "uses_horus": uses_horus,
         "horus_api_mode": settings.horus_api_mode if settings else 'B2B',
         "uses_bookinfo": uses_bookinfo,
+        "bookinfo_campaigns_enabled": bool(settings and getattr(settings, "bookinfo_campaigns_enabled", False)),
         "module_b2b_native": module_b2b_native,
         "module_horus_erp": module_horus_erp,
         "module_products": module_products,
