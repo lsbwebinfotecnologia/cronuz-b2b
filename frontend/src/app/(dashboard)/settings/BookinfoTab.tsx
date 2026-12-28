@@ -30,6 +30,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
     bookinfo_max_consign_client_units: 10,
     bookinfo_allow_partial_fulfill: true,
     bookinfo_allow_edit_origin_order: false,
+    bookinfo_campaigns_enabled: false,
   });
 
   useEffect(() => {
@@ -86,6 +87,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
           bookinfo_max_consign_client_units: settings.bookinfo_max_consign_client_units ?? 10,
           bookinfo_allow_partial_fulfill: settings.bookinfo_allow_partial_fulfill !== false,
           bookinfo_allow_edit_origin_order: Boolean(settings.bookinfo_allow_edit_origin_order),
+          bookinfo_campaigns_enabled: Boolean(settings.bookinfo_campaigns_enabled),
         });
       } catch (e) {
         console.error('Erro ao buscar configurações do Bookinfo:', e);
@@ -180,6 +182,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
           bookinfo_max_consign_client_units: formData.bookinfo_max_consign_client_units,
           bookinfo_allow_partial_fulfill: formData.bookinfo_allow_partial_fulfill,
           bookinfo_allow_edit_origin_order: formData.bookinfo_allow_edit_origin_order,
+          bookinfo_campaigns_enabled: formData.bookinfo_campaigns_enabled,
         }),
       });
 
@@ -583,6 +586,24 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
                   type="checkbox"
                   name="bookinfo_allow_edit_origin_order"
                   checked={formData.bookinfo_allow_edit_origin_order}
+                  onChange={handleInputChange}
+                  className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-3 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800/70 cursor-pointer md:col-span-3">
+                <div className="pr-3">
+                  <span className="text-xs font-bold text-indigo-900 dark:text-indigo-200 block">
+                    Campanhas Bookinfo (Planilhas Consolidadas)
+                  </span>
+                  <span className="text-xs text-slate-600 dark:text-slate-400">
+                    Habilita o menu Campanhas (Planilhas) para subir planilhas consolidadas (CNPJ + ISBN + Quantidade) em andamento e confrontar automaticamente os pedidos Bookinfo na tela de validação.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  name="bookinfo_campaigns_enabled"
+                  checked={formData.bookinfo_campaigns_enabled}
                   onChange={handleInputChange}
                   className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4 shrink-0"
                 />

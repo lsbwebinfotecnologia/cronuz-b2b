@@ -25,6 +25,7 @@ from app.models import print_point as print_point_models
 from app.models import consignment_draft as consignment_draft_models
 from app.models import email_template as email_template_models
 from app.models import bookinfo_purchase_log as purchase_log_models
+from app.models import bookinfo_campaign as bookinfo_campaign_models
 from app.models import proposal as proposal_models
 from app.models import seller_branch as seller_branch_models
 from app.models import dropship as dropship_models
@@ -71,6 +72,7 @@ from app.api import customer_auth
 from app.api import customer_portal
 from app.api import system_integrators
 from app.api import bookinfo_hub
+from app.api import bookinfo_campaigns
 from app.api import bookinfo_purchases
 from app.api import bookinfo_purchase_logs
 from app.api import services
@@ -181,6 +183,7 @@ order_models.Base.metadata.create_all(bind=engine)
 consignment_draft_models.Base.metadata.create_all(bind=engine)
 email_template_models.Base.metadata.create_all(bind=engine)
 purchase_log_models.Base.metadata.create_all(bind=engine)
+bookinfo_campaign_models.Base.metadata.create_all(bind=engine)
 proposal_models.Base.metadata.create_all(bind=engine)
 seller_branch_models.Base.metadata.create_all(bind=engine)
 order_conference_models.Base.metadata.create_all(bind=engine)
@@ -430,6 +433,7 @@ if _SERVER_ROLE != "horus_api_only":
     app.include_router(company_notes.router, prefix="/company-notes", tags=["company-notes"])
     app.include_router(integrators.router, prefix="/integrators", tags=["integrators"])
     app.include_router(system_integrators.router, prefix="/system-integrators", tags=["system-integrators"])
+    app.include_router(bookinfo_campaigns.router, tags=["bookinfo-campaigns"])
     app.include_router(bookinfo_hub.router, tags=["bookinfo"])
     app.include_router(bookinfo_purchases.router, tags=["bookinfo_purchases"])
     app.include_router(bookinfo_purchase_logs.router, tags=["bookinfo_purchase_logs"])
