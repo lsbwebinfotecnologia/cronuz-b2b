@@ -910,6 +910,10 @@ async def get_order_detail(
                         "consigned_balance": int(getattr(it, "consigned_balance", 0) or 0),
                         "has_erp_registration": getattr(it, "has_erp_registration", True),
                         "analysed_at": it.analysed_at.isoformat() if it.analysed_at else None,
+                        "is_manual_added": bool(getattr(it, "is_manual_added", False)),
+                        "manual_edited": bool(getattr(it, "manual_edited", False)),
+                        "original_quantity_requested": getattr(it, "original_quantity_requested", None),
+                        "original_partner_discount": float(it.original_partner_discount) if getattr(it, "original_partner_discount", None) is not None else None,
                     }
                     for it in analysed_items_db
                 ]
@@ -1001,6 +1005,7 @@ async def get_order_detail(
                 "bookinfo_check_existing_consign_balance": cmp_settings.bookinfo_check_existing_consign_balance if cmp_settings else False,
                 "bookinfo_max_consign_client_units": cmp_settings.bookinfo_max_consign_client_units if cmp_settings else None,
                 "bookinfo_allow_partial_fulfill": cmp_settings.bookinfo_allow_partial_fulfill if cmp_settings and cmp_settings.bookinfo_allow_partial_fulfill is not None else True,
+                "bookinfo_allow_edit_origin_order": bool(getattr(cmp_settings, "bookinfo_allow_edit_origin_order", False)),
                 "has_commercial_supervisor_password": has_commercial_supervisor_password(cmp_settings),
                 "horus_sql_enabled": bool(getattr(cmp_settings, "horus_sql_enabled", False)),
             }
@@ -1885,6 +1890,7 @@ async def evaluate_submit(
                         db_item.quantity = qty_efetiva
                         db_item.quantity_fulfilled = qty_efetiva
                         db_item.partner_situation = sit
+                        db_item.partner_discount = disc_efetivo
                         if preco_capa > 0:
                             db_item.price_gross = preco_capa
                             unit_net = round(preco_capa * (1.0 - (disc_efetivo / 100.0)), 2)
@@ -2884,6 +2890,543 @@ async def update_item_situation(
         "old_situation": old_situation,
         "new_situation": payload.situation,
     }
+
+
+# ── Módulo: Alterar Pedido Origem (Bookinfo) — Pesquisa 100% via API Hórus (Busca_AcervoB2B) ──
+
+def _parse_horus_num(val: Any) -> float:
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def _classify_item_stock(qty_req: int, avail_qty: int, min_buffer: int = 0, allow_partial: bool = True) -> tuple[str, int, str]:
+    effective_stock = max(0, int(avail_qty or 0) - max(0, int(min_buffer or 0)))
+    if effective_stock >= qty_req:
+        return "reservado_total", qty_req, "Estoque disponível no Hórus"
+    if effective_stock > 0 and allow_partial:
+        return "atendimento_parcial_sem_reserva", effective_stock, f"Atendimento parcial ({effective_stock} de {qty_req} disponíveis)"
+    return "sem_estoque", 0, "Sem estoque disponível no Hórus"
+
+
+def _recalculate_local_order_totals(db: Session, local_order: Order) -> float:
+    all_items = db.query(OrderItem).filter(OrderItem.order_id == local_order.id).all()
+    total = 0.0
+    cut_sits = {"sem_estoque", "esgotado", "fora_catalogo", "item_nao_comercializado", "item_rejeitado", "sem_cadastro_erp"}
+    for it in all_items:
+        sit = str(it.partner_situation or "").lower()
+        if sit in cut_sits:
+            continue
+        total += float(it.total_price or 0.0)
+    total_r = round(total, 2)
+    local_order.subtotal = total_r
+    local_order.total = total_r
+    return total_r
+
+
+class AddBookinfoOriginItemRequest(BaseModel):
+    isbn13: str
+    quantity: int = 1
+    partner_discount: Optional[float] = None
+    name: Optional[str] = None
+    brand: Optional[str] = None
+    price_gross: Optional[float] = None
+    discount_allowed: Optional[float] = None
+    available_qty: Optional[int] = None
+    consigned_balance: Optional[int] = None
+
+
+class EditBookinfoOriginItemRequest(BaseModel):
+    quantity: Optional[int] = None
+    partner_discount: Optional[float] = None
+
+
+@router.get("/orders/{order_id}/horus-catalog-search")
+async def search_horus_catalog_for_bookinfo_order(
+    order_id: str,
+    q: str = Query(..., min_length=2),
+    limit: int = Query(20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Pesquisa itens no catálogo do Hórus ERP 100% via API REST (`Busca_AcervoB2B` — mesmo motor
+    do Storefront B2B), retornando Preço Capa, Desconto Padrão do Cliente (`VLR_DESC_CLI`) e Saldo Disponível.
+    Requer módulo `bookinfo_allow_edit_origin_order` ativo para a empresa.
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+    if not settings or not getattr(settings, "bookinfo_allow_edit_origin_order", False):
+        raise HTTPException(
+            status_code=403,
+            detail="O módulo 'Alterar Pedido Origem (Bookinfo)' não está habilitado para esta empresa.",
+        )
+    if not settings.horus_url:
+        raise HTTPException(status_code=400, detail="API do Hórus ERP não configurada para esta empresa.")
+
+    local_order = db.query(Order).filter(
+        Order.company_id == current_user.company_id,
+        Order.external_id == order_id,
+        Order.origin == "bookinfo",
+    ).first()
+
+    customer_cnpj = ""
+    if local_order and local_order.customer_id:
+        cust = db.query(Customer).filter(Customer.id == local_order.customer_id).first()
+        if cust and cust.document:
+            customer_cnpj = cust.document
+
+    if not customer_cnpj:
+        async with get_bookinfo_client(current_user.company_id, db) as bk_client:
+            bk_resp = await bk_client.get(f"/pedido/{order_id}")
+            if bk_resp.status_code == 200:
+                customer_cnpj = str(bk_resp.json().get("cnpjComprador") or "")
+
+    id_doc, id_guid = await _get_horus_customer_context(db, current_user.company_id, customer_cnpj, settings)
+    if not id_guid:
+        raise HTTPException(
+            status_code=400,
+            detail="Cliente sem vínculo/ID_GUID no Hórus ERP. Vincule o cliente primeiro antes de pesquisar itens.",
+        )
+
+    term_clean = q.strip()
+    digits_only = "".join(filter(str.isdigit, term_clean))
+    is_isbn_like = bool(digits_only) and len(digits_only) >= 8 and digits_only == term_clean.replace("-", "").replace(" ", "")
+
+    horus_prod = HorusProducts(db, current_user.company_id)
+    try:
+        if is_isbn_like:
+            raw = await horus_prod.busca_acervo_b2b(
+                id_doc=id_doc,
+                id_guid=id_guid,
+                term=digits_only,
+                search_option="BARRAS_ISBN",
+                limit=limit,
+            )
+        else:
+            raw = await horus_prod.busca_acervo_b2b(
+                id_doc=id_doc,
+                id_guid=id_guid,
+                term=term_clean,
+                search_option="NOM_ITEM",
+                limit=limit,
+            )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Erro ao pesquisar acervo na API do Hórus: {str(e)}")
+    finally:
+        await horus_prod.close()
+
+    rows = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+    results = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("Falha"):
+            continue
+        isbn = str(row.get("BARRAS_ISBN") or row.get("COD_BARRA_ITEM") or row.get("ISBN") or "").strip()
+        if not isbn:
+            continue
+        gross = _parse_horus_num(row.get("VLR_CAPA") or row.get("VLR_PRECO_CAPA") or row.get("PRECO_CAPA"))
+        disc_cli = _parse_horus_num(row.get("VLR_DESC_CLI") or row.get("PER_DESCONTO") or row.get("DESCONTO"))
+        if disc_cli <= 0 and gross > 0:
+            vlr_liq_api = _parse_horus_num(row.get("VLR_LIQUIDO"))
+            if 0 < vlr_liq_api < gross:
+                disc_cli = round((1.0 - (vlr_liq_api / gross)) * 100.0, 2)
+        net_price = round(gross * (1.0 - (disc_cli / 100.0)), 2) if gross > 0 else 0.0
+        avail = int(_parse_horus_num(row.get("SALDO_DISPONIVEL") or row.get("QTD_SALDO") or 0))
+        consig = int(_parse_horus_num(row.get("REMESSA") or row.get("SALDO_CONSIGNADO") or 0))
+
+        results.append({
+            "cod_item": row.get("COD_ITEM"),
+            "isbn13": isbn,
+            "name": str(row.get("NOM_ITEM") or row.get("TITULO") or f"ISBN {isbn}").strip(),
+            "brand": str(row.get("NOM_EDITORA") or row.get("EDITORA") or "").strip(),
+            "price_gross": round(gross, 2),
+            "discount_allowed": round(disc_cli, 2),
+            "price_net": net_price,
+            "available_qty": max(0, avail),
+            "consigned_balance": max(0, consig),
+        })
+
+    return {"items": results, "total": len(results)}
+
+
+@router.post("/orders/{order_id}/items/add")
+async def add_item_to_bookinfo_origin_order(
+    order_id: str,
+    payload: AddBookinfoOriginItemRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Adiciona um novo item ao pedido Bookinfo (ou soma quantidade se o ISBN já existir),
+    usando dados e desconto padrão do cliente via API REST do Hórus (`Busca_AcervoB2B`),
+    com suporte a desconto manual e rastreamento explícito Original vs. Manual.
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+    if not settings or not getattr(settings, "bookinfo_allow_edit_origin_order", False):
+        raise HTTPException(
+            status_code=403,
+            detail="O módulo 'Alterar Pedido Origem (Bookinfo)' não está habilitado para esta empresa.",
+        )
+
+    local_order = db.query(Order).filter(
+        Order.company_id == current_user.company_id,
+        Order.external_id == order_id,
+        Order.origin == "bookinfo",
+    ).first()
+    if not local_order:
+        raise HTTPException(
+            status_code=400,
+            detail="Receba ou analise o pedido primeiro para criar o espelho local antes de adicionar itens.",
+        )
+    if local_order.horus_pedido_venda:
+        raise HTTPException(status_code=400, detail="Pedido já enviado ao Hórus ERP. Alterações bloqueadas.")
+    if str(local_order.status or "").upper() in ("CANCELLED", "CANCELADO", "FATURADO", "CONCLUIDO"):
+        raise HTTPException(status_code=400, detail="Pedido já encerrado/cancelado. Não é possível adicionar itens.")
+
+    isbn_clean = "".join(filter(str.isdigit, str(payload.isbn13 or ""))) or str(payload.isbn13 or "").strip()
+    if not isbn_clean:
+        raise HTTPException(status_code=400, detail="ISBN inválido.")
+    qty_add = int(payload.quantity or 0)
+    if qty_add < 1:
+        raise HTTPException(status_code=400, detail="A quantidade deve ser maior ou igual a 1.")
+
+    # Busca dados oficiais na API do Hórus caso algum campo não tenha vindo preenchido
+    item_name = (payload.name or "").strip()
+    item_brand = (payload.brand or "").strip()
+    price_gross = float(payload.price_gross or 0.0)
+    discount_allowed = float(payload.discount_allowed or 0.0)
+    avail_qty = int(payload.available_qty) if payload.available_qty is not None else None
+    consig_bal = int(payload.consigned_balance or 0)
+
+    if price_gross <= 0 or avail_qty is None or not item_name:
+        cust = db.query(Customer).filter(Customer.id == local_order.customer_id).first() if local_order.customer_id else None
+        id_doc, id_guid = await _get_horus_customer_context(
+            db, current_user.company_id, cust.document if cust else "", settings
+        )
+        if id_guid and settings.horus_url:
+            horus_prod = HorusProducts(db, current_user.company_id)
+            try:
+                raw = await horus_prod.busca_acervo_b2b(
+                    id_doc=id_doc,
+                    id_guid=id_guid,
+                    term=isbn_clean,
+                    search_option="BARRAS_ISBN",
+                    limit=5,
+                )
+                rows = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+                match_row = next((r for r in rows if isinstance(r, dict) and not r.get("Falha")), None)
+                if match_row:
+                    item_name = item_name or str(match_row.get("NOM_ITEM") or f"ISBN {isbn_clean}").strip()
+                    item_brand = item_brand or str(match_row.get("NOM_EDITORA") or "").strip()
+                    if price_gross <= 0:
+                        price_gross = round(_parse_horus_num(match_row.get("VLR_CAPA")), 2)
+                    if discount_allowed <= 0:
+                        discount_allowed = round(_parse_horus_num(match_row.get("VLR_DESC_CLI")), 2)
+                    if avail_qty is None:
+                        avail_qty = max(0, int(_parse_horus_num(match_row.get("SALDO_DISPONIVEL"))))
+                    consig_bal = max(0, int(_parse_horus_num(match_row.get("REMESSA") or match_row.get("SALDO_CONSIGNADO") or 0)))
+            finally:
+                await horus_prod.close()
+
+    avail_qty = max(0, int(avail_qty or 0))
+    chosen_discount = (
+        round(float(payload.partner_discount), 2)
+        if payload.partner_discount is not None
+        else round(discount_allowed, 2)
+    )
+    if chosen_discount < 0 or chosen_discount > 100:
+        raise HTTPException(status_code=400, detail="Desconto deve estar entre 0% e 100%.")
+
+    min_buffer = int(getattr(settings, "bookinfo_min_stock_buffer", 0) or 0)
+    allow_partial = bool(getattr(settings, "bookinfo_allow_partial_fulfill", True))
+    operator_tag = (current_user.name or current_user.email or "Operador").strip()
+
+    existing_item = db.query(OrderItem).filter(
+        OrderItem.order_id == local_order.id,
+        OrderItem.ean_isbn == isbn_clean,
+    ).first()
+
+    if existing_item:
+        if existing_item.original_quantity_requested is None and not getattr(existing_item, "is_manual_added", False):
+            existing_item.original_quantity_requested = int(existing_item.quantity_requested or 0)
+        if payload.partner_discount is not None and existing_item.original_partner_discount is None and not getattr(existing_item, "is_manual_added", False):
+            existing_item.original_partner_discount = float(existing_item.partner_discount or 0.0)
+
+        old_qty = int(existing_item.quantity_requested or 0)
+        new_qty = old_qty + qty_add
+        existing_item.quantity_requested = new_qty
+        if price_gross > 0:
+            existing_item.price_gross = price_gross
+        if discount_allowed > 0:
+            existing_item.discount_allowed = discount_allowed
+        if payload.partner_discount is not None:
+            existing_item.partner_discount = chosen_discount
+        existing_item.available_qty = avail_qty
+
+        sit, fulf_qty, sit_desc = _classify_item_stock(new_qty, avail_qty, min_buffer, allow_partial)
+        eff_gross = float(existing_item.price_gross or 0.0)
+        eff_disc = float(existing_item.partner_discount or 0.0)
+        unit_net = round(eff_gross * (1.0 - (eff_disc / 100.0)), 2) if eff_gross > 0 else float(existing_item.unit_price or 0.0)
+
+        existing_item.partner_situation = sit
+        existing_item.quantity = fulf_qty
+        existing_item.quantity_fulfilled = fulf_qty
+        existing_item.unit_price = unit_net
+        existing_item.total_price = round(unit_net * fulf_qty, 2)
+        existing_item.manual_edited = True
+        existing_item.sit_manual_change = True
+        existing_item.situation_detail = f"Quantidade acrescida manualmente ({old_qty} → {new_qty}) por {operator_tag} | {sit_desc}"
+        existing_item.analysed_at = datetime.utcnow()
+        target_item = existing_item
+        log_note = f"Alteração pedido origem: ISBN {isbn_clean} teve quantidade aumentada de {old_qty} para {new_qty} (desc. {eff_disc:.2f}%) por {operator_tag}."
+        action_type = "incremented"
+    else:
+        sit, fulf_qty, sit_desc = _classify_item_stock(qty_add, avail_qty, min_buffer, allow_partial)
+        unit_net = round(price_gross * (1.0 - (chosen_discount / 100.0)), 2) if price_gross > 0 else 0.0
+        target_item = OrderItem(
+            order_id=local_order.id,
+            ean_isbn=isbn_clean,
+            name=item_name or f"ISBN {isbn_clean}",
+            brand=item_brand or None,
+            quantity=fulf_qty,
+            quantity_requested=qty_add,
+            quantity_fulfilled=fulf_qty,
+            available_qty=avail_qty,
+            price_gross=price_gross,
+            unit_price=unit_net,
+            total_price=round(unit_net * fulf_qty, 2),
+            discount_allowed=discount_allowed,
+            partner_discount=chosen_discount,
+            partner_situation=sit,
+            situation_detail=f"Adicionado manualmente via API Hórus por {operator_tag} | {sit_desc}",
+            sit_manual_change=True,
+            has_erp_registration=True,
+            partner_item_id=None,
+            consigned_balance=consig_bal,
+            analysed_at=datetime.utcnow(),
+            is_manual_added=True,
+            manual_edited=True,
+            original_quantity_requested=0,
+            original_partner_discount=None,
+        )
+        db.add(target_item)
+        log_note = (
+            f"Alteração pedido origem: item ISBN {isbn_clean} ({target_item.name}) adicionado manualmente "
+            f"(qtd {qty_add}, desc. {chosen_discount:.2f}%, padrão Hórus {discount_allowed:.2f}%) por {operator_tag}."
+        )
+        action_type = "added"
+
+    # Se já havia sido processado na Bookinfo, sinaliza pendente de reprocessamento
+    if local_order.validated_items_partner:
+        local_order.validated_items_partner = False
+
+    db.flush()
+    _recalculate_local_order_totals(db, local_order)
+    db.add(
+        OrderLog(
+            order_id=local_order.id,
+            old_status=local_order.status,
+            new_status=local_order.status,
+            note=log_note,
+        )
+    )
+    db.commit()
+    db.refresh(target_item)
+
+    return {
+        "success": True,
+        "action": action_type,
+        "message": (
+            f"Item '{target_item.name}' adicionado ao pedido com sucesso!"
+            if action_type == "added"
+            else f"Quantidade de '{target_item.name}' atualizada para {target_item.quantity_requested} un!"
+        ),
+        "item_id": target_item.id,
+    }
+
+
+@router.patch("/orders/{order_id}/items/{item_id}/edit")
+async def edit_bookinfo_origin_item(
+    order_id: str,
+    item_id: int,
+    payload: EditBookinfoOriginItemRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Permite alterar quantidade e/ou desconto de um item do pedido Bookinfo (guardando os valores
+    originais em original_quantity_requested e original_partner_discount para auditoria).
+    Requer módulo `bookinfo_allow_edit_origin_order` ativo.
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+    if not settings or not getattr(settings, "bookinfo_allow_edit_origin_order", False):
+        raise HTTPException(
+            status_code=403,
+            detail="O módulo 'Alterar Pedido Origem (Bookinfo)' não está habilitado para esta empresa.",
+        )
+
+    local_order = db.query(Order).filter(
+        Order.company_id == current_user.company_id,
+        Order.external_id == order_id,
+        Order.origin == "bookinfo",
+    ).first()
+    if not local_order:
+        raise HTTPException(status_code=404, detail="Pedido não encontrado.")
+    if local_order.horus_pedido_venda:
+        raise HTTPException(status_code=400, detail="Pedido já integrado ao Hórus ERP. Alterações bloqueadas.")
+    if str(local_order.status or "").upper() in ("CANCELLED", "CANCELADO", "FATURADO", "CONCLUIDO"):
+        raise HTTPException(status_code=400, detail="Pedido já encerrado/cancelado. Alterações bloqueadas.")
+
+    item = db.query(OrderItem).filter(
+        OrderItem.id == item_id,
+        OrderItem.order_id == local_order.id,
+    ).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item não encontrado.")
+
+    changes = []
+    operator_tag = (current_user.name or current_user.email or "Operador").strip()
+
+    if payload.quantity is not None:
+        new_qty = int(payload.quantity)
+        if new_qty < 1:
+            raise HTTPException(status_code=400, detail="A quantidade deve ser no mínimo 1.")
+        old_qty = int(item.quantity_requested or 0)
+        if new_qty != old_qty:
+            if item.original_quantity_requested is None and not getattr(item, "is_manual_added", False):
+                item.original_quantity_requested = old_qty
+            item.quantity_requested = new_qty
+            min_buffer = int(getattr(settings, "bookinfo_min_stock_buffer", 0) or 0)
+            allow_partial = bool(getattr(settings, "bookinfo_allow_partial_fulfill", True))
+            sit, fulf_qty, _ = _classify_item_stock(new_qty, int(item.available_qty or 0), min_buffer, allow_partial)
+            item.partner_situation = sit
+            item.quantity = fulf_qty
+            item.quantity_fulfilled = fulf_qty
+            item.manual_edited = True
+            item.sit_manual_change = True
+            changes.append(f"Qtd {old_qty}→{new_qty}")
+
+    if payload.partner_discount is not None:
+        new_disc = round(float(payload.partner_discount), 2)
+        if new_disc < 0 or new_disc > 100:
+            raise HTTPException(status_code=400, detail="Desconto deve estar entre 0% e 100%.")
+        old_disc = round(float(item.partner_discount or 0.0), 2)
+        if abs(new_disc - old_disc) > 0.001:
+            if item.original_partner_discount is None and not getattr(item, "is_manual_added", False):
+                item.original_partner_discount = old_disc
+            item.partner_discount = new_disc
+            item.manual_edited = True
+            changes.append(f"Desc {old_disc:.2f}%→{new_disc:.2f}%")
+
+    if not changes:
+        return {"success": True, "message": "Nenhuma alteração aplicada.", "item_id": item.id}
+
+    eff_gross = float(item.price_gross or 0.0)
+    eff_disc = float(item.partner_discount or 0.0)
+    unit_net = round(eff_gross * (1.0 - (eff_disc / 100.0)), 2) if eff_gross > 0 else float(item.unit_price or 0.0)
+    eff_qty = int(item.quantity_fulfilled if item.quantity_fulfilled is not None else item.quantity or 0)
+    item.unit_price = unit_net
+    item.total_price = round(unit_net * eff_qty, 2)
+    item.situation_detail = f"Alterado manualmente ({', '.join(changes)}) por {operator_tag}"
+
+    if local_order.validated_items_partner:
+        local_order.validated_items_partner = False
+
+    _recalculate_local_order_totals(db, local_order)
+    db.add(
+        OrderLog(
+            order_id=local_order.id,
+            old_status=local_order.status,
+            new_status=local_order.status,
+            note=f"Alteração pedido origem: ISBN {item.ean_isbn} ({', '.join(changes)}) por {operator_tag}.",
+        )
+    )
+    db.commit()
+    db.refresh(item)
+
+    return {
+        "success": True,
+        "message": f"Item atualizado ({', '.join(changes)}) com sucesso!",
+        "item_id": item.id,
+        "quantity_requested": item.quantity_requested,
+        "partner_discount": float(item.partner_discount or 0.0),
+        "partner_situation": item.partner_situation,
+    }
+
+
+@router.delete("/orders/{order_id}/items/{item_id}")
+async def remove_manual_bookinfo_origin_item(
+    order_id: str,
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Remove um item adicionado manualmente (nunca remove itens originais vindos da Bookinfo).
+    """
+    if current_user.type not in [UserRole.MASTER, UserRole.SELLER]:
+        raise HTTPException(status_code=403, detail="Acesso restrito.")
+
+    settings = db.query(CompanySettings).filter(CompanySettings.company_id == current_user.company_id).first()
+    if not settings or not getattr(settings, "bookinfo_allow_edit_origin_order", False):
+        raise HTTPException(status_code=403, detail="Módulo 'Alterar Pedido Origem (Bookinfo)' não habilitado.")
+
+    local_order = db.query(Order).filter(
+        Order.company_id == current_user.company_id,
+        Order.external_id == order_id,
+        Order.origin == "bookinfo",
+    ).first()
+    if not local_order:
+        raise HTTPException(status_code=404, detail="Pedido não encontrado.")
+    if local_order.horus_pedido_venda:
+        raise HTTPException(status_code=400, detail="Pedido já integrado ao Hórus ERP. Remoção bloqueada.")
+
+    item = db.query(OrderItem).filter(
+        OrderItem.id == item_id,
+        OrderItem.order_id == local_order.id,
+    ).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item não encontrado.")
+    if not getattr(item, "is_manual_added", False):
+        raise HTTPException(
+            status_code=400,
+            detail="Itens originais da Bookinfo não podem ser excluídos — altere a situação para Rejeitado/Sem Estoque se necessário.",
+        )
+
+    isbn_rem = item.ean_isbn
+    name_rem = item.name
+    operator_tag = (current_user.name or current_user.email or "Operador").strip()
+    db.delete(item)
+    db.flush()
+    _recalculate_local_order_totals(db, local_order)
+    db.add(
+        OrderLog(
+            order_id=local_order.id,
+            old_status=local_order.status,
+            new_status=local_order.status,
+            note=f"Item adicionado manualmente removido: ISBN {isbn_rem} ({name_rem}) por {operator_tag}.",
+        )
+    )
+    db.commit()
+    return {"success": True, "message": f"Item '{name_rem}' removido do pedido."}
 
 
 @router.post("/orders/{order_id}/analyse-post-conference")

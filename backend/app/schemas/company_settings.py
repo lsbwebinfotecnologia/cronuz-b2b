@@ -30,6 +30,7 @@ class CompanySettingsBase(BaseModel):
     bookinfo_check_existing_consign_balance: Optional[bool] = False
     bookinfo_max_consign_client_units: Optional[int] = 10
     bookinfo_allow_partial_fulfill: Optional[bool] = True
+    bookinfo_allow_edit_origin_order: Optional[bool] = False
     metabooks_api_key: Optional[str] = None
     cover_image_base_url: Optional[str] = None
     cover_image_secondary_base_url: Optional[str] = None

@@ -48,6 +48,7 @@ class CompanySettings(Base):
     bookinfo_check_existing_consign_balance = Column(Boolean, default=False, nullable=False) # Checa saldo consignado atual com cliente
     bookinfo_max_consign_client_units = Column(Integer, default=10, nullable=False) # Teto maximo de unidades consignadas por cliente
     bookinfo_allow_partial_fulfill = Column(Boolean, default=True, nullable=False) # Permite atendimento parcial nas regras
+    bookinfo_allow_edit_origin_order = Column(Boolean, default=False, server_default="false", nullable=False) # Permite alterar pedido origem Bookinfo (adicionar itens via API Horus e aumentar quantidades)
     metabooks_api_key = Column(String(255), nullable=True)
     cover_image_base_url = Column(String(500), nullable=True)
     cover_image_secondary_base_url = Column(String(500), nullable=True)
