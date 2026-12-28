@@ -103,6 +103,12 @@ class OrderItem(Base):
     consigned_balance = Column(Integer, nullable=False, default=0)        # Saldo consignado no cliente (campo REMESSA Horus)
     analysed_at       = Column(DateTime, nullable=True)      # Timestamp da última análise
 
+    # --- Auditoria: Alteração de Pedido Origem (Bookinfo) ---
+    is_manual_added             = Column(Boolean, nullable=False, default=False, server_default="false")
+    manual_edited               = Column(Boolean, nullable=False, default=False, server_default="false")
+    original_quantity_requested = Column(Integer, nullable=True)
+    original_partner_discount   = Column(Numeric(8, 4), nullable=True)
+
     # Relationships
     order = relationship("Order", back_populates="items")
     product = relationship("Product")

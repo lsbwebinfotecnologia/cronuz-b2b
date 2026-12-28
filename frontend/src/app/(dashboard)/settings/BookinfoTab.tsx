@@ -29,6 +29,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
     bookinfo_check_existing_consign_balance: false,
     bookinfo_max_consign_client_units: 10,
     bookinfo_allow_partial_fulfill: true,
+    bookinfo_allow_edit_origin_order: false,
   });
 
   useEffect(() => {
@@ -84,6 +85,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
           bookinfo_check_existing_consign_balance: settings.bookinfo_check_existing_consign_balance || false,
           bookinfo_max_consign_client_units: settings.bookinfo_max_consign_client_units ?? 10,
           bookinfo_allow_partial_fulfill: settings.bookinfo_allow_partial_fulfill !== false,
+          bookinfo_allow_edit_origin_order: Boolean(settings.bookinfo_allow_edit_origin_order),
         });
       } catch (e) {
         console.error('Erro ao buscar configurações do Bookinfo:', e);
@@ -177,6 +179,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
           bookinfo_check_existing_consign_balance: formData.bookinfo_check_existing_consign_balance,
           bookinfo_max_consign_client_units: formData.bookinfo_max_consign_client_units,
           bookinfo_allow_partial_fulfill: formData.bookinfo_allow_partial_fulfill,
+          bookinfo_allow_edit_origin_order: formData.bookinfo_allow_edit_origin_order,
         }),
       });
 
@@ -556,7 +559,7 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
                   <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 block">
                     Permitir Atendimento Parcial
                   </span>
-                  <span className="text-[11px] text-slate-400">Atende quantidade disponível</span>
+                  <span className="text-xs text-slate-400">Atende quantidade disponível</span>
                 </div>
                 <input
                   type="checkbox"
@@ -564,6 +567,24 @@ export function BookinfoTab({ companyIdProp }: { companyIdProp?: number } = {}) 
                   checked={formData.bookinfo_allow_partial_fulfill}
                   onChange={handleInputChange}
                   className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-3 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800/70 cursor-pointer md:col-span-3">
+                <div className="pr-3">
+                  <span className="text-xs font-bold text-indigo-900 dark:text-indigo-200 block">
+                    Alterar Pedido Origem (Bookinfo)
+                  </span>
+                  <span className="text-xs text-slate-600 dark:text-slate-400">
+                    Libera na tela de validação do pedido a inclusão de novos itens (pesquisa 100% via API Hórus) e o aumento/ajuste de quantidades antes do envio ao Hórus ERP.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  name="bookinfo_allow_edit_origin_order"
+                  checked={formData.bookinfo_allow_edit_origin_order}
+                  onChange={handleInputChange}
+                  className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4 shrink-0"
                 />
               </label>
             </div>

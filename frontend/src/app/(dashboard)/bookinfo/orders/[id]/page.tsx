@@ -9,7 +9,7 @@ import {
   Sparkles, RefreshCw, Lock, Clock, ArrowUpDown,
   Search, ArrowUp, ArrowDown, SlidersHorizontal, FileSpreadsheet,
   Send, Check, X, ExternalLink, RotateCcw, XCircle, FileText, Download,
-  ShieldCheck, Eye, EyeOff, CloudDownload, Truck, Landmark
+  ShieldCheck, Eye, EyeOff, CloudDownload, Truck, Landmark, Plus, Pencil, Trash2, Zap
 } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
@@ -184,6 +184,37 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     tipo_frete: '',
   });
   const [transpSearch, setTranspSearch] = useState('');
+
+  // Modal: Fluxo Sequencial em 1 Clique (Executar Fluxo)
+  type FlowStepStatus = 'pending' | 'running' | 'done' | 'skipped' | 'error';
+  interface FlowStepItem {
+    key: string;
+    label: string;
+    status: FlowStepStatus;
+    detail?: string;
+  }
+  const [showAutoFlowModal, setShowAutoFlowModal] = useState(false);
+  const [autoFlowRunning, setAutoFlowRunning] = useState(false);
+  const [autoFlowFinished, setAutoFlowFinished] = useState(false);
+  const [autoFlowUseOrderDiscount, setAutoFlowUseOrderDiscount] = useState(false);
+  const [autoFlowSupervisorPwd, setAutoFlowSupervisorPwd] = useState('');
+  const [autoFlowSteps, setAutoFlowSteps] = useState<FlowStepItem[]>([]);
+
+  // Módulo: Alterar Pedido Origem (Bookinfo) — Busca API Hórus, Adicionar & Editar Item
+  const [showAddItemModal, setShowAddItemModal] = useState(false);
+  const [horusCatalogQuery, setHorusCatalogQuery] = useState('');
+  const [horusCatalogResults, setHorusCatalogResults] = useState<any[]>([]);
+  const [searchingHorusCatalog, setSearchingHorusCatalog] = useState(false);
+  const [horusCatalogSearched, setHorusCatalogSearched] = useState(false);
+  const [horusCatalogError, setHorusCatalogError] = useState<string | null>(null);
+  const [addItemDrafts, setAddItemDrafts] = useState<Record<string, { qty: number; discount: number }>>({});
+  const [addingItemIsbn, setAddingItemIsbn] = useState<string | null>(null);
+
+  const [editingOriginItem, setEditingOriginItem] = useState<any | null>(null);
+  const [editOriginQty, setEditOriginQty] = useState<number>(1);
+  const [editOriginDiscount, setEditOriginDiscount] = useState<number>(0);
+  const [savingOriginEdit, setSavingOriginEdit] = useState(false);
+  const [removingItemId, setRemovingItemId] = useState<number | null>(null);
 
   // Estados de loading por ação
   const [isAnalysing,         setIsAnalysing]         = useState(false);
@@ -613,6 +644,326 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
     }
   };
 
+  // ── Fluxo Sequencial Seguro (1 Clique com Barra de Progresso) ─────────────
+  const handleOpenAutoFlowModal = () => {
+    const postConf = orderData?.settings?.bookinfo_analysis_timing === 'AFTER_CONFERENCE';
+    const initialSteps: FlowStepItem[] = postConf
+      ? [
+          { key: 'link_customer', label: '1. Verificar / Vincular Cliente no ERP Hórus', status: 'pending' },
+          { key: 'ack', label: '2. Receber Pedido na Bookinfo', status: 'pending' },
+          { key: 'analyse', label: '3. Pré-Analisar Itens na API do Hórus', status: 'pending' },
+          { key: 'send_horus', label: '4. Enviar Pedido ao Hórus ERP', status: 'pending' },
+        ]
+      : [
+          { key: 'link_customer', label: '1. Verificar / Vincular Cliente no ERP Hórus', status: 'pending' },
+          { key: 'ack', label: '2. Receber Pedido na Bookinfo', status: 'pending' },
+          { key: 'analyse', label: '3. Analisar Itens na API do Hórus', status: 'pending' },
+          { key: 'process_bookinfo', label: '4. Processar Avaliação na Bookinfo', status: 'pending' },
+          { key: 'send_horus', label: '5. Enviar Pedido ao Hórus ERP', status: 'pending' },
+        ];
+    setAutoFlowSteps(initialSteps);
+    setAutoFlowRunning(false);
+    setAutoFlowFinished(false);
+    setAutoFlowUseOrderDiscount(false);
+    setAutoFlowSupervisorPwd('');
+    setShowAutoFlowModal(true);
+  };
+
+  const runSequentialFlow = async () => {
+    if (autoFlowUseOrderDiscount && !autoFlowSupervisorPwd.trim()) {
+      toast.error('Informe a Senha de Supervisor Comercial para enviar com desconto do pedido (VLR_LIQUIDO).');
+      return;
+    }
+
+    const token = getToken();
+    const postConf = orderData?.settings?.bookinfo_analysis_timing === 'AFTER_CONFERENCE';
+    const updateStep = (key: string, status: FlowStepStatus, detail?: string) => {
+      setAutoFlowSteps((prev) => prev.map((s) => (s.key === key ? { ...s, status, detail } : s)));
+    };
+
+    setAutoFlowRunning(true);
+    setAutoFlowFinished(false);
+
+    try {
+      // Recarrega estado fresco do pedido antes de iniciar
+      const freshRes = await fetch(`${API}/bookinfo/orders/${params.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!freshRes.ok) throw new Error('Falha ao consultar dados atuais do pedido.');
+      let latestData = await freshRes.json();
+      let currentItems: any[] = latestData?.order_internal?.analysed_items || [];
+      const rawCnpj = String(latestData?.customer?.document || latestData?.bookinfo_api?.cnpjComprador || '').replace(/\D/g, '');
+
+      // ETAPA 1: Verificar / Vincular Cliente ERP
+      updateStep('link_customer', 'running', 'Verificando vínculo do CNPJ no Hórus...');
+      if (latestData?.customer?.id) {
+        updateStep('link_customer', 'skipped', `Cliente já vinculado (${latestData.customer.name || rawCnpj}).`);
+      } else {
+        if (!rawCnpj) {
+          updateStep('link_customer', 'error', 'CNPJ do cliente ausente no pedido Bookinfo.');
+          return;
+        }
+        const syncRes = await fetch(`${API}/bookinfo/customers/sync`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cnpj: rawCnpj,
+            fallback_name: latestData?.bookinfo_api?.nomeComprador || undefined,
+          }),
+        });
+        const syncJson = await syncRes.json().catch(() => ({}));
+        if (!syncRes.ok) {
+          updateStep('link_customer', 'error', syncJson.detail || syncJson.message || 'Erro ao vincular cliente no Hórus.');
+          return;
+        }
+        updateStep('link_customer', 'done', syncJson.message || 'Cliente vinculado ao ERP Hórus.');
+      }
+
+      // ETAPA 2: Receber Pedido na Bookinfo
+      const bkStatusNow = String(latestData?.bookinfo_api?.status || '').toUpperCase().trim();
+      updateStep('ack', 'running', 'Confirmando recebimento na Bookinfo...');
+      if (['NOVO', 'AGUARDANDO_PROCESSAMENTO'].includes(bkStatusNow)) {
+        const ackRes = await fetch(`${API}/bookinfo/orders/${params.id}/acknowledge`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const ackJson = await ackRes.json().catch(() => ({}));
+        if (!ackRes.ok) {
+          updateStep('ack', 'error', ackJson.detail || 'Erro ao confirmar recebimento na Bookinfo.');
+          return;
+        }
+        updateStep('ack', 'done', ackJson.message || 'Pedido marcado como RECEBIDO.');
+      } else {
+        updateStep('ack', 'skipped', `Pedido já está com status ${bkStatusNow || 'RECEBIDO'} na Bookinfo.`);
+      }
+
+      // ETAPA 3: Analisar Itens na API do Hórus
+      updateStep('analyse', 'running', 'Consultando catálogo, estoque e descontos na API do Hórus...');
+      if (currentItems.length > 0) {
+        updateStep('analyse', 'skipped', `${currentItems.length} item(ns) já analisados (preservando ajustes manuais).`);
+      } else {
+        const anRes = await fetch(`${API}/bookinfo/orders/${params.id}/analyse`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const anJson = await anRes.json().catch(() => ({}));
+        if (!anRes.ok) {
+          updateStep('analyse', 'error', anJson.detail || 'Erro ao analisar itens no Hórus.');
+          return;
+        }
+        currentItems = anJson.items || [];
+        updateStep('analyse', 'done', `${anJson.analysed || currentItems.length} item(ns) analisados com sucesso.`);
+      }
+
+      // ETAPA 4 (Pré-Conferência): Processar Avaliação na Bookinfo
+      if (!postConf) {
+        const alreadyProc =
+          ['PROCESSADO', 'FATURADO', 'CONCLUIDO'].includes(bkStatusNow) &&
+          Boolean(latestData?.order_internal?.validated_items_partner);
+        updateStep('process_bookinfo', 'running', 'Enviando avaliação dos itens para a Bookinfo...');
+        if (alreadyProc) {
+          updateStep('process_bookinfo', 'skipped', 'Pedido já processado na Bookinfo.');
+        } else {
+          const cutSits = ['esgotado', 'fora_catalogo', 'item_nao_comercializado', 'item_rejeitado', 'sem_estoque', 'sem_cadastro_erp'];
+          const evalPayload = currentItems.map((ev: any) => {
+            const reqQty = Number(ev.qty_requested ?? ev.quantity_requested ?? 0);
+            const availQty = Number(ev.available_qty ?? 0);
+            const isCut = cutSits.includes(String(ev.partner_situation || '').toLowerCase());
+            const effectiveQty = isCut
+              ? 0
+              : ev.partner_situation === 'atendimento_parcial_sem_reserva'
+              ? Math.min(reqQty, availQty)
+              : reqQty;
+            return {
+              isbn13: ev.isbn13 || ev.ean_isbn,
+              quantidadeEfetiva: effectiveQty,
+              status: String(ev.partner_situation || 'sem_estoque').toUpperCase(),
+              descontoEfetivo: Number(ev.partner_discount || 0),
+              precoCapa: parseFloat(ev.price_gross || 0),
+            };
+          });
+          const subRes = await fetch(`${API}/bookinfo/orders/${params.id}/evaluate-submit`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: evalPayload }),
+          });
+          const subJson = await subRes.json().catch(() => ({}));
+          if (!subRes.ok) {
+            updateStep('process_bookinfo', 'error', subJson.detail || 'A Bookinfo recusou o processamento da avaliação.');
+            return;
+          }
+          updateStep('process_bookinfo', 'done', 'Avaliação processada na Bookinfo com sucesso.');
+        }
+      }
+
+      // ETAPA FINAL: Enviar Pedido ao Hórus ERP
+      updateStep('send_horus', 'running', 'Transmitindo pedido para o ERP Hórus via API...');
+      if (latestData?.order_internal?.horus_pedido_venda) {
+        updateStep('send_horus', 'skipped', `Pedido já integrado no Hórus (#${latestData.order_internal.horus_pedido_venda}).`);
+      } else {
+        const sendRes = await fetch(`${API}/bookinfo/orders/${params.id}/send-horus`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            use_order_discount: autoFlowUseOrderDiscount,
+            supervisor_password: autoFlowUseOrderDiscount ? autoFlowSupervisorPwd.trim() : null,
+          }),
+        });
+        const sendJson = await sendRes.json().catch(() => ({}));
+        if (!sendRes.ok) {
+          updateStep('send_horus', 'error', sendJson.detail || 'Falha ao enviar pedido ao Hórus ERP.');
+          return;
+        }
+        updateStep(
+          'send_horus',
+          'done',
+          sendJson.message || `Pedido #${sendJson.horus_order_id || ''} enviado ao Hórus!`
+        );
+      }
+
+      setAutoFlowFinished(true);
+      toast.success('Fluxo completo executado com sucesso!');
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro durante a execução do fluxo.');
+    } finally {
+      setAutoFlowRunning(false);
+      await fetchOrderDetails(true);
+    }
+  };
+
+  // ── Alterar Pedido Origem (Bookinfo): Pesquisar na API Hórus (Storefront B2B) ──
+  const handleOpenAddItemModal = () => {
+    setHorusCatalogQuery('');
+    setHorusCatalogResults([]);
+    setHorusCatalogSearched(false);
+    setHorusCatalogError(null);
+    setAddItemDrafts({});
+    setShowAddItemModal(true);
+  };
+
+  const searchHorusCatalog = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const q = horusCatalogQuery.trim();
+    if (q.length < 2) {
+      toast.error('Digite pelo menos 2 caracteres (ISBN ou título) para pesquisar na API do Hórus.');
+      return;
+    }
+    setSearchingHorusCatalog(true);
+    setHorusCatalogError(null);
+    setHorusCatalogSearched(true);
+    try {
+      const token = getToken();
+      const res = await fetch(
+        `${API}/bookinfo/orders/${params.id}/horus-catalog-search?q=${encodeURIComponent(q)}&limit=20`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Erro ao pesquisar itens na API do Hórus.');
+      const list = Array.isArray(data.items) ? data.items : [];
+      setHorusCatalogResults(list);
+      const drafts: Record<string, { qty: number; discount: number }> = {};
+      list.forEach((it: any) => {
+        drafts[it.isbn13] = {
+          qty: 1,
+          discount: Number(it.discount_allowed || 0),
+        };
+      });
+      setAddItemDrafts(drafts);
+    } catch (err: any) {
+      setHorusCatalogError(err?.message || 'Falha ao consultar acervo na API do Hórus.');
+      setHorusCatalogResults([]);
+    } finally {
+      setSearchingHorusCatalog(false);
+    }
+  };
+
+  const addItemToOrder = async (item: any) => {
+    const draft = addItemDrafts[item.isbn13] || { qty: 1, discount: Number(item.discount_allowed || 0) };
+    const qty = Math.max(1, Number(draft.qty || 1));
+    setAddingItemIsbn(item.isbn13);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/orders/${params.id}/items/add`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          isbn13: item.isbn13,
+          quantity: qty,
+          partner_discount: Number(draft.discount ?? item.discount_allowed ?? 0),
+          name: item.name,
+          brand: item.brand,
+          price_gross: Number(item.price_gross || 0),
+          discount_allowed: Number(item.discount_allowed || 0),
+          available_qty: Number(item.available_qty || 0),
+          consigned_balance: Number(item.consigned_balance || 0),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Não foi possível adicionar o item.');
+      toast.success(data.message || 'Item adicionado ao pedido!');
+      setActiveTab('HORUS');
+      await fetchOrderDetails(true);
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao adicionar item.');
+    } finally {
+      setAddingItemIsbn(null);
+    }
+  };
+
+  const handleOpenEditOriginItem = (ev: any) => {
+    setEditingOriginItem(ev);
+    setEditOriginQty(Number(ev.qty_requested ?? ev.quantity_requested ?? 1));
+    setEditOriginDiscount(Number(ev.partner_discount || 0));
+  };
+
+  const saveOriginItemEdit = async () => {
+    if (!editingOriginItem) return;
+    if (editOriginQty < 1) {
+      toast.error('A quantidade deve ser no mínimo 1.');
+      return;
+    }
+    setSavingOriginEdit(true);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/orders/${params.id}/items/${editingOriginItem.id}/edit`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          quantity: Math.floor(editOriginQty),
+          partner_discount: Number(editOriginDiscount || 0),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Erro ao salvar alteração do item.');
+      toast.success(data.message || 'Item atualizado com sucesso!');
+      setEditingOriginItem(null);
+      await fetchOrderDetails(true);
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao atualizar item.');
+    } finally {
+      setSavingOriginEdit(false);
+    }
+  };
+
+  const removeManualItem = async (itemId: number, itemName: string) => {
+    setRemovingItemId(itemId);
+    try {
+      const token = getToken();
+      const res = await fetch(`${API}/bookinfo/orders/${params.id}/items/${itemId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Erro ao remover item manual.');
+      toast.success(data.message || `Item '${itemName}' removido.`);
+      await fetchOrderDetails(true);
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao remover item.');
+    } finally {
+      setRemovingItemId(null);
+    }
+  };
+
   // ── Alterar Situação Manualmente ──────────────────────────────────────────
   const updateSituation = async (itemId: number, isbn: string, newSituation: string) => {
     setUpdatingItem(itemId);
@@ -776,7 +1127,10 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
             'Total Líquido (R$)': netTotal,
             'Situação': situationLabel,
             'Detalhes Situação': it.situation_detail || '',
-            'Ajuste Manual': it.sit_manual_change ? 'Sim' : 'Não',
+            'Origem Item': it.is_manual_added ? 'Adicionado Manual' : it.manual_edited ? 'Alterado Manual' : 'Original Bookinfo',
+            'Qtd. Original': it.original_quantity_requested ?? qtyReq,
+            'Desc. Original (%)': it.original_partner_discount ?? propDiscount,
+            'Ajuste Manual': it.sit_manual_change || it.manual_edited || it.is_manual_added ? 'Sim' : 'Não',
           };
         });
 
@@ -867,6 +1221,9 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
   const isCustomerLinked      = Boolean(customer.id);
   const needsAcknowledge      = !isCancelledOnBookinfo && ['NOVO', 'AGUARDANDO_PROCESSAMENTO'].includes(orderStatus);
   const hasHorusDirect        = Boolean(orderSettings.horus_sql_enabled);
+  const canEditOriginOrder    = Boolean(orderSettings.bookinfo_allow_edit_origin_order) && !horusPedidoVenda && !isCancelledOnBookinfo;
+  const canRunAutoFlow        = !isCancelledOnBookinfo && !horusPedidoVenda;
+  const manualModifiedCount   = analysedItems.filter((it: any) => it.is_manual_added || it.manual_edited).length;
 
   // No fluxo de pré-conferência, se o usuário revalidou os itens e ainda não enviou ao Hórus,
   // permitimos reprocessar na Bookinfo com as novas quantidades/situações!
@@ -1061,6 +1418,19 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
 
         {/* Botões Rápidos e Modais */}
         <div className="flex flex-wrap items-center gap-2">
+          {/* Botão Compacto: Executar Fluxo Sequencial (Cliente → Receber → Analisar → Bookinfo → Hórus) */}
+          {canRunAutoFlow && (
+            <button
+              type="button"
+              onClick={handleOpenAutoFlowModal}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition shadow-sm cursor-pointer active:scale-95"
+              title="Executa em sequência segura: Vincular Cliente → Receber → Analisar → Processar Bookinfo → Enviar ao Hórus"
+            >
+              <Zap className="w-4 h-4" />
+              <span>Executar Fluxo</span>
+            </button>
+          )}
+
           {/* Botão de Observações */}
           {(order.observacao || customer.commercial_notes) && (
             <button
@@ -1575,8 +1945,24 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
             </button>
           </div>
 
-          {/* Exportar Excel */}
+          {/* Ações da Barra de Abas: Adicionar Item (se módulo ativo) + Exportar Excel */}
           <div className="flex items-center gap-2 py-2 sm:py-0">
+            {canEditOriginOrder && (
+              <button
+                type="button"
+                onClick={handleOpenAddItemModal}
+                disabled={!isCustomerLinked}
+                className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                title={
+                  isCustomerLinked
+                    ? 'Pesquisar itens na API do Hórus (Storefront B2B) para acrescentar ao pedido'
+                    : 'Vincule o cliente no ERP primeiro para pesquisar itens na API do Hórus'
+                }
+              >
+                <Plus className="w-4 h-4" />
+                <span>Adicionar Item (API Hórus)</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleExportExcel}
@@ -1612,6 +1998,13 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                 >
                   Limpar filtro
                 </button>
+              )}
+
+              {manualModifiedCount > 0 && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-100 text-purple-800 dark:bg-purple-950/50 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-xs font-bold">
+                  <Pencil className="w-3.5 h-3.5" />
+                  {manualModifiedCount} alterado(s) / adicionado(s) manualmente
+                </span>
               )}
             </div>
 
@@ -1768,8 +2161,23 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                             {ev.name || 'Item não localizado no Hórus'}
                           </h4>
                           {(ev.has_erp_registration === false || ev.partner_situation === 'sem_cadastro_erp') && (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                            <span className="inline-flex items-center gap-1 text-xs font-bold px-2 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
                               <AlertCircle className="w-3 h-3" /> Sem Cadastro no Hórus
+                            </span>
+                          )}
+                          {ev.is_manual_added && (
+                            <span className="inline-flex items-center gap-1 text-xs font-bold px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                              <Plus className="w-3 h-3" /> Adicionado Manual
+                            </span>
+                          )}
+                          {!ev.is_manual_added && ev.original_quantity_requested != null && ev.original_quantity_requested !== qtyRequested && (
+                            <span className="inline-flex items-center gap-1 text-xs font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                              <Pencil className="w-3 h-3" /> Qtd. Orig: {ev.original_quantity_requested} → {qtyRequested}
+                            </span>
+                          )}
+                          {!ev.is_manual_added && ev.original_partner_discount != null && Math.abs(Number(ev.original_partner_discount) - partnerDiscount) > 0.01 && (
+                            <span className="inline-flex items-center gap-1 text-xs font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                              <Pencil className="w-3 h-3" /> Desc. Orig: {Number(ev.original_partner_discount).toFixed(1)}% → {partnerDiscount.toFixed(1)}%
                             </span>
                           )}
                         </div>
@@ -1868,12 +2276,38 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
                           </div>
                           <div className="h-5 w-px bg-slate-200 dark:bg-slate-700" />
                           <div className="text-center">
-                            <span className="text-[9px] text-slate-400 uppercase font-bold block">Autoriz.</span>
+                            <span className="text-xs text-slate-400 uppercase font-bold block">Autoriz.</span>
                             <span className={`text-sm font-black ${discountExceeded ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
                               {discountAllowed.toFixed(1)}%
                             </span>
                           </div>
                         </div>
+
+                        {/* Ações de Edição de Qtd / Desconto (quando módulo Alterar Pedido Origem está ativo) */}
+                        {canEditOriginOrder && ev.id && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditOriginItem(ev)}
+                              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-xs font-bold transition cursor-pointer"
+                              title="Alterar quantidade e/ou desconto deste item"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Editar</span>
+                            </button>
+                            {ev.is_manual_added && (
+                              <button
+                                type="button"
+                                disabled={removingItemId === ev.id}
+                                onClick={() => removeManualItem(ev.id, ev.name || ev.isbn13)}
+                                className="p-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200 dark:border-rose-800 transition cursor-pointer disabled:opacity-50"
+                                title="Remover item adicionado manualmente"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
 
                         {/* Situação Atual */}
                         <div className="min-w-[140px] flex flex-col justify-center">
@@ -2544,6 +2978,442 @@ export default function BookinfoOrderDetailPage({ params: paramsPromise }: { par
           </div>
         );
       })()}
+
+      {/* Modal: Executar Fluxo Sequencial (Barra de Progresso) */}
+      {showAutoFlowModal && (() => {
+        const totalSteps = autoFlowSteps.length || 1;
+        const doneSteps = autoFlowSteps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+        const progressPct = Math.round((doneSteps / totalSteps) * 100);
+        const hasErrorStep = autoFlowSteps.some((s) => s.status === 'error');
+        const hasSupervisorPwd = Boolean(orderData?.settings?.has_commercial_supervisor_password);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-indigo-50/70 dark:bg-indigo-950/25">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
+                    <Zap className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      Executar Fluxo Completo do Pedido
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      Rotina sequencial segura com parada automática em caso de erro.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={autoFlowRunning}
+                  onClick={() => setShowAutoFlowModal(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto space-y-4">
+                {/* Barra de Progresso */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span className="text-slate-600 dark:text-slate-300">
+                      {autoFlowRunning
+                        ? 'Executando etapas...'
+                        : hasErrorStep
+                        ? 'Fluxo interrompido para sua verificação'
+                        : autoFlowFinished
+                        ? 'Concluído com sucesso!'
+                        : 'Pronto para iniciar'}
+                    </span>
+                    <span className="font-mono text-indigo-600 dark:text-indigo-400">{progressPct}%</span>
+                  </div>
+                  <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 rounded-full ${
+                        hasErrorStep ? 'bg-rose-500' : progressPct === 100 ? 'bg-emerald-500' : 'bg-indigo-600'
+                      }`}
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Lista de Etapas */}
+                <div className="space-y-2">
+                  {autoFlowSteps.map((step) => (
+                    <div
+                      key={step.key}
+                      className={`p-3 rounded-xl border flex items-start gap-2.5 transition-all ${
+                        step.status === 'done'
+                          ? 'bg-emerald-50/70 border-emerald-200 dark:bg-emerald-950/25 dark:border-emerald-800'
+                          : step.status === 'skipped'
+                          ? 'bg-slate-50 border-slate-200 dark:bg-slate-800/40 dark:border-slate-700'
+                          : step.status === 'running'
+                          ? 'bg-indigo-50/80 border-indigo-300 dark:bg-indigo-950/35 dark:border-indigo-700'
+                          : step.status === 'error'
+                          ? 'bg-rose-50 border-rose-300 dark:bg-rose-950/35 dark:border-rose-800'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="mt-0.5 shrink-0">
+                        {step.status === 'done' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                        ) : step.status === 'skipped' ? (
+                          <Check className="w-4 h-4 text-slate-400" />
+                        ) : step.status === 'running' ? (
+                          <RefreshCw className="w-4 h-4 text-indigo-600 animate-spin" />
+                        ) : step.status === 'error' ? (
+                          <XCircle className="w-4 h-4 text-rose-600" />
+                        ) : (
+                          <Clock className="w-4 h-4 text-slate-400" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                          {step.label}
+                        </p>
+                        {step.detail && (
+                          <p
+                            className={`text-xs mt-0.5 leading-snug ${
+                              step.status === 'error'
+                                ? 'text-rose-700 dark:text-rose-300 font-semibold'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {step.detail}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Opção de Desconto no Envio ao Hórus antes de rodar */}
+                {!autoFlowRunning && !autoFlowFinished && (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/30 p-3.5 space-y-2.5">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoFlowUseOrderDiscount}
+                        onChange={(e) => setAutoFlowUseOrderDiscount(e.target.checked)}
+                        className="mt-0.5 rounded text-amber-600 focus:ring-amber-500 w-4 h-4"
+                      />
+                      <span className="text-xs text-slate-700 dark:text-slate-300 leading-snug">
+                        <strong className="block text-slate-900 dark:text-white">
+                          Enviar ao Hórus usando o desconto do pedido (<code>VLR_LIQUIDO</code>)
+                        </strong>
+                        Desmarcado: segue a regra comercial padrão do Hórus. Marcado: requer Senha de Supervisor Comercial.
+                      </span>
+                    </label>
+                    {autoFlowUseOrderDiscount && (
+                      hasSupervisorPwd ? (
+                        <input
+                          type="password"
+                          value={autoFlowSupervisorPwd}
+                          onChange={(e) => setAutoFlowSupervisorPwd(e.target.value)}
+                          placeholder="Digite a senha de Supervisor Comercial..."
+                          className="w-full px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                      ) : (
+                        <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                          Configure a Senha de Supervisor Comercial em Políticas Comerciais antes de usar esta opção.
+                        </p>
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={autoFlowRunning}
+                  onClick={() => setShowAutoFlowModal(false)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
+                >
+                  {autoFlowFinished ? 'Fechar' : 'Cancelar'}
+                </button>
+                {!autoFlowFinished && (
+                  <button
+                    type="button"
+                    disabled={
+                      autoFlowRunning ||
+                      (autoFlowUseOrderDiscount && (!hasSupervisorPwd || !autoFlowSupervisorPwd.trim()))
+                    }
+                    onClick={runSequentialFlow}
+                    className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold flex items-center justify-center gap-2 transition shadow-sm cursor-pointer disabled:opacity-50"
+                  >
+                    <Zap className={`w-4 h-4 ${autoFlowRunning ? 'animate-pulse' : ''}`} />
+                    <span>{autoFlowRunning ? 'Executando Fluxo...' : hasErrorStep ? 'Tentar Novamente' : 'Iniciar Fluxo'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal: Adicionar Item ao Pedido Origem via API Hórus (Storefront B2B) */}
+      {showAddItemModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-indigo-50/70 dark:bg-indigo-950/25">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
+                  <Plus className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Adicionar Item ao Pedido (API Hórus B2B)
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Pesquisa o catálogo na API do Hórus trazendo o desconto padrão do cliente, permitindo ajustar quantidade e desconto.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddItemModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900">
+              <form onSubmit={searchHorusCatalog} className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={horusCatalogQuery}
+                    onChange={(e) => setHorusCatalogQuery(e.target.value)}
+                    placeholder="Digite o ISBN-13 ou título do livro..."
+                    autoFocus
+                    className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={searchingHorusCatalog}
+                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {searchingHorusCatalog ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                  <span>{searchingHorusCatalog ? 'Buscando...' : 'Pesquisar na API'}</span>
+                </button>
+              </form>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-3">
+              {horusCatalogError && (
+                <div className="rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{horusCatalogError}</span>
+                </div>
+              )}
+
+              {!horusCatalogSearched ? (
+                <div className="py-12 text-center text-slate-500 dark:text-slate-400 text-[13px]">
+                  Pesquise por ISBN ou título para consultar saldo, preço capa e desconto padrão deste cliente na API do Hórus.
+                </div>
+              ) : searchingHorusCatalog ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-slate-500">
+                  <RefreshCw className="w-6 h-6 animate-spin text-indigo-600" />
+                  <span className="text-[13px] font-medium">Consultando acervo na API do Hórus...</span>
+                </div>
+              ) : horusCatalogResults.length === 0 ? (
+                <div className="py-12 text-center text-slate-500 dark:text-slate-400 text-[13px]">
+                  Nenhum item encontrado no Hórus para &quot;{horusCatalogQuery}&quot;.
+                </div>
+              ) : (
+                horusCatalogResults.map((item) => {
+                  const draft = addItemDrafts[item.isbn13] || { qty: 1, discount: Number(item.discount_allowed || 0) };
+                  const previewNet = Number(item.price_gross || 0) * (1 - Number(draft.discount || 0) / 100);
+                  const alreadyInOrder = analysedItems.some((a: any) => (a.isbn13 || a.ean_isbn) === item.isbn13);
+                  return (
+                    <div
+                      key={item.isbn13}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/40 p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="text-[13px] font-bold text-slate-900 dark:text-white leading-snug">
+                            {item.name}
+                          </h4>
+                          {alreadyInOrder && (
+                            <span className="text-xs font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                              Já no pedido (irá somar qtd)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                          <span className="font-mono bg-white dark:bg-slate-900 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700">
+                            {item.isbn13}
+                          </span>
+                          {item.brand && <span>{item.brand}</span>}
+                          <span>•</span>
+                          <span className={item.available_qty > 0 ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-rose-600 font-bold'}>
+                            Saldo: {item.available_qty} un
+                          </span>
+                          <span>•</span>
+                          <span>
+                            Capa: <strong>{new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(item.price_gross || 0)}</strong>
+                          </span>
+                          <span>•</span>
+                          <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
+                            Padrão Cliente: {Number(item.discount_allowed || 0).toFixed(1)}%
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="w-20">
+                          <label className="block text-xs font-bold text-slate-500 mb-0.5">Qtd</label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={draft.qty}
+                            onChange={(e) =>
+                              setAddItemDrafts((prev) => ({
+                                ...prev,
+                                [item.isbn13]: { ...draft, qty: Math.max(1, parseInt(e.target.value, 10) || 1) },
+                              }))
+                            }
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono font-bold text-slate-900 dark:text-white text-center"
+                          />
+                        </div>
+
+                        <div className="w-28">
+                          <label className="block text-xs font-bold text-slate-500 mb-0.5">Desc. (%)</label>
+                          <CurrencyInput
+                            value={draft.discount}
+                            onChangeValue={(val) =>
+                              setAddItemDrafts((prev) => ({
+                                ...prev,
+                                [item.isbn13]: { ...draft, discount: val },
+                              }))
+                            }
+                            suffixStr="%"
+                            max={100}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-mono font-bold text-slate-900 dark:text-white"
+                          />
+                        </div>
+
+                        <div className="text-right min-w-[78px] pt-4">
+                          <span className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                            {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(previewNet)}
+                          </span>
+                        </div>
+
+                        <div className="pt-4">
+                          <button
+                            type="button"
+                            disabled={addingItemIsbn === item.isbn13}
+                            onClick={() => addItemToOrder(item)}
+                            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>{addingItemIsbn === item.isbn13 ? 'Salvando...' : alreadyInOrder ? 'Somar' : 'Adicionar'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Editar Quantidade e Desconto do Item (Alterar Pedido Origem) */}
+      {editingOriginItem && (
+        <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-indigo-50/70 dark:bg-indigo-950/25">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Alterar Quantidade & Desconto
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 truncate max-w-[300px]">
+                  {editingOriginItem.name} ({editingOriginItem.isbn13 || editingOriginItem.ean_isbn})
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingOriginEdit}
+                onClick={() => setEditingOriginItem(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 p-3 flex items-center justify-between text-xs">
+                <span className="text-slate-600 dark:text-slate-400">
+                  Saldo Hórus: <strong className="text-slate-900 dark:text-white">{editingOriginItem.available_qty ?? 0} un</strong>
+                </span>
+                <span className="text-slate-600 dark:text-slate-400">
+                  Desc. Padrão Cliente: <strong className="text-emerald-700 dark:text-emerald-400">{Number(editingOriginItem.discount_allowed || 0).toFixed(2)}%</strong>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Quantidade Pedida
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={editOriginQty}
+                    onChange={(e) => setEditOriginQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Desconto (%)
+                  </label>
+                  <CurrencyInput
+                    value={editOriginDiscount}
+                    onChangeValue={setEditOriginDiscount}
+                    suffixStr="%"
+                    max={100}
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[13px] font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Os valores originais da Bookinfo ficam preservados automaticamente para auditoria e rastreamento.
+              </p>
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingOriginEdit}
+                onClick={() => setEditingOriginItem(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={savingOriginEdit}
+                onClick={saveOriginItemEdit}
+                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-4 h-4" />
+                <span>{savingOriginEdit ? 'Salvando...' : 'Salvar Alteração'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal: Condições Comerciais Padrão no Horus Direct (UCadCliPoliticaDesc) */}
       {showHorusPolicyModal && (() => {
