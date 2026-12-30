@@ -20,21 +20,19 @@ import {
   Calendar,
   Download,
   ChevronDown,
-  ChevronUp,
   Eye,
   Loader2,
   Check,
-  Percent,
   TrendingUp,
   X,
-  Filter,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getToken } from '@/lib/auth';
 import { CurrencyInput } from '@/components/CurrencyInput';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
-const MAX_SHEET_BYTES = 10 * 1024 * 1024; // 10 MB (Regra Mandatória AGENTS.md)
+const MAX_SHEET_BYTES = 10 * 1024 * 1024; // 10 MB
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -187,14 +185,12 @@ interface PricingJobStatus {
   created_by_name?: string | null;
   created_at?: string | null;
   finished_at?: string | null;
-  target_pdvs?: { cod_empresa: number; cod_filial: number; cod_pdv: number; desc_pdv: string }[];
 }
 
 // ── Format Helpers ────────────────────────────────────────────────────────────
 
 function fmtBRL(v: number | null | undefined): string {
-  const n = Number(v || 0);
-  return n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  return Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
 function fmtPct(v: number | null | undefined, dec = 2): string {
@@ -204,20 +200,21 @@ function fmtPct(v: number | null | undefined, dec = 2): string {
 
 function fmtDateBR(iso?: string | null): string {
   if (!iso) return 'Sem vencimento';
-  if (iso.startsWith('2055-12-31')) return '31/12/2055 (Sem data)';
+  if (iso.startsWith('2055-12-31')) return 'Até 31/12/2055';
   const parts = iso.slice(0, 10).split('-');
-  if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
-  return iso;
+  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : iso;
 }
 
 const ACTION_LABELS: Record<string, string> = {
   APPLY_ITEMS: 'Precificação Direta',
-  APPLY_SPREADSHEET: 'Importação Planilha',
-  APPLY_SCOPE_RULE: 'Regra Editora/Assunto/Tipo',
-  REMOVE_ITEMS: 'Remoção de Políticas',
-  REPLACE_ALL_PDVS: 'Substituição Total de PDV',
-  RESTORE_BACKUP: 'Restauração de Backup',
+  APPLY_SPREADSHEET: 'Planilha',
+  APPLY_SCOPE_RULE: 'Regra em Massa',
+  REMOVE_ITEMS: 'Remoção',
+  REPLACE_ALL_PDVS: 'Substituição Total',
+  RESTORE_BACKUP: 'Restauração',
 };
+
+type StockOperator = 'GT_ZERO' | 'GTE' | 'EQ' | 'LTE' | 'ZERO' | 'ANY';
 
 // ── Main Component ────────────────────────────────────────────────────────────
 
@@ -232,45 +229,53 @@ export default function HorusPrecificacaoPdvPage() {
   const [generos, setGeneros] = useState<CatalogOption[]>([]);
   const [tipos, setTipos] = useState<CatalogOption[]>([]);
 
-  // Filial de Referência + Multi-PDVs selecionados + Vigência
+  // Contexto Global: Filial + Combo Multi-PDV + Vigência
   const [selectedBranchKey, setSelectedBranchKey] = useState<string>('');
-  const [refPdvKey, setRefPdvKey] = useState<string>('');
   const [selectedPdvKeys, setSelectedPdvKeys] = useState<string[]>([]);
-  const [pdvDrawerOpen, setPdvDrawerOpen] = useState<boolean>(true);
+  const [pdvComboOpen, setPdvComboOpen] = useState(false);
+  const [pdvSearchQuery, setPdvSearchQuery] = useState('');
+  const pdvComboRef = useRef<HTMLDivElement | null>(null);
+
   const [expirationMode, setExpirationMode] = useState<'NO_EXPIRATION' | 'DATE'>('NO_EXPIRATION');
   const [expirationDate, setExpirationDate] = useState<string>('');
 
-  // Active Background Job & Progress Bar
+  // Job Progress Bar
   const [activeJob, setActiveJob] = useState<PricingJobStatus | null>(null);
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
 
-  // ── Tab 1: Direct Grid State ────────────────────────────────────────────────
+  // ── Tab 1: Direct Filters & Items ───────────────────────────────────────────
   const [searchQ, setSearchQ] = useState('');
   const [filterEditora, setFilterEditora] = useState<CatalogOption | null>(null);
   const [editoraQuery, setEditoraQuery] = useState('');
   const [editoraOptions, setEditoraOptions] = useState<CatalogOption[]>([]);
   const [showEditoraDrop, setShowEditoraDrop] = useState(false);
+  const editoraBoxRef = useRef<HTMLDivElement | null>(null);
+
   const [filterGenero, setFilterGenero] = useState<string>('');
-  const [filterTipo, setFilterTipo] = useState<string>('');
-  const [onlyWithStock, setOnlyWithStock] = useState<boolean>(true);
+  const [stockOp, setStockOp] = useState<StockOperator>('GT_ZERO');
+  const [stockQtyInput, setStockQtyInput] = useState<string>('5');
   const [onlyWithPolicy, setOnlyWithPolicy] = useState<boolean>(false);
+
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [page, setPage] = useState<number>(1);
   const [pageSize] = useState<number>(50);
   const [itemsTotal, setItemsTotal] = useState<number>(0);
   const [items, setItems] = useState<HorusPricingItem[]>([]);
   const [loadingItems, setLoadingItems] = useState<boolean>(false);
 
-  // Inline edits map: cod_item -> { target_price: number; item: HorusPricingItem }
+  // Inline edits & row selection
   const [editedPrices, setEditedPrices] = useState<Record<number, { target_price: number; item: HorusPricingItem }>>({});
   const [checkedItemIds, setCheckedItemIds] = useState<Set<number>>(new Set());
 
-  // Simulation Modal
+  // Quick fill for checked items
+  const [quickFillMode, setQuickFillMode] = useState<'PRICE' | 'DISC'>('DISC');
+  const [quickFillValue, setQuickFillValue] = useState<number>(0);
+
+  // Modals
   const [simLoading, setSimLoading] = useState(false);
   const [simResult, setSimResult] = useState<{ summary: any; rows: SimItemRow[] } | null>(null);
   const [showSimModal, setShowSimModal] = useState(false);
   const [inspectItemRow, setInspectItemRow] = useState<SimItemRow | null>(null);
-
-  // Replace-All Confirm Modal
   const [replaceModalConfig, setReplaceModalConfig] = useState<{
     open: boolean;
     source: 'direct' | 'spreadsheet';
@@ -278,7 +283,7 @@ export default function HorusPrecificacaoPdvPage() {
     clearNonItem: boolean;
   }>({ open: false, source: 'direct', clearMarkups: false, clearNonItem: false });
 
-  // ── Tab 2: Spreadsheet State ────────────────────────────────────────────────
+  // ── Tab 2: Spreadsheet ──────────────────────────────────────────────────────
   const [sheetFile, setSheetFile] = useState<File | null>(null);
   const [parsingSheet, setParsingSheet] = useState(false);
   const [sheetData, setSheetData] = useState<{
@@ -291,7 +296,7 @@ export default function HorusPrecificacaoPdvPage() {
   } | null>(null);
   const [sheetAllowMarkup, setSheetAllowMarkup] = useState(true);
 
-  // ── Tab 3: Scope Rules State (Editora / Assunto / Grupo / Tipo) ─────────────
+  // ── Tab 3: Mass Rules (Editora / Assunto / Grupo / Tipo) ────────────────────
   const [scopeType, setScopeType] = useState<'EDIT' | 'GENERO' | 'GRUPO' | 'TIPO'>('EDIT');
   const [scopeQuery, setScopeQuery] = useState('');
   const [scopeSearchOptions, setScopeSearchOptions] = useState<CatalogOption[]>([]);
@@ -303,7 +308,7 @@ export default function HorusPrecificacaoPdvPage() {
   const [scopeOnlyStock, setScopeOnlyStock] = useState<boolean>(true);
   const [submittingScope, setSubmittingScope] = useState(false);
 
-  // ── Tab 4: Active Policies & History/Backups State ──────────────────────────
+  // ── Tab 4: History / Backups & Active Policies ──────────────────────────────
   const [historySubTab, setHistorySubTab] = useState<'batches' | 'policies'>('batches');
   const [batches, setBatches] = useState<PricingJobStatus[]>([]);
   const [loadingBatches, setLoadingBatches] = useState(false);
@@ -314,19 +319,42 @@ export default function HorusPrecificacaoPdvPage() {
   const [policySearchQ, setPolicySearchQ] = useState('');
   const [checkedPolicyKeys, setCheckedPolicyKeys] = useState<Set<string>>(new Set());
 
-  const authHeaders = useCallback(() => {
-    const token = getToken();
-    return { Authorization: `Bearer ${token}` };
+  const authHeaders = useCallback(() => ({ Authorization: `Bearer ${getToken()}` }), []);
+
+  // Close dropdowns on outside click / Escape
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (pdvComboRef.current && !pdvComboRef.current.contains(e.target as Node)) {
+        setPdvComboOpen(false);
+      }
+      if (editoraBoxRef.current && !editoraBoxRef.current.contains(e.target as Node)) {
+        setShowEditoraDrop(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPdvComboOpen(false);
+        setShowEditoraDrop(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
   }, []);
 
   // ── Derived Data ────────────────────────────────────────────────────────────
+  const readyPdvs = useMemo(() => pdvs.filter((p) => p.ready), [pdvs]);
+
   const pdvsByBranch = useMemo(() => {
     const map: Record<string, { label: string; cod_empresa: number; cod_filial: number; pdvs: HorusPricingPdv[] }> = {};
     for (const p of pdvs) {
       const bk = `${p.cod_empresa}:${p.cod_filial}`;
       if (!map[bk]) {
         map[bk] = {
-          label: `${p.nom_filial} (Emp ${p.cod_empresa} / Fil ${p.cod_filial})`,
+          label: `${p.nom_filial} (Emp ${p.cod_empresa}/Fil ${p.cod_filial})`,
           cod_empresa: p.cod_empresa,
           cod_filial: p.cod_filial,
           pdvs: [],
@@ -343,27 +371,72 @@ export default function HorusPrecificacaoPdvPage() {
     return { cod_empresa: e, cod_filial: f };
   }, [selectedBranchKey]);
 
-  const branchPdvs = useMemo(() => {
-    if (!selectedBranchKey) return pdvs;
-    return pdvsByBranch[selectedBranchKey]?.pdvs || [];
-  }, [selectedBranchKey, pdvsByBranch, pdvs]);
+  const branchReadyPdvs = useMemo(() => {
+    if (!selectedBranchKey) return readyPdvs;
+    return (pdvsByBranch[selectedBranchKey]?.pdvs || []).filter((p) => p.ready);
+  }, [selectedBranchKey, pdvsByBranch, readyPdvs]);
 
-  const refPdv = useMemo(() => pdvs.find((p) => p.key === refPdvKey) || branchPdvs[0] || pdvs[0] || null, [pdvs, refPdvKey, branchPdvs]);
-
-  const selectedPdvsPayload = useMemo(() => {
+  const selectedPdvsList = useMemo(() => {
     const set = new Set(selectedPdvKeys);
-    return pdvs
-      .filter((p) => set.has(p.key) && p.ready)
-      .map((p) => ({ cod_empresa: p.cod_empresa, cod_filial: p.cod_filial, cod_pdv: p.cod_pdv }));
-  }, [pdvs, selectedPdvKeys]);
+    return readyPdvs.filter((p) => set.has(p.key));
+  }, [readyPdvs, selectedPdvKeys]);
+
+  const selectedPdvsPayload = useMemo(
+    () => selectedPdvsList.map((p) => ({ cod_empresa: p.cod_empresa, cod_filial: p.cod_filial, cod_pdv: p.cod_pdv })),
+    [selectedPdvsList]
+  );
+
+  // PDV de referência automático (1º PDV selecionado da filial atual, ou 1º da filial)
+  const refPdv = useMemo(() => {
+    const inBranch = selectedPdvsList.find((p) => `${p.cod_empresa}:${p.cod_filial}` === selectedBranchKey);
+    return inBranch || branchReadyPdvs[0] || selectedPdvsList[0] || readyPdvs[0] || null;
+  }, [selectedPdvsList, selectedBranchKey, branchReadyPdvs, readyPdvs]);
+
+  // Rótulo limpo e amigável do Combo Box de PDVs
+  const pdvComboLabel = useMemo(() => {
+    if (selectedPdvsList.length === 0) return 'Selecione os PDVs...';
+    if (readyPdvs.length > 0 && selectedPdvsList.length === readyPdvs.length) {
+      return `Todas as Filiais (${selectedPdvsList.length} PDVs)`;
+    }
+    if (
+      branchReadyPdvs.length > 0 &&
+      selectedPdvsList.length === branchReadyPdvs.length &&
+      branchReadyPdvs.every((p) => selectedPdvKeys.includes(p.key))
+    ) {
+      return `Todos da Filial (${branchReadyPdvs.length} PDVs)`;
+    }
+    if (selectedPdvsList.length === 1) {
+      const p = selectedPdvsList[0];
+      return `#${p.cod_pdv} ${p.desc_pdv}`;
+    }
+    return `#${selectedPdvsList[0].cod_pdv} ${selectedPdvsList[0].desc_pdv} (+${selectedPdvsList.length - 1})`;
+  }, [selectedPdvsList, readyPdvs, branchReadyPdvs, selectedPdvKeys]);
+
+  const filteredPdvGroups = useMemo(() => {
+    const q = pdvSearchQuery.trim().toLowerCase();
+    const out: { bk: string; label: string; pdvs: HorusPricingPdv[] }[] = [];
+    for (const [bk, group] of Object.entries(pdvsByBranch)) {
+      const list = group.pdvs.filter((p) => {
+        if (!p.ready) return false;
+        if (!q) return true;
+        return (
+          p.desc_pdv.toLowerCase().includes(q) ||
+          p.nom_filial.toLowerCase().includes(q) ||
+          String(p.cod_pdv).includes(q) ||
+          p.nom_local.toLowerCase().includes(q)
+        );
+      });
+      if (list.length > 0) out.push({ bk, label: group.label, pdvs: list });
+    }
+    return out;
+  }, [pdvsByBranch, pdvSearchQuery]);
 
   const editedList = useMemo(() => Object.values(editedPrices), [editedPrices]);
 
   const editedAlertsSummary = useMemo(() => {
     let aboveBase = 0;
     let belowCost = 0;
-    for (const entry of editedList) {
-      const { target_price, item } = entry;
+    for (const { target_price, item } of editedList) {
       if (target_price <= 0) continue;
       const baseInherited = Number((item.vlr_capa * (1 + (item.inherited_asc_pct || 0) / 100)).toFixed(2));
       if (target_price > baseInherited) aboveBase++;
@@ -379,9 +452,7 @@ export default function HorusPrecificacaoPdvPage() {
     try {
       const res = await fetch(`${API_URL}/horus-pdv-pricing/bootstrap`, { headers: authHeaders() });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.detail || `Erro HTTP ${res.status} ao carregar módulo de precificação.`);
-      }
+      if (!res.ok) throw new Error(data?.detail || `Erro HTTP ${res.status} ao carregar módulo.`);
       const bList: BranchInfo[] = data.branches || [];
       const pList: HorusPricingPdv[] = data.pdvs || [];
       setBranches(bList);
@@ -394,14 +465,10 @@ export default function HorusPrecificacaoPdvPage() {
         setSelectedBranchKey(firstBk);
         const firstBranchPdvs = pList.filter((p) => `${p.cod_empresa}:${p.cod_filial}` === firstBk && p.ready);
         if (firstBranchPdvs.length > 0) {
-          setRefPdvKey(firstBranchPdvs[0].key);
           setSelectedPdvKeys(firstBranchPdvs.map((p) => p.key));
-        } else if (pList.length > 0) {
+        } else {
           const ready = pList.filter((p) => p.ready);
-          if (ready.length > 0) {
-            setRefPdvKey(ready[0].key);
-            setSelectedPdvKeys([ready[0].key]);
-          }
+          if (ready.length > 0) setSelectedPdvKeys([ready[0].key]);
         }
       }
     } catch (err: any) {
@@ -416,7 +483,7 @@ export default function HorusPrecificacaoPdvPage() {
     loadBootstrap();
   }, []);
 
-  // ── Job Progress Polling ────────────────────────────────────────────────────
+  // ── Polling de Jobs ─────────────────────────────────────────────────────────
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
@@ -430,8 +497,6 @@ export default function HorusPrecificacaoPdvPage() {
       const res = await fetch(`${API_URL}/horus-pdv-pricing/batches?limit=50`, { headers: authHeaders() });
       const data = await res.json().catch(() => ({}));
       if (res.ok) setBatches(data.batches || []);
-    } catch {
-      // ignora silenciosamente no refresh secundário
     } finally {
       setLoadingBatches(false);
     }
@@ -451,16 +516,16 @@ export default function HorusPrecificacaoPdvPage() {
             loadBatches();
             if (job.status === 'COMPLETED') {
               if (job.validation_report?.verified) {
-                toast.success(`Lote #${job.id} concluído e 100% validado no Horus!`);
+                toast.success(`Lote #${job.id} concluído e validado no Horus!`);
               } else {
-                toast.warning(`Lote #${job.id} concluído com alertas na validação — confira os detalhes.`);
+                toast.warning(`Lote #${job.id} concluído com alertas na validação.`);
               }
             } else {
               toast.error(job.error_message || `Falha no lote #${job.id}.`);
             }
           }
         } catch {
-          // tenta no próximo tick
+          // tenta próximo tick
         }
       };
       poll();
@@ -469,36 +534,20 @@ export default function HorusPrecificacaoPdvPage() {
     [authHeaders, stopPolling, loadBatches]
   );
 
-  useEffect(() => {
-    return () => stopPolling();
-  }, [stopPolling]);
+  useEffect(() => () => stopPolling(), [stopPolling]);
 
-  // ── PDV Selection Shortcuts ─────────────────────────────────────────────────
-  const selectAllBranchPdvs = () => {
-    const keys = branchPdvs.filter((p) => p.ready).map((p) => p.key);
-    setSelectedPdvKeys(keys);
-    if (keys.length > 0 && !keys.includes(refPdvKey)) setRefPdvKey(keys[0]);
-    toast.success(`${keys.length} PDV(s) da filial selecionada marcados.`);
-  };
-
-  const selectAllGlobalPdvs = () => {
-    const keys = pdvs.filter((p) => p.ready).map((p) => p.key);
-    setSelectedPdvKeys(keys);
-    toast.success(`Todos os ${keys.length} PDVs de todas as filiais marcados.`);
+  // ── Filial & PDV Handlers ───────────────────────────────────────────────────
+  const handleBranchChange = (newBk: string) => {
+    setSelectedBranchKey(newBk);
+    const bPdvs = (pdvsByBranch[newBk]?.pdvs || []).filter((p) => p.ready);
+    if (bPdvs.length > 0) {
+      setSelectedPdvKeys(bPdvs.map((p) => p.key));
+    }
+    setPage(1);
   };
 
   const togglePdvKey = (key: string) => {
     setSelectedPdvKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
-  };
-
-  const handleBranchChange = (newBk: string) => {
-    setSelectedBranchKey(newBk);
-    const bPdvs = pdvsByBranch[newBk]?.pdvs.filter((p) => p.ready) || [];
-    if (bPdvs.length > 0) {
-      setRefPdvKey(bPdvs[0].key);
-      setSelectedPdvKeys(bPdvs.map((p) => p.key));
-    }
-    setPage(1);
   };
 
   // ── Editora Autocomplete (Tab 1) ────────────────────────────────────────────
@@ -517,15 +566,22 @@ export default function HorusPrecificacaoPdvPage() {
       } catch {
         // ignore
       }
-    }, 250);
+    }, 220);
     return () => clearTimeout(t);
   }, [editoraQuery, showEditoraDrop, authHeaders]);
 
-  // ── Direct Items Query (Tab 1) ──────────────────────────────────────────────
+  // ── Carregar Itens (Tab 1) ──────────────────────────────────────────────────
   const fetchItems = useCallback(
-    async (targetPage = page) => {
+    async (
+      targetPage = 1,
+      overrides?: { stockOp?: StockOperator; onlyWithPolicy?: boolean }
+    ) => {
       if (!selectedBranchParts) return;
+      const effStockOp = overrides?.stockOp ?? stockOp;
+      const effPolicy = overrides?.onlyWithPolicy ?? onlyWithPolicy;
+
       setLoadingItems(true);
+      setHasLoadedOnce(true);
       try {
         const params = new URLSearchParams();
         params.set('cod_empresa', String(selectedBranchParts.cod_empresa));
@@ -534,9 +590,21 @@ export default function HorusPrecificacaoPdvPage() {
         if (searchQ.trim()) params.set('q', searchQ.trim());
         if (filterEditora) params.set('cod_editora', String(filterEditora.code));
         if (filterGenero) params.set('cod_genero', filterGenero);
-        if (filterTipo) params.set('cod_tipo', filterTipo);
-        if (onlyWithStock) params.set('only_with_stock', 'true');
-        if (onlyWithPolicy) params.set('only_with_policy', 'true');
+        if (effPolicy) params.set('only_with_policy', 'true');
+
+        if (effStockOp === 'GT_ZERO') {
+          params.set('stock_op', 'GT');
+          params.set('stock_qty', '0');
+        } else if (effStockOp === 'ZERO') {
+          params.set('stock_op', 'ZERO');
+        } else if (effStockOp === 'GTE' || effStockOp === 'EQ' || effStockOp === 'LTE') {
+          const qty = Math.max(0, parseInt(stockQtyInput || '0', 10) || 0);
+          params.set('stock_op', effStockOp);
+          params.set('stock_qty', String(qty));
+        } else {
+          params.set('stock_op', 'ANY');
+        }
+
         params.set('page', String(targetPage));
         params.set('page_size', String(pageSize));
 
@@ -544,43 +612,66 @@ export default function HorusPrecificacaoPdvPage() {
           headers: authHeaders(),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.detail || 'Erro ao buscar itens no Horus.');
+        if (!res.ok) throw new Error(data?.detail || 'Erro ao carregar itens do Horus.');
         setItems(data.items || []);
         setItemsTotal(data.total || 0);
         setPage(targetPage);
       } catch (err: any) {
-        toast.error(err?.message || 'Erro ao carregar itens.');
+        toast.error(err?.message || 'Erro ao consultar itens.');
       } finally {
         setLoadingItems(false);
       }
     },
-    [selectedBranchParts, refPdv, searchQ, filterEditora, filterGenero, filterTipo, onlyWithStock, onlyWithPolicy, page, pageSize, authHeaders]
+    [selectedBranchParts, refPdv, searchQ, filterEditora, filterGenero, stockOp, stockQtyInput, onlyWithPolicy, pageSize, authHeaders]
   );
 
-  useEffect(() => {
-    if (!loadingBootstrap && selectedBranchParts) {
-      fetchItems(1);
+  // Quick Fill para itens marcados na grade
+  const handleQuickFillChecked = () => {
+    if (checkedItemIds.size === 0) {
+      toast.error('Marque ao menos um item na tabela.');
+      return;
     }
-  }, [loadingBootstrap, selectedBranchKey, refPdvKey]);
+    if (quickFillValue <= 0) {
+      toast.error('Informe um valor maior que zero.');
+      return;
+    }
+    const updated = { ...editedPrices };
+    let count = 0;
+    for (const it of items) {
+      if (!checkedItemIds.has(it.cod_item)) continue;
+      if (quickFillMode === 'PRICE') {
+        updated[it.cod_item] = { target_price: Number(quickFillValue.toFixed(2)), item: it };
+        count++;
+      } else if (it.vlr_capa > 0) {
+        const p = Number((it.vlr_capa * (1 - quickFillValue / 100)).toFixed(2));
+        if (p > 0) {
+          updated[it.cod_item] = { target_price: p, item: it };
+          count++;
+        }
+      }
+    }
+    setEditedPrices(updated);
+    toast.success(`Novo preço preenchido em ${count} item(ns).`);
+  };
 
-  // ── Validate Expiration Helper ──────────────────────────────────────────────
+  // ── Validate & Launch Jobs ──────────────────────────────────────────────────
   const validateCommonInputs = (): boolean => {
     if (selectedPdvsPayload.length === 0) {
-      toast.error('Selecione ao menos um PDV de destino.');
+      toast.error('Selecione ao menos um PDV no combo de destino.');
+      setPdvComboOpen(true);
       return false;
     }
     if (expirationMode === 'DATE' && !expirationDate.trim()) {
-      toast.error('Informe a data de vencimento ou selecione "Sem data (até 31/12/2055)".');
+      toast.error('Informe a data de vencimento ou selecione "Sem data (2055)".');
       return false;
     }
     return true;
   };
 
-  // ── Simulate Edited Items Across All Selected PDVs ──────────────────────────
   const handleSimulateDirect = async () => {
     if (!validateCommonInputs()) return;
     if (editedList.length === 0) {
-      toast.error('Informe o novo preço final em ao menos um item na grade.');
+      toast.error('Informe o novo preço em ao menos um item.');
       return;
     }
     setSimLoading(true);
@@ -596,7 +687,7 @@ export default function HorusPrecificacaoPdvPage() {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || 'Erro ao simular precificação.');
+      if (!res.ok) throw new Error(data?.detail || 'Erro ao simular.');
       setSimResult(data);
       setShowSimModal(true);
     } catch (err: any) {
@@ -606,7 +697,6 @@ export default function HorusPrecificacaoPdvPage() {
     }
   };
 
-  // ── Apply Direct / Replace All / Remove Items ───────────────────────────────
   const launchApplyJob = async (opts: {
     action_type: 'APPLY_ITEMS' | 'APPLY_SPREADSHEET' | 'REPLACE_ALL_PDVS' | 'REMOVE_ITEMS';
     itemsPayload: { cod_item: number; target_price?: number | null; discount_pct?: number | null; markup_pct?: number | null }[];
@@ -639,27 +729,23 @@ export default function HorusPrecificacaoPdvPage() {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || 'Erro ao iniciar lote de precificação.');
-      toast.success(`Lote #${data.batch_id} iniciado — acompanhando backup, gravação e validação...`);
+      if (!res.ok) throw new Error(data?.detail || 'Erro ao iniciar lote.');
+      toast.success(`Lote #${data.batch_id} iniciado com backup prévio!`);
       setShowSimModal(false);
       setReplaceModalConfig((p) => ({ ...p, open: false }));
       startPollingJob(data.batch_id);
-      if (opts.action_type === 'APPLY_ITEMS') {
-        setEditedPrices({});
-      }
-      if (opts.action_type === 'REMOVE_ITEMS') {
-        setCheckedItemIds(new Set());
-      }
+      if (opts.action_type === 'APPLY_ITEMS') setEditedPrices({});
+      if (opts.action_type === 'REMOVE_ITEMS') setCheckedItemIds(new Set());
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao iniciar job.');
+      toast.error(err?.message || 'Erro ao iniciar processamento.');
     }
   };
 
-  // ── Tab 2: Spreadsheet Upload & Parse ───────────────────────────────────────
+  // ── Tab 2: Spreadsheet ──────────────────────────────────────────────────────
   const handleSheetFileSelect = async (file: File | null) => {
     if (!file) return;
     if (file.size > MAX_SHEET_BYTES) {
-      toast.error('O arquivo excede o limite máximo permitido de 10 MB para planilhas.');
+      toast.error('Arquivo excede o limite de 10 MB.');
       return;
     }
     if (!validateCommonInputs()) return;
@@ -682,7 +768,7 @@ export default function HorusPrecificacaoPdvPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.detail || 'Erro ao processar planilha.');
       setSheetData(data);
-      toast.success(`Planilha lida: ${data.summary?.matched_items || 0} item(ns) localizado(s) no Horus.`);
+      toast.success(`${data.summary?.matched_items || 0} item(ns) localizado(s) no Horus.`);
     } catch (err: any) {
       toast.error(err?.message || 'Erro ao ler planilha.');
     } finally {
@@ -706,7 +792,7 @@ export default function HorusPrecificacaoPdvPage() {
     }
   };
 
-  // ── Tab 3: Scope Search & Apply ─────────────────────────────────────────────
+  // ── Tab 3: Scope Rules ──────────────────────────────────────────────────────
   useEffect(() => {
     if (activeTab !== 'scope') return;
     if (scopeType === 'TIPO') {
@@ -736,18 +822,18 @@ export default function HorusPrecificacaoPdvPage() {
       } finally {
         setLoadingScopeOptions(false);
       }
-    }, 250);
+    }, 220);
     return () => clearTimeout(timer);
   }, [activeTab, scopeType, scopeQuery, generos, tipos, authHeaders]);
 
   const handleApplyScopeRule = async () => {
     if (!validateCommonInputs()) return;
     if (selectedScopeEntities.length === 0) {
-      toast.error('Selecione ao menos uma Editora, Assunto, Grupo ou Tipo.');
+      toast.error('Selecione ao menos um item na lista.');
       return;
     }
     if (scopeOperation !== 'REMOVE' && scopeValue <= 0) {
-      toast.error('Informe um valor ou percentual maior que zero.');
+      toast.error('Informe um valor maior que zero.');
       return;
     }
     setSubmittingScope(true);
@@ -775,8 +861,8 @@ export default function HorusPrecificacaoPdvPage() {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || 'Erro ao aplicar regra por escopo.');
-      toast.success(`Lote #${data.batch_id} iniciado — acompanhando progresso e validação...`);
+      if (!res.ok) throw new Error(data?.detail || 'Erro ao aplicar regra.');
+      toast.success(`Lote #${data.batch_id} iniciado com backup prévio!`);
       startPollingJob(data.batch_id);
     } catch (err: any) {
       toast.error(err?.message || 'Erro ao aplicar regra.');
@@ -785,7 +871,7 @@ export default function HorusPrecificacaoPdvPage() {
     }
   };
 
-  // ── Tab 4: Active Policies & Backups / Restore ──────────────────────────────
+  // ── Tab 4: Policies & Backups ───────────────────────────────────────────────
   const loadPolicies = useCallback(async () => {
     if (!refPdv) return;
     setLoadingPolicies(true);
@@ -803,11 +889,11 @@ export default function HorusPrecificacaoPdvPage() {
         headers: authHeaders(),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || 'Erro ao carregar políticas do PDV.');
+      if (!res.ok) throw new Error(data?.detail || 'Erro ao carregar políticas.');
       setPolicies(data.policies || []);
       setCheckedPolicyKeys(new Set());
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao buscar políticas.');
+      toast.error(err?.message || 'Erro ao consultar políticas.');
     } finally {
       setLoadingPolicies(false);
     }
@@ -823,10 +909,7 @@ export default function HorusPrecificacaoPdvPage() {
   const handleRemoveCheckedPolicies = async () => {
     if (!validateCommonInputs()) return;
     const toRemove = policies.filter((p) => checkedPolicyKeys.has(`${p.table}:${p.sta}:${p.codigo}`));
-    if (toRemove.length === 0) {
-      toast.error('Marque ao menos uma política na tabela para remover.');
-      return;
-    }
+    if (toRemove.length === 0) return;
     try {
       const res = await fetch(`${API_URL}/horus-pdv-pricing/remove-policies`, {
         method: 'POST',
@@ -837,59 +920,56 @@ export default function HorusPrecificacaoPdvPage() {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || 'Erro ao remover políticas.');
-      toast.success(`Remoção iniciada (Lote #${data.batch_id}) com backup prévio.`);
+      if (!res.ok) throw new Error(data?.detail || 'Erro ao remover.');
+      toast.success(`Remoção iniciada (Lote #${data.batch_id})!`);
       startPollingJob(data.batch_id);
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao iniciar remoção.');
+      toast.error(err?.message || 'Erro ao remover.');
     }
   };
 
   const handleRestoreBackup = async (batchId: number) => {
-    if (!confirm(`Deseja restaurar no Horus exatamente o backup salvo antes do Lote #${batchId}?\n\nUm novo backup do estado atual também será gravado antes da reversão.`)) {
-      return;
-    }
+    if (!confirm(`Restaurar no Horus exatamente o backup anterior ao Lote #${batchId}?`)) return;
     try {
       const res = await fetch(`${API_URL}/horus-pdv-pricing/batches/${batchId}/restore`, {
         method: 'POST',
         headers: authHeaders(),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || 'Erro ao restaurar backup.');
-      toast.success(`Restauração do Lote #${batchId} iniciada (Lote #${data.batch_id})!`);
+      if (!res.ok) throw new Error(data?.detail || 'Erro ao restaurar.');
+      toast.success(`Restauração iniciada (Lote #${data.batch_id})!`);
       startPollingJob(data.batch_id);
     } catch (err: any) {
-      toast.error(err?.message || 'Erro ao restaurar backup.');
+      toast.error(err?.message || 'Erro ao restaurar.');
     }
   };
 
-  // ── Render ──────────────────────────────────────────────────────────────────
   const totalPages = Math.max(1, Math.ceil(itemsTotal / pageSize));
+  const needsQtyInput = stockOp === 'GTE' || stockOp === 'EQ' || stockOp === 'LTE';
 
+  // ── Loading / Error States ──────────────────────────────────────────────────
   if (loadingBootstrap) {
     return (
-      <div className="p-4 md:p-6 flex flex-col items-center justify-center min-h-[60vh] gap-3">
-        <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
-        <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
-          Conectando ao Horus Direct e carregando filiais e PDVs...
-        </p>
+      <div className="p-6 flex flex-col items-center justify-center min-h-[55vh] gap-3">
+        <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+        <p className="text-sm text-slate-500 dark:text-slate-400">Carregando filiais e PDVs do Horus...</p>
       </div>
     );
   }
 
   if (bootstrapError) {
     return (
-      <div className="p-4 md:p-6 max-w-2xl mx-auto mt-8">
-        <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-5 space-y-3">
-          <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300 font-bold text-base">
-            <AlertTriangle className="w-5 h-5 shrink-0" />
-            <span>Não foi possível inicializar a Precificação de PDV</span>
+      <div className="p-6 max-w-xl mx-auto mt-10">
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-900 p-6 space-y-3 shadow-sm">
+          <div className="flex items-center gap-2 text-rose-600 font-bold text-base">
+            <AlertTriangle className="w-5 h-5" />
+            <span>Falha ao conectar no Horus Direct</span>
           </div>
-          <p className="text-sm text-rose-800 dark:text-rose-200">{bootstrapError}</p>
+          <p className="text-sm text-slate-600 dark:text-slate-300">{bootstrapError}</p>
           <button
             type="button"
             onClick={loadBootstrap}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold cursor-pointer"
           >
             <RefreshCw className="w-4 h-4" />
             Tentar novamente
@@ -900,44 +980,260 @@ export default function HorusPrecificacaoPdvPage() {
   }
 
   return (
-    <div className="p-3 md:p-6 space-y-4 max-w-[1600px] mx-auto">
-      {/* ── Cabeçalho Principal ─────────────────────────────────────────────── */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 rounded-2xl bg-indigo-600 text-white shadow-sm shrink-0">
-            <Tag className="w-5 h-5" />
+    <div className="p-3 md:p-6 space-y-4 max-w-[1520px] mx-auto pb-24">
+      {/* ── Cabeçalho Minimalista ───────────────────────────────────────────── */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+            <Tag className="w-4 h-4" />
           </div>
-          <div>
-            <h1 className="text-base md:text-lg font-bold text-slate-900 dark:text-slate-100 leading-tight">
-              Precificação Direta de PDV (Horus Direct)
+          <div className="min-w-0">
+            <h1 className="text-base md:text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
+              Precificação de PDV
             </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Cálculo automático de desconto/acréscimo obedecendo o preço final por PDV, com backup e validação no Horus.
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              Horus Direct • Descontos e acréscimos com backup automático
             </p>
           </div>
         </div>
+
         <button
           type="button"
           onClick={loadBootstrap}
-          className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+          title="Recarregar PDVs do Horus"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-[13px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer shrink-0"
         >
           <RefreshCw className="w-4 h-4" />
-          Atualizar PDVs
+          <span className="hidden sm:inline">Sincronizar</span>
         </button>
       </div>
 
-      {/* ── Barra de Progresso & Validação Pós-Execução (Tempo Real) ────────── */}
+      {/* ── Barra de Contexto Clean (1 Linha: Filial + Combo PDVs + Vigência) ─ */}
+      <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-xs">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          {/* 1. Filial */}
+          <div className="md:col-span-4">
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+              <Building2 className="w-3.5 h-3.5 inline mr-1 text-slate-400" />
+              Filial
+            </label>
+            <select
+              value={selectedBranchKey}
+              onChange={(e) => handleBranchChange(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] font-medium text-slate-800 dark:text-slate-100 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition"
+            >
+              {branches.map((b) => {
+                const bk = `${b.cod_empresa}:${b.cod_filial}`;
+                return (
+                  <option key={bk} value={bk}>
+                    {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial})
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          {/* 2. Combo Box Multi-Select de PDVs */}
+          <div className="md:col-span-4 relative" ref={pdvComboRef}>
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+              <MonitorSmartphone className="w-3.5 h-3.5 inline mr-1 text-slate-400" />
+              PDVs de Destino
+            </label>
+            <button
+              type="button"
+              onClick={() => setPdvComboOpen((v) => !v)}
+              className={`w-full h-10 px-3 rounded-xl border text-left flex items-center justify-between gap-2 text-[13px] font-medium transition cursor-pointer ${
+                pdvComboOpen
+                  ? 'border-indigo-500 ring-2 ring-indigo-500/20 bg-white dark:bg-slate-900'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800'
+              }`}
+            >
+              <span className={`truncate ${selectedPdvsList.length === 0 ? 'text-slate-400' : 'text-slate-800 dark:text-slate-100'}`}>
+                {pdvComboLabel}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 text-xs font-bold font-mono">
+                  {selectedPdvsList.length}
+                </span>
+                <ChevronDown className={`w-4 h-4 text-slate-400 transition-transform ${pdvComboOpen ? 'rotate-180' : ''}`} />
+              </div>
+            </button>
+
+            {/* Dropdown do Combo de PDVs */}
+            {pdvComboOpen && (
+              <div className="absolute z-40 mt-1.5 left-0 right-0 sm:min-w-[380px] rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+                {/* Atalhos rápidos */}
+                <div className="p-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 space-y-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPdvKeys(branchReadyPdvs.map((p) => p.key));
+                        toast.success(`${branchReadyPdvs.length} PDV(s) da filial marcados.`);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Todos da Filial ({branchReadyPdvs.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPdvKeys(readyPdvs.map((p) => p.key));
+                        toast.success(`Todos os ${readyPdvs.length} PDVs marcados.`);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Todas as Filiais ({readyPdvs.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPdvKeys([])}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 text-slate-600 dark:text-slate-300 text-xs font-semibold cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={pdvSearchQuery}
+                      onChange={(e) => setPdvSearchQuery(e.target.value)}
+                      placeholder="Buscar PDV ou filial..."
+                      className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                {/* Lista compacta agrupada por filial */}
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredPdvGroups.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-slate-500">Nenhum PDV encontrado.</div>
+                  ) : (
+                    filteredPdvGroups.map((group) => {
+                      const allGroupChecked = group.pdvs.every((p) => selectedPdvKeys.includes(p.key));
+                      const toggleGroup = () => {
+                        if (allGroupChecked) {
+                          const rm = new Set(group.pdvs.map((p) => p.key));
+                          setSelectedPdvKeys((prev) => prev.filter((k) => !rm.has(k)));
+                        } else {
+                          setSelectedPdvKeys((prev) => Array.from(new Set([...prev, ...group.pdvs.map((p) => p.key)])));
+                        }
+                      };
+                      return (
+                        <div key={group.bk} className="py-1.5">
+                          <button
+                            type="button"
+                            onClick={toggleGroup}
+                            className="w-full px-3 py-1 flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400 hover:text-indigo-600 cursor-pointer"
+                          >
+                            <span className="truncate">{group.label}</span>
+                            <span className="text-indigo-600 dark:text-indigo-400 shrink-0 ml-2">
+                              {allGroupChecked ? 'Desmarcar' : 'Todos'}
+                            </span>
+                          </button>
+                          {group.pdvs.map((p) => {
+                            const checked = selectedPdvKeys.includes(p.key);
+                            return (
+                              <label
+                                key={p.key}
+                                className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer text-[13px]"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => togglePdvKey(p.key)}
+                                    className="w-4 h-4 rounded accent-indigo-600 shrink-0"
+                                  />
+                                  <span className="truncate text-slate-800 dark:text-slate-100">
+                                    <span className="font-mono text-xs text-slate-400 mr-1">#{p.cod_pdv}</span>
+                                    {p.desc_pdv}
+                                  </span>
+                                </div>
+                                {p.active_asc_count > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 text-xs font-semibold shrink-0">
+                                    +Acrésc
+                                  </span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="p-2 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setPdvComboOpen(false)}
+                    className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Concluir ({selectedPdvsList.length})
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 3. Vigência */}
+          <div className="md:col-span-4">
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+              <Calendar className="w-3.5 h-3.5 inline mr-1 text-slate-400" />
+              Vigência da Regra
+            </label>
+            <div className="flex items-center gap-2">
+              <div className="inline-flex h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setExpirationMode('NO_EXPIRATION')}
+                  className={`px-2.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    expirationMode === 'NO_EXPIRATION'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Sem data (2055)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpirationMode('DATE')}
+                  className={`px-2.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    expirationMode === 'DATE'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Data fixa
+                </button>
+              </div>
+              {expirationMode === 'DATE' && (
+                <input
+                  type="date"
+                  value={expirationDate}
+                  onChange={(e) => setExpirationDate(e.target.value)}
+                  className="flex-1 h-10 px-2.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-800 text-[13px] font-medium outline-none focus:ring-2 focus:ring-indigo-500/20"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* ── Barra de Progresso (apenas quando um lote está em execução/concluído) */}
       {activeJob && (
         <div
-          className={`rounded-2xl border p-4 shadow-sm transition-all ${
+          className={`rounded-2xl border p-4 shadow-xs ${
             activeJob.status === 'FAILED'
-              ? 'border-rose-300 bg-rose-50/80 dark:border-rose-800 dark:bg-rose-950/30'
+              ? 'border-rose-200 bg-rose-50/70 dark:border-rose-900 dark:bg-rose-950/30'
               : activeJob.status === 'COMPLETED'
-              ? 'border-emerald-300 bg-emerald-50/80 dark:border-emerald-800 dark:bg-emerald-950/30'
-              : 'border-indigo-300 bg-indigo-50/70 dark:border-indigo-800 dark:bg-indigo-950/30'
+              ? 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-900 dark:bg-emerald-950/30'
+              : 'border-indigo-200 bg-indigo-50/60 dark:border-indigo-900 dark:bg-indigo-950/30'
           }`}
         >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
+          <div className="flex items-center justify-between gap-3 mb-2">
             <div className="flex items-center gap-2.5 min-w-0">
               {activeJob.status === 'COMPLETED' ? (
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
@@ -947,330 +1243,58 @@ export default function HorusPrecificacaoPdvPage() {
                 <Loader2 className="w-5 h-5 text-indigo-600 animate-spin shrink-0" />
               )}
               <div className="min-w-0">
-                <p className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                <p className="text-[13px] font-bold text-slate-900 dark:text-slate-100 truncate">
                   Lote #{activeJob.id} — {activeJob.title}
                 </p>
-                <p className="text-xs text-slate-600 dark:text-slate-300">
-                  {activeJob.progress_stage || activeJob.status}
-                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">{activeJob.progress_stage || activeJob.status}</p>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              <span className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-slate-900 text-xs font-bold font-mono text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
-                {activeJob.progress_pct}% ({activeJob.processed_operations}/{activeJob.total_operations})
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs font-mono font-bold text-slate-700 dark:text-slate-200">
+                {activeJob.progress_pct}%
               </span>
-              {activeJob.has_backup && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 text-white text-xs font-semibold">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  Backup: {activeJob.backup_counts?.desc_rows || 0}D / {activeJob.backup_counts?.asc_rows || 0}A
-                </span>
+              {activeJob.status === 'COMPLETED' && activeJob.has_backup && activeJob.action_type !== 'RESTORE_BACKUP' && (
+                <button
+                  type="button"
+                  onClick={() => handleRestoreBackup(activeJob.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Desfazer
+                </button>
               )}
               {(activeJob.status === 'COMPLETED' || activeJob.status === 'FAILED') && (
                 <button
                   type="button"
                   onClick={() => setActiveJob(null)}
-                  className="p-1.5 rounded-lg hover:bg-black/10 text-slate-600 dark:text-slate-300 cursor-pointer"
-                  title="Fechar aviso"
+                  className="p-1 rounded-lg hover:bg-black/10 text-slate-500 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               )}
             </div>
           </div>
-
-          <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+          <div className="w-full h-2 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
             <div
               className={`h-full transition-all duration-300 rounded-full ${
-                activeJob.status === 'FAILED'
-                  ? 'bg-rose-600'
-                  : activeJob.status === 'COMPLETED'
-                  ? 'bg-emerald-600'
-                  : 'bg-indigo-600'
+                activeJob.status === 'FAILED' ? 'bg-rose-600' : activeJob.status === 'COMPLETED' ? 'bg-emerald-600' : 'bg-indigo-600'
               }`}
               style={{ width: `${Math.max(4, activeJob.progress_pct)}%` }}
             />
           </div>
-
-          {activeJob.status === 'COMPLETED' && (
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                {activeJob.validation_report?.verified ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    100% Validado no Horus ({activeJob.validation_report.matched_ops}/{activeJob.validation_report.checked_ops})
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    Validação: {activeJob.validation_report?.matched_ops || 0}/{activeJob.validation_report?.checked_ops || 0} conferidos
-                  </span>
-                )}
-                {activeJob.summary?.discounts_written > 0 && (
-                  <span className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
-                    Descontos gravados: {activeJob.summary.discounts_written}
-                  </span>
-                )}
-                {activeJob.summary?.markups_written > 0 && (
-                  <span className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-900/40 border border-amber-300 dark:border-amber-800 font-semibold text-amber-800 dark:text-amber-200">
-                    Acréscimos gravados: {activeJob.summary.markups_written}
-                  </span>
-                )}
-                {activeJob.summary?.removed_count > 0 && (
-                  <span className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
-                    Removidos: {activeJob.summary.removed_count}
-                  </span>
-                )}
-              </div>
-              {activeJob.has_backup && activeJob.action_type !== 'RESTORE_BACKUP' && (
-                <button
-                  type="button"
-                  onClick={() => handleRestoreBackup(activeJob.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Desfazer (Restaurar Backup)
-                </button>
-              )}
-            </div>
-          )}
-
           {activeJob.error_message && (
-            <p className="mt-2 text-xs font-medium text-rose-700 dark:text-rose-300">
-              {activeJob.error_message}
-            </p>
+            <p className="mt-2 text-xs text-rose-700 dark:text-rose-300 font-medium">{activeJob.error_message}</p>
           )}
         </div>
       )}
 
-      {/* ── Painel Persistente: Filial, PDVs de Destino & Vigência ──────────── */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden">
-        <div className="p-3.5 md:p-4 border-b border-slate-100 dark:border-slate-800 grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-          {/* Filial de Referência */}
-          <div className="lg:col-span-4">
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-              <Building2 className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
-              Filial de Referência (Custo, Saldo e Consulta)
-            </label>
-            <select
-              value={selectedBranchKey}
-              onChange={(e) => handleBranchChange(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] font-medium text-slate-800 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500 outline-none"
-            >
-              {branches.map((b) => {
-                const bk = `${b.cod_empresa}:${b.cod_filial}`;
-                const cnt = pdvsByBranch[bk]?.pdvs.length || 0;
-                return (
-                  <option key={bk} value={bk}>
-                    {b.nome} (Emp {b.cod_empresa} / Fil {b.cod_filial} — {cnt} PDVs)
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-
-          {/* PDV de Referência para exibição na grade */}
-          <div className="lg:col-span-3">
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-              <MonitorSmartphone className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
-              PDV de Referência (Preços na Grade)
-            </label>
-            <select
-              value={refPdvKey}
-              onChange={(e) => setRefPdvKey(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] font-medium text-slate-800 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500 outline-none"
-            >
-              {branchPdvs.map((p) => (
-                <option key={p.key} value={p.key}>
-                  #{p.cod_pdv} {p.desc_pdv} {p.active_asc_count > 0 ? `(+Acrésc)` : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Vigência da Política */}
-          <div className="lg:col-span-5">
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-              <Calendar className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
-              Vigência da Precificação no Horus
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setExpirationMode('NO_EXPIRATION')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                    expirationMode === 'NO_EXPIRATION'
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700'
-                  }`}
-                >
-                  Sem data (até 2055)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExpirationMode('DATE')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                    expirationMode === 'DATE'
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700'
-                  }`}
-                >
-                  Com vencimento
-                </button>
-              </div>
-              {expirationMode === 'DATE' && (
-                <input
-                  type="date"
-                  value={expirationDate}
-                  onChange={(e) => setExpirationDate(e.target.value)}
-                  className="flex-1 px-3 py-1.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-800 text-[13px] font-semibold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Barra de Controle de PDVs de Destino */}
-        <div className="px-3.5 md:px-4 py-2.5 bg-slate-50/80 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={() => setPdvDrawerOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-[13px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
-            >
-              {pdvDrawerOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-              PDVs de Destino Selecionados:
-              <span className="px-2 py-0.5 rounded-lg bg-indigo-600 text-white text-xs font-bold">
-                {selectedPdvsPayload.length} de {pdvs.filter((p) => p.ready).length}
-              </span>
-            </button>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={selectAllBranchPdvs}
-              className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold border border-indigo-200 dark:border-indigo-800 cursor-pointer"
-            >
-              Replicar: Todos os PDVs da Filial
-            </button>
-            <button
-              type="button"
-              onClick={selectAllGlobalPdvs}
-              className="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 text-xs font-bold border border-emerald-200 dark:border-emerald-800 cursor-pointer"
-            >
-              Replicar: Todas as Filiais (Todos PDVs)
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedPdvKeys([])}
-              className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-semibold border border-slate-200 dark:border-slate-700 cursor-pointer"
-            >
-              Limpar
-            </button>
-          </div>
-        </div>
-
-        {/* Grade Retrátil de PDVs agrupados por Filial */}
-        {pdvDrawerOpen && (
-          <div className="p-3.5 md:p-4 border-t border-slate-100 dark:border-slate-800 max-h-[260px] overflow-y-auto space-y-3">
-            {Object.entries(pdvsByBranch).map(([bk, group]) => {
-              const readyPdvs = group.pdvs.filter((p) => p.ready);
-              const allChecked = readyPdvs.length > 0 && readyPdvs.every((p) => selectedPdvKeys.includes(p.key));
-              const toggleGroup = () => {
-                if (allChecked) {
-                  const rm = new Set(readyPdvs.map((p) => p.key));
-                  setSelectedPdvKeys((prev) => prev.filter((k) => !rm.has(k)));
-                } else {
-                  setSelectedPdvKeys((prev) => Array.from(new Set([...prev, ...readyPdvs.map((p) => p.key)])));
-                }
-              };
-              return (
-                <div key={bk} className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <button
-                      type="button"
-                      onClick={toggleGroup}
-                      className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 cursor-pointer"
-                    >
-                      <span
-                        className={`w-4 h-4 rounded flex items-center justify-center border ${
-                          allChecked
-                            ? 'bg-indigo-600 border-indigo-600 text-white'
-                            : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800'
-                        }`}
-                      >
-                        {allChecked && <Check className="w-3 h-3" />}
-                      </span>
-                      {group.label}
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 pl-1">
-                    {group.pdvs.map((p) => {
-                      const checked = selectedPdvKeys.includes(p.key);
-                      return (
-                        <label
-                          key={p.key}
-                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-[13px] transition-colors cursor-pointer ${
-                            !p.ready
-                              ? 'opacity-50 cursor-not-allowed border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-900'
-                              : checked
-                              ? 'border-indigo-400 bg-indigo-50/70 dark:border-indigo-600 dark:bg-indigo-950/40'
-                              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              disabled={!p.ready}
-                              checked={checked}
-                              onChange={() => togglePdvKey(p.key)}
-                              className="w-4 h-4 rounded accent-indigo-600 shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <p className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                                #{p.cod_pdv} {p.desc_pdv}
-                              </p>
-                              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                Local {p.cod_local ?? 'N/D'} {p.nom_local ? `• ${p.nom_local}` : ''}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {p.active_desc_count > 0 && (
-                              <span
-                                title={`${p.active_desc_count} descontos ativos`}
-                                className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 text-xs font-bold font-mono"
-                              >
-                                -{p.active_desc_count}
-                              </span>
-                            )}
-                            {p.active_asc_count > 0 && (
-                              <span
-                                title={`${p.active_asc_count} acréscimos ativos em NF_SERIEPARAM_ASC`}
-                                className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-bold font-mono"
-                              >
-                                +{p.active_asc_count}
-                              </span>
-                            )}
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* ── Abas de Operação ────────────────────────────────────────────────── */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+      {/* ── Abas Limpas (Underline Minimalista) ─────────────────────────────── */}
+      <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto">
         {[
-          { id: 'direct', label: 'Precificação Direta (Grade)', icon: Tag },
-          { id: 'spreadsheet', label: 'Planilha (Lote Excel/CSV)', icon: FileSpreadsheet },
-          { id: 'scope', label: 'Por Editora / Assunto / Tipo', icon: Layers },
-          { id: 'history', label: 'Políticas Ativas & Backups', icon: History },
+          { id: 'direct', label: 'Precificação Direta', icon: Tag },
+          { id: 'spreadsheet', label: 'Planilha', icon: FileSpreadsheet },
+          { id: 'scope', label: 'Por Editora / Assunto', icon: Layers },
+          { id: 'history', label: 'Histórico & Backups', icon: History },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -1279,10 +1303,10 @@ export default function HorusPrecificacaoPdvPage() {
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id as any)}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-bold whitespace-nowrap transition-all cursor-pointer ${
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-[13px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                 active
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  ? 'border-indigo-600 text-indigo-700 dark:text-indigo-400'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
               }`}
             >
               <Icon className="w-4 h-4" />
@@ -1293,16 +1317,17 @@ export default function HorusPrecificacaoPdvPage() {
       </div>
 
       {/* ══════════════════════════════════════════════════════════════════════ */}
-      {/* ABA 1: PRECIFICAÇÃO DIRETA (GRADE EXCEL)                              */}
+      {/* ABA 1: PRECIFICAÇÃO DIRETA — FILTRO LIMPO + GRADE                     */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {activeTab === 'direct' && (
-        <div className="space-y-3">
-          {/* Filtros */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 md:p-4 shadow-sm space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
-              <div className="lg:col-span-4">
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                  Buscar (ISBN, vários ISBNs, Cód. Item ou Título)
+        <div className="space-y-4">
+          {/* Bloco de Filtros Enxuto */}
+          <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+              {/* Busca ISBN/Título */}
+              <div className="lg:col-span-3">
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Produto (ISBN ou Título)
                 </label>
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1311,29 +1336,29 @@ export default function HorusPrecificacaoPdvPage() {
                     value={searchQ}
                     onChange={(e) => setSearchQ(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && fetchItems(1)}
-                    placeholder="Ex: 9786555116274 ou título..."
-                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500"
+                    placeholder="ISBN, código ou título..."
+                    className="w-full h-10 pl-9 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none"
                   />
                 </div>
               </div>
 
-              {/* Editora Search */}
-              <div className="lg:col-span-3 relative">
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+              {/* Editora Combo */}
+              <div className="lg:col-span-3 relative" ref={editoraBoxRef}>
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
                   Editora
                 </label>
                 <div className="relative">
                   <input
                     type="text"
-                    value={filterEditora ? `${filterEditora.code} - ${filterEditora.name}` : editoraQuery}
+                    value={filterEditora ? filterEditora.name : editoraQuery}
                     onFocus={() => setShowEditoraDrop(true)}
                     onChange={(e) => {
                       setFilterEditora(null);
                       setEditoraQuery(e.target.value);
                       setShowEditoraDrop(true);
                     }}
-                    placeholder="Filtrar editora..."
-                    className="w-full px-3 py-2 pr-8 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500"
+                    placeholder="Todas as editoras"
+                    className="w-full h-10 px-3 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none"
                   />
                   {(filterEditora || editoraQuery) && (
                     <button
@@ -1351,7 +1376,7 @@ export default function HorusPrecificacaoPdvPage() {
                 {showEditoraDrop && (
                   <div className="absolute z-30 mt-1 w-full max-h-56 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg">
                     {editoraOptions.length === 0 ? (
-                      <div className="px-3 py-2 text-xs text-slate-500">Digite para buscar editoras...</div>
+                      <div className="px-3 py-2 text-xs text-slate-500">Digite o nome da editora...</div>
                     ) : (
                       editoraOptions.map((ed) => (
                         <button
@@ -1362,35 +1387,27 @@ export default function HorusPrecificacaoPdvPage() {
                             setEditoraQuery('');
                             setShowEditoraDrop(false);
                           }}
-                          className="w-full text-left px-3 py-2 text-[13px] hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-slate-800 dark:text-slate-100 cursor-pointer"
+                          className="w-full text-left px-3 py-2 text-[13px] hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer"
                         >
-                          <span className="font-mono text-xs text-slate-400 mr-1.5">#{ed.code}</span>
                           {ed.name}
                         </button>
                       ))
                     )}
-                    <button
-                      type="button"
-                      onClick={() => setShowEditoraDrop(false)}
-                      className="w-full text-center py-1.5 text-xs font-semibold text-slate-500 border-t border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      Fechar
-                    </button>
                   </div>
                 )}
               </div>
 
-              {/* Assunto / Gênero */}
-              <div className="lg:col-span-3">
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+              {/* Assunto Combo */}
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
                   Assunto / Gênero
                 </label>
                 <select
                   value={filterGenero}
                   onChange={(e) => setFilterGenero(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 outline-none"
                 >
-                  <option value="">Todos os assuntos</option>
+                  <option value="">Todos</option>
                   {generos.map((g) => (
                     <option key={g.code} value={String(g.code)}>
                       {g.name}
@@ -1399,408 +1416,438 @@ export default function HorusPrecificacaoPdvPage() {
                 </select>
               </div>
 
-              {/* Botão Filtrar */}
-              <div className="lg:col-span-2 flex items-end">
+              {/* Filtro de Quantidade em Estoque */}
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Quantidade em Estoque
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={stockOp}
+                    onChange={(e) => setStockOp(e.target.value as StockOperator)}
+                    className="flex-1 min-w-0 h-10 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 outline-none"
+                  >
+                    <option value="GT_ZERO">Com saldo (&gt; 0)</option>
+                    <option value="GTE">Maior ou igual (≥)</option>
+                    <option value="EQ">Exatamente (=)</option>
+                    <option value="LTE">Menor ou igual (≤)</option>
+                    <option value="ZERO">Zerado (= 0)</option>
+                    <option value="ANY">Qualquer</option>
+                  </select>
+                  {needsQtyInput && (
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={stockQtyInput}
+                      onChange={(e) => setStockQtyInput(e.target.value.replace(/\D/g, ''))}
+                      onKeyDown={(e) => e.key === 'Enter' && fetchItems(1)}
+                      placeholder="Qtd"
+                      className="w-16 h-10 px-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-800 text-[13px] font-mono font-bold text-center outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Botão Carregar */}
+              <div className="lg:col-span-2">
                 <button
                   type="button"
                   onClick={() => fetchItems(1)}
                   disabled={loadingItems}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold shadow-sm cursor-pointer disabled:opacity-60"
+                  className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold shadow-xs transition cursor-pointer disabled:opacity-60"
                 >
-                  {loadingItems ? <Loader2 className="w-4 h-4 animate-spin" /> : <Filter className="w-4 h-4" />}
-                  Filtrar Itens
+                  {loadingItems ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                  Carregar Itens
                 </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-4 text-[13px]">
-                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
-                  <input
-                    type="checkbox"
-                    checked={onlyWithStock}
-                    onChange={(e) => setOnlyWithStock(e.target.checked)}
-                    className="w-4 h-4 rounded accent-indigo-600"
-                  />
-                  Apenas com saldo na filial
-                </label>
-                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-4 text-[13px]">
+                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-600 dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={onlyWithPolicy}
                     onChange={(e) => setOnlyWithPolicy(e.target.checked)}
                     className="w-4 h-4 rounded accent-indigo-600"
                   />
-                  Apenas com política ativa no PDV ref.
+                  Somente itens com regra ativa
                 </label>
-              </div>
-              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                {itemsTotal.toLocaleString('pt-BR')} itens encontrados • Página {page} de {totalPages}
-              </div>
-            </div>
-          </div>
-
-          {/* Barra de Ações dos Itens Editados / Selecionados */}
-          {(editedList.length > 0 || checkedItemIds.size > 0) && (
-            <div className="rounded-2xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-[13px]">
-                {editedList.length > 0 && (
-                  <span className="px-3 py-1 rounded-xl bg-indigo-600 text-white font-bold">
-                    {editedList.length} item(ns) com novo preço pronto(s)
-                  </span>
-                )}
-                {editedAlertsSummary.aboveBase > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-xs font-bold border border-amber-300 dark:border-amber-700">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    {editedAlertsSummary.aboveBase} acima da capa/base (gravará Acréscimo)
-                  </span>
-                )}
-                {editedAlertsSummary.belowCost > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-200 text-xs font-bold border border-rose-300 dark:border-rose-700">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    {editedAlertsSummary.belowCost} abaixo do custo médio
-                  </span>
-                )}
-                {checkedItemIds.size > 0 && (
-                  <span className="px-2.5 py-1 rounded-xl bg-slate-800 text-white text-xs font-bold">
-                    {checkedItemIds.size} marcado(s)
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {editedList.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handleSimulateDirect}
-                      disabled={simLoading}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 text-[13px] font-bold cursor-pointer"
-                    >
-                      {simLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Eye className="w-4 h-4" />}
-                      Simular nos {selectedPdvsPayload.length} PDVs
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        launchApplyJob({
-                          action_type: 'APPLY_ITEMS',
-                          itemsPayload: editedList.map((e) => ({ cod_item: e.item.cod_item, target_price: e.target_price })),
-                          allow_markup: true,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13px] font-bold shadow-sm cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      Aplicar nos PDVs
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setReplaceModalConfig({ open: true, source: 'direct', clearMarkups: false, clearNonItem: false })}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[13px] font-bold cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      Apagar Tudo &amp; Subir Estes
-                    </button>
-                  </>
-                )}
-                {checkedItemIds.size > 0 && (
+                {(searchQ || filterEditora || filterGenero || onlyWithPolicy || stockOp !== 'GT_ZERO') && (
                   <button
                     type="button"
                     onClick={() => {
-                      if (!confirm(`Remover descontos e acréscimos vigentes dos ${checkedItemIds.size} itens marcados nos ${selectedPdvsPayload.length} PDVs selecionados? (Backup será salvo antes)`)) {
-                        return;
-                      }
-                      launchApplyJob({
-                        action_type: 'REMOVE_ITEMS',
-                        itemsPayload: Array.from(checkedItemIds).map((id) => ({ cod_item: id })),
-                      });
+                      setSearchQ('');
+                      setFilterEditora(null);
+                      setEditoraQuery('');
+                      setFilterGenero('');
+                      setStockOp('GT_ZERO');
+                      setStockQtyInput('5');
+                      setOnlyWithPolicy(false);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-bold cursor-pointer"
+                    className="text-xs font-semibold text-slate-400 hover:text-indigo-600 cursor-pointer"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    Remover Políticas ({checkedItemIds.size})
+                    Limpar filtros
                   </button>
                 )}
               </div>
+              {hasLoadedOnce && (
+                <span className="text-xs font-medium text-slate-500">
+                  {itemsTotal.toLocaleString('pt-BR')} itens • PDV ref.: #{refPdv?.cod_pdv} {refPdv?.desc_pdv}
+                </span>
+              )}
             </div>
-          )}
-
-          {/* Tabela Excel de Itens */}
-          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
-            <table className="w-full border-collapse text-left">
-              <thead>
-                <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wide">
-                  <th className="py-2.5 px-3 w-10">
-                    <input
-                      type="checkbox"
-                      checked={items.length > 0 && items.every((i) => checkedItemIds.has(i.cod_item))}
-                      onChange={(e) => {
-                        if (e.target.checked) {
-                          setCheckedItemIds(new Set(items.map((i) => i.cod_item)));
-                        } else {
-                          setCheckedItemIds(new Set());
-                        }
-                      }}
-                      className="w-4 h-4 rounded accent-indigo-600"
-                    />
-                  </th>
-                  <th className="py-2.5 px-3">ISBN / Item</th>
-                  <th className="py-2.5 px-3">Título / Editora / Assunto</th>
-                  <th className="py-2.5 px-3 text-right">Saldo</th>
-                  <th className="py-2.5 px-3 text-right">Capa</th>
-                  <th className="py-2.5 px-3 text-right">Custo</th>
-                  <th className="py-2.5 px-3 text-right">Política PDV Ref.</th>
-                  <th className="py-2.5 px-3 text-right">Preço Atual</th>
-                  <th className="py-2.5 px-3 w-44">Novo Preço Final</th>
-                  <th className="py-2.5 px-3 text-right">Cálculo / Margem</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
-                {loadingItems ? (
-                  <tr>
-                    <td colSpan={10} className="py-12 text-center text-slate-500">
-                      <Loader2 className="w-6 h-6 animate-spin inline mr-2 text-indigo-600" />
-                      Consultando Horus SQL Direct...
-                    </td>
-                  </tr>
-                ) : items.length === 0 ? (
-                  <tr>
-                    <td colSpan={10} className="py-12 text-center text-slate-500">
-                      Nenhum item encontrado com os filtros atuais.
-                    </td>
-                  </tr>
-                ) : (
-                  items.map((it) => {
-                    const edited = editedPrices[it.cod_item];
-                    const newPrice = edited?.target_price ?? 0;
-                    const baseInherited = Number((it.vlr_capa * (1 + (it.inherited_asc_pct || 0) / 100)).toFixed(2));
-                    const isEdited = newPrice > 0;
-                    const isAboveBase = isEdited && newPrice > baseInherited;
-                    const isBelowCost = isEdited && it.custo_medio > 0 && newPrice < it.custo_medio;
-                    const calcDescPct = isEdited && !isAboveBase && baseInherited > 0
-                      ? Number((((baseInherited - newPrice) / baseInherited) * 100).toFixed(4))
-                      : 0;
-                    const calcAscPct = isEdited && isAboveBase && it.vlr_capa > 0
-                      ? Number((((newPrice / it.vlr_capa) - 1) * 100).toFixed(4))
-                      : 0;
-                    const projMargin = isEdited && it.custo_medio > 0
-                      ? Number((((newPrice - it.custo_medio) / newPrice) * 100).toFixed(1))
-                      : null;
-
-                    return (
-                      <tr
-                        key={it.cod_item}
-                        className={`transition-colors ${
-                          isEdited
-                            ? isAboveBase
-                              ? 'bg-amber-50/70 dark:bg-amber-950/20'
-                              : isBelowCost
-                              ? 'bg-rose-50/60 dark:bg-rose-950/20'
-                              : 'bg-indigo-50/50 dark:bg-indigo-950/20'
-                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
-                        }`}
-                      >
-                        <td className="py-2.5 px-3">
-                          <input
-                            type="checkbox"
-                            checked={checkedItemIds.has(it.cod_item)}
-                            onChange={(e) => {
-                              setCheckedItemIds((prev) => {
-                                const next = new Set(prev);
-                                if (e.target.checked) next.add(it.cod_item);
-                                else next.delete(it.cod_item);
-                                return next;
-                              });
-                            }}
-                            className="w-4 h-4 rounded accent-indigo-600"
-                          />
-                        </td>
-                        <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100">{it.isbn || '—'}</div>
-                          <div className="text-xs text-slate-500">#{it.cod_item}</div>
-                        </td>
-                        <td className="py-2.5 px-3 max-w-[280px]">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate" title={it.titulo}>
-                            {it.titulo}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                            {it.nom_editora || 'Sem editora'}
-                            {it.nom_genero ? ` • ${it.nom_genero}` : ''}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-700 dark:text-slate-200">
-                          {it.saldo_filial}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
-                          {fmtBRL(it.vlr_capa)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono text-slate-600 dark:text-slate-300">
-                          {it.custo_medio > 0 ? fmtBRL(it.custo_medio) : '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          <div className="flex flex-col items-end gap-0.5">
-                            {it.active_asc_pct > 0 && (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-xs font-bold font-mono">
-                                +{fmtPct(it.active_asc_pct, 2)} ({it.active_asc_scope})
-                              </span>
-                            )}
-                            {it.active_desc_pct > 0 && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-200 text-xs font-bold font-mono">
-                                -{fmtPct(it.active_desc_pct, 2)} ({it.active_desc_scope})
-                              </span>
-                            )}
-                            {it.active_asc_pct === 0 && it.active_desc_pct === 0 && (
-                              <span className="text-xs text-slate-400">Sem regra</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono">
-                          <div className="font-bold text-slate-900 dark:text-slate-100">{fmtBRL(it.preco_atual_pdv)}</div>
-                          {it.margem_atual_pct !== null && (
-                            <div className="text-xs text-slate-500">Mg {fmtPct(it.margem_atual_pct, 1)}</div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="flex items-center gap-1">
-                            <CurrencyInput
-                              value={newPrice}
-                              allowEmpty
-                              prefixStr="R$ "
-                              placeholder="R$ 0,00"
-                              onChangeValue={(val) => {
-                                setEditedPrices((prev) => {
-                                  const next = { ...prev };
-                                  if (val <= 0) {
-                                    delete next[it.cod_item];
-                                  } else {
-                                    next[it.cod_item] = { target_price: val, item: it };
-                                  }
-                                  return next;
-                                });
-                              }}
-                              className="w-32 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] font-mono font-bold text-right text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500 outline-none"
-                            />
-                            {isEdited && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setEditedPrices((prev) => {
-                                    const next = { ...prev };
-                                    delete next[it.cod_item];
-                                    return next;
-                                  })
-                                }
-                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                                title="Limpar edição"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          {isEdited ? (
-                            <div className="flex flex-col items-end gap-0.5">
-                              {isAboveBase ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-600 text-white text-xs font-bold font-mono">
-                                  <TrendingUp className="w-3 h-3" />
-                                  +{fmtPct(calcAscPct, 2)} Acrésc.
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600 text-white text-xs font-bold font-mono">
-                                  -{fmtPct(calcDescPct, 4)} Desc.
-                                </span>
-                              )}
-                              {projMargin !== null && (
-                                <span
-                                  className={`text-xs font-bold font-mono ${
-                                    isBelowCost ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'
-                                  }`}
-                                >
-                                  Mg {fmtPct(projMargin, 1)} {isBelowCost ? '⚠ Abaixo custo' : ''}
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-slate-400">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
           </div>
 
-          {/* Paginação */}
-          {totalPages > 1 && (
-            <div className="flex items-center justify-between px-2 text-[13px]">
-              <button
-                type="button"
-                disabled={page <= 1 || loadingItems}
-                onClick={() => fetchItems(page - 1)}
-                className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
-              >
-                Anterior
-              </button>
-              <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                Página {page} de {totalPages}
-              </span>
-              <button
-                type="button"
-                disabled={page >= totalPages || loadingItems}
-                onClick={() => fetchItems(page + 1)}
-                className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
-              >
-                Próxima
-              </button>
+          {/* Estado Inicial Clean (antes de carregar) */}
+          {!hasLoadedOnce ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/50 py-14 px-6 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
+                <SlidersHorizontal className="w-6 h-6" />
+              </div>
+              <div className="max-w-md mx-auto space-y-1">
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                  Filtre os produtos para iniciar a precificação
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Escolha Editora, Assunto, ISBN ou a quantidade em estoque desejada acima e clique em <strong>Carregar Itens</strong>.
+                </p>
+              </div>
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => fetchItems(1, { stockOp: 'GT_ZERO', onlyWithPolicy: false })}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  Carregar itens com saldo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlyWithPolicy(true);
+                    fetchItems(1, { stockOp: 'ANY', onlyWithPolicy: true });
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  Ver itens com regra ativa
+                </button>
+              </div>
             </div>
+          ) : (
+            <>
+              {/* Preenchimento rápido para marcados */}
+              {checkedItemIds.size > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-[13px] font-semibold text-slate-700 dark:text-slate-200">
+                    {checkedItemIds.size} item(ns) marcado(s) — preencher preço em lote:
+                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickFillMode('DISC');
+                          setQuickFillValue(0);
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer ${
+                          quickFillMode === 'DISC' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        % Desc.
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickFillMode('PRICE');
+                          setQuickFillValue(0);
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer ${
+                          quickFillMode === 'PRICE' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        R$ Fixo
+                      </button>
+                    </div>
+                    <CurrencyInput
+                      value={quickFillValue}
+                      onChangeValue={setQuickFillValue}
+                      prefixStr={quickFillMode === 'PRICE' ? 'R$ ' : ''}
+                      suffixStr={quickFillMode === 'DISC' ? '%' : ''}
+                      max={quickFillMode === 'DISC' ? 99.99 : undefined}
+                      className="w-28 h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] font-mono font-bold text-right outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleQuickFillChecked}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Preencher
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Tabela Ultra-Clean */}
+              <div className="overflow-x-auto rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      <th className="py-3 px-3.5 w-10">
+                        <input
+                          type="checkbox"
+                          checked={items.length > 0 && items.every((i) => checkedItemIds.has(i.cod_item))}
+                          onChange={(e) => {
+                            if (e.target.checked) setCheckedItemIds(new Set(items.map((i) => i.cod_item)));
+                            else setCheckedItemIds(new Set());
+                          }}
+                          className="w-4 h-4 rounded accent-indigo-600"
+                        />
+                      </th>
+                      <th className="py-3 px-3">Produto</th>
+                      <th className="py-3 px-3 text-right">Saldo</th>
+                      <th className="py-3 px-3 text-right">Capa</th>
+                      <th className="py-3 px-3 text-right">Custo</th>
+                      <th className="py-3 px-3 text-right">Atual no PDV</th>
+                      <th className="py-3 px-3 w-40">Novo Preço</th>
+                      <th className="py-3 px-3 text-right">Desconto / Margem</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[13px]">
+                    {loadingItems ? (
+                      <tr>
+                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                          <Loader2 className="w-5 h-5 animate-spin inline mr-2 text-indigo-600" />
+                          Carregando itens do Horus...
+                        </td>
+                      </tr>
+                    ) : items.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                          Nenhum produto encontrado com esses filtros.
+                        </td>
+                      </tr>
+                    ) : (
+                      items.map((it) => {
+                        const edited = editedPrices[it.cod_item];
+                        const newPrice = edited?.target_price ?? 0;
+                        const isEdited = newPrice > 0;
+                        const baseInherited = Number((it.vlr_capa * (1 + (it.inherited_asc_pct || 0) / 100)).toFixed(2));
+                        const isAboveBase = isEdited && newPrice > baseInherited;
+                        const isBelowCost = isEdited && it.custo_medio > 0 && newPrice < it.custo_medio;
+                        const calcDescPct =
+                          isEdited && !isAboveBase && baseInherited > 0
+                            ? Number((((baseInherited - newPrice) / baseInherited) * 100).toFixed(4))
+                            : 0;
+                        const calcAscPct =
+                          isEdited && isAboveBase && it.vlr_capa > 0
+                            ? Number((((newPrice / it.vlr_capa) - 1) * 100).toFixed(4))
+                            : 0;
+                        const projMargin =
+                          isEdited && it.custo_medio > 0
+                            ? Number((((newPrice - it.custo_medio) / newPrice) * 100).toFixed(1))
+                            : null;
+
+                        return (
+                          <tr
+                            key={it.cod_item}
+                            className={`transition-colors ${
+                              isEdited
+                                ? isAboveBase
+                                  ? 'bg-amber-50/50 dark:bg-amber-950/20'
+                                  : isBelowCost
+                                  ? 'bg-rose-50/50 dark:bg-rose-950/20'
+                                  : 'bg-indigo-50/40 dark:bg-indigo-950/20'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                            }`}
+                          >
+                            <td className="py-3 px-3.5">
+                              <input
+                                type="checkbox"
+                                checked={checkedItemIds.has(it.cod_item)}
+                                onChange={(e) => {
+                                  setCheckedItemIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (e.target.checked) next.add(it.cod_item);
+                                    else next.delete(it.cod_item);
+                                    return next;
+                                  });
+                                }}
+                                className="w-4 h-4 rounded accent-indigo-600"
+                              />
+                            </td>
+                            <td className="py-3 px-3 max-w-[340px]">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 truncate" title={it.titulo}>
+                                {it.titulo}
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                <span className="font-mono">{it.isbn || `#${it.cod_item}`}</span>
+                                {it.nom_editora ? ` · ${it.nom_editora}` : ''}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono font-semibold text-slate-700 dark:text-slate-200">
+                              {it.saldo_filial}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono text-slate-800 dark:text-slate-100">
+                              {fmtBRL(it.vlr_capa)}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono text-slate-500 dark:text-slate-400">
+                              {it.custo_medio > 0 ? fmtBRL(it.custo_medio) : '—'}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">{fmtBRL(it.preco_atual_pdv)}</div>
+                              {(it.active_desc_pct > 0 || it.active_asc_pct > 0) && (
+                                <div className="flex items-center justify-end gap-1 mt-0.5">
+                                  {it.active_asc_pct > 0 && (
+                                    <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                      +{fmtPct(it.active_asc_pct, 1)}
+                                    </span>
+                                  )}
+                                  {it.active_desc_pct > 0 && (
+                                    <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                      -{fmtPct(it.active_desc_pct, 1)}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3">
+                              <div className="flex items-center gap-1">
+                                <CurrencyInput
+                                  value={newPrice}
+                                  allowEmpty
+                                  prefixStr="R$ "
+                                  placeholder="R$ 0,00"
+                                  onChangeValue={(val) => {
+                                    setEditedPrices((prev) => {
+                                      const next = { ...prev };
+                                      if (val <= 0) delete next[it.cod_item];
+                                      else next[it.cod_item] = { target_price: val, item: it };
+                                      return next;
+                                    });
+                                  }}
+                                  className="w-32 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] font-mono font-bold text-right text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none"
+                                />
+                                {isEdited && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditedPrices((prev) => {
+                                        const next = { ...prev };
+                                        delete next[it.cod_item];
+                                        return next;
+                                      })
+                                    }
+                                    className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                  >
+                                    <X className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 text-right whitespace-nowrap font-mono">
+                              {isEdited ? (
+                                <div className="flex flex-col items-end gap-0.5">
+                                  {isAboveBase ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-xs font-bold">
+                                      <TrendingUp className="w-3 h-3" />
+                                      +{fmtPct(calcAscPct, 2)}
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 text-xs font-bold">
+                                      -{fmtPct(calcDescPct, 2)}
+                                    </span>
+                                  )}
+                                  {projMargin !== null && (
+                                    <span
+                                      className={`text-xs font-semibold ${
+                                        isBelowCost ? 'text-rose-600' : 'text-emerald-700 dark:text-emerald-400'
+                                      }`}
+                                    >
+                                      Mg {fmtPct(projMargin, 1)}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-xs text-slate-300 dark:text-slate-600">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Paginação Clean */}
+              {totalPages > 1 && (
+                <div className="flex items-center justify-between pt-1 text-[13px]">
+                  <button
+                    type="button"
+                    disabled={page <= 1 || loadingItems}
+                    onClick={() => fetchItems(page - 1)}
+                    className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    Anterior
+                  </button>
+                  <span className="text-xs font-semibold text-slate-500">
+                    Página {page} de {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={page >= totalPages || loadingItems}
+                    onClick={() => fetchItems(page + 1)}
+                    className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    Próxima
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════════ */}
-      {/* ABA 2: IMPORTAÇÃO POR PLANILHA (LOTE EXCEL / CSV)                     */}
+      {/* ABA 2: PLANILHA                                                       */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {activeTab === 'spreadsheet' && (
         <div className="space-y-4">
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 md:p-5 shadow-sm space-y-4">
+          <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm md:text-base font-bold text-slate-900 dark:text-slate-100">
-                  Importar Planilha de Precificação (.xlsx ou .csv — até 10 MB)
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Importar Planilha (.xlsx ou .csv)
                 </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Colunas aceitas: <code className="font-mono">ISBN</code> (ou <code className="font-mono">COD_ITEM</code>) e <code className="font-mono">PRECO_FINAL</code> (ou <code className="font-mono">DESCONTO_PCT</code> / <code className="font-mono">ACRESCIMO</code>). O sistema ajusta automaticamente o desconto de cada PDV com acréscimo para obedecer o preço final.
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Envie colunas <code className="font-mono">ISBN</code> e <code className="font-mono">PRECO_FINAL</code> (ou <code className="font-mono">DESCONTO_PCT</code>). O sistema calcula o desconto de cada PDV automaticamente.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={handleDownloadTemplate}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-[13px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
               >
                 <Download className="w-4 h-4" />
-                Baixar Modelo (.xlsx)
+                Baixar Modelo
               </button>
             </div>
 
-            <label className="flex flex-col items-center justify-center gap-2 p-6 rounded-2xl border-2 border-dashed border-indigo-300 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/20 hover:bg-indigo-50/70 transition-colors cursor-pointer">
+            <label className="flex flex-col items-center justify-center gap-2 py-8 px-4 rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-700 hover:border-indigo-400 bg-slate-50/50 dark:bg-slate-950/30 transition cursor-pointer">
               {parsingSheet ? (
                 <>
-                  <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
-                  <p className="text-sm font-bold text-indigo-700 dark:text-indigo-300">
-                    Cruzando ISBNs e simulando regras nos {selectedPdvsPayload.length} PDVs selecionados...
+                  <Loader2 className="w-7 h-7 text-indigo-600 animate-spin" />
+                  <p className="text-sm font-semibold text-indigo-700 dark:text-indigo-300">
+                    Cruzando planilha com {selectedPdvsList.length} PDV(s)...
                   </p>
                 </>
               ) : (
                 <>
-                  <Upload className="w-8 h-8 text-indigo-600" />
-                  <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                    {sheetFile ? `Arquivo selecionado: ${sheetFile.name}` : 'Clique para selecionar a planilha (.xlsx ou .csv)'}
+                  <Upload className="w-7 h-7 text-slate-400" />
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    {sheetFile ? sheetFile.name : 'Clique para selecionar a planilha (.xlsx ou .csv)'}
                   </p>
-                  <p className="text-xs text-slate-500">Limite máximo de 10 MB • até 25.000 linhas por lote</p>
+                  <p className="text-xs text-slate-400">Máximo 10 MB</p>
                 </>
               )}
               <input
@@ -1814,46 +1861,35 @@ export default function HorusPrecificacaoPdvPage() {
 
           {sheetData && (
             <div className="space-y-4">
-              {/* KPIs da Planilha */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
-                  <p className="text-xs font-bold text-slate-500">Itens Localizados</p>
-                  <p className="text-lg font-bold text-emerald-600 font-mono">{sheetData.summary.matched_items}</p>
-                </div>
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
-                  <p className="text-xs font-bold text-slate-500">Não Localizados</p>
-                  <p className="text-lg font-bold text-rose-600 font-mono">{sheetData.summary.unmatched_items}</p>
-                </div>
-                <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20 p-3.5">
-                  <p className="text-xs font-bold text-amber-800 dark:text-amber-300">Acima Capa/Base (Acrésc.)</p>
-                  <p className="text-lg font-bold text-amber-700 dark:text-amber-300 font-mono">{sheetData.summary.items_above_base_alert}</p>
-                </div>
-                <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/20 p-3.5">
-                  <p className="text-xs font-bold text-rose-700 dark:text-rose-300">Abaixo do Custo</p>
-                  <p className="text-lg font-bold text-rose-700 dark:text-rose-300 font-mono">{sheetData.summary.items_below_cost_alert}</p>
-                </div>
-                <div className="rounded-2xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/20 p-3.5">
-                  <p className="text-xs font-bold text-indigo-700 dark:text-indigo-300">PDVs c/ Ajuste de Acrésc.</p>
-                  <p className="text-lg font-bold text-indigo-700 dark:text-indigo-300 font-mono">{sheetData.summary.items_with_pdv_discount_diff}</p>
-                </div>
-              </div>
-
-              {/* Barra de Confirmação e Ação da Planilha */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    Pronto para aplicar em {selectedPdvsPayload.length} PDV(s) • Vigência: {expirationMode === 'DATE' ? fmtDateBR(expirationDate) : '31/12/2055 (Sem data)'}
-                  </p>
+              {/* Resumo limpo */}
+              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-xs">
+                <div className="flex flex-wrap items-center gap-4 text-[13px]">
+                  <div>
+                    <span className="text-xs text-slate-500 block">Encontrados</span>
+                    <strong className="font-mono text-emerald-600 text-base">{sheetData.summary.matched_items}</strong>
+                  </div>
+                  <div className="h-7 w-px bg-slate-200 dark:bg-slate-800" />
+                  <div>
+                    <span className="text-xs text-slate-500 block">Não encontrados</span>
+                    <strong className="font-mono text-rose-600 text-base">{sheetData.summary.unmatched_items}</strong>
+                  </div>
                   {sheetData.summary.items_above_base_alert > 0 && (
-                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={sheetAllowMarkup}
-                        onChange={(e) => setSheetAllowMarkup(e.target.checked)}
-                        className="w-4 h-4 rounded accent-amber-600"
-                      />
-                      Autorizar gravação de Acréscimo (NF_SERIEPARAM_ASC) para os {sheetData.summary.items_above_base_alert} item(ns) acima da capa/base
-                    </label>
+                    <>
+                      <div className="h-7 w-px bg-slate-200 dark:bg-slate-800" />
+                      <div>
+                        <span className="text-xs text-amber-700 block">Acréscimos</span>
+                        <strong className="font-mono text-amber-700 text-base">{sheetData.summary.items_above_base_alert}</strong>
+                      </div>
+                    </>
+                  )}
+                  {sheetData.summary.items_below_cost_alert > 0 && (
+                    <>
+                      <div className="h-7 w-px bg-slate-200 dark:bg-slate-800" />
+                      <div>
+                        <span className="text-xs text-rose-700 block">Abaixo Custo</span>
+                        <strong className="font-mono text-rose-700 text-base">{sheetData.summary.items_below_cost_alert}</strong>
+                      </div>
+                    </>
                   )}
                 </div>
 
@@ -1865,516 +1901,362 @@ export default function HorusPrecificacaoPdvPage() {
                       launchApplyJob({
                         action_type: 'APPLY_SPREADSHEET',
                         title: `Planilha ${sheetData.filename} (${sheetData.matched.length} itens)`,
-                        itemsPayload: sheetData.matched.map((r) => ({
-                          cod_item: r.cod_item,
-                          target_price: r.target_price,
-                        })),
+                        itemsPayload: sheetData.matched.map((r) => ({ cod_item: r.cod_item, target_price: r.target_price })),
                         allow_markup: sheetAllowMarkup,
                       })
                     }
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13px] font-bold shadow-sm cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold cursor-pointer disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    Atualizar / Subir Planilha
+                    Aplicar ({selectedPdvsList.length} PDVs)
                   </button>
                   <button
                     type="button"
                     disabled={sheetData.matched.length === 0}
                     onClick={() => setReplaceModalConfig({ open: true, source: 'spreadsheet', clearMarkups: false, clearNonItem: false })}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[13px] font-bold shadow-sm cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[13px] font-bold cursor-pointer disabled:opacity-50"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    Apagar Tudo nos PDVs &amp; Subir
+                    Apagar Tudo &amp; Subir
                   </button>
                   <button
                     type="button"
                     disabled={sheetData.matched.length === 0}
                     onClick={() => {
-                      if (!confirm(`Remover políticas vigentes dos ${sheetData.matched.length} itens desta planilha nos ${selectedPdvsPayload.length} PDVs selecionados?`)) return;
+                      if (!confirm(`Remover regras vigentes dos ${sheetData.matched.length} itens nos ${selectedPdvsList.length} PDVs?`)) return;
                       launchApplyJob({
                         action_type: 'REMOVE_ITEMS',
-                        title: `Remoção via Planilha ${sheetData.filename} (${sheetData.matched.length} itens)`,
+                        title: `Remoção Planilha ${sheetData.filename}`,
                         itemsPayload: sheetData.matched.map((r) => ({ cod_item: r.cod_item })),
                       });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-bold cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-bold cursor-pointer disabled:opacity-50"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    Remover Itens da Planilha
+                    Remover Itens
                   </button>
                 </div>
               </div>
 
-              {/* Tabela de Conferência da Planilha */}
-              <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
+              {sheetData.summary.items_above_base_alert > 0 && (
+                <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sheetAllowMarkup}
+                    onChange={(e) => setSheetAllowMarkup(e.target.checked)}
+                    className="w-4 h-4 rounded accent-amber-600"
+                  />
+                  Permitir gravar Acréscimo para os {sheetData.summary.items_above_base_alert} item(ns) acima da capa/base
+                </label>
+              )}
+
+              <div className="overflow-x-auto rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs">
                 <table className="w-full border-collapse text-left">
                   <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">
-                      <th className="py-2.5 px-3">ISBN / Item</th>
-                      <th className="py-2.5 px-3">Título / Editora</th>
-                      <th className="py-2.5 px-3 text-right">Capa</th>
-                      <th className="py-2.5 px-3 text-right">Custo</th>
-                      <th className="py-2.5 px-3 text-right">Preço Alvo</th>
-                      <th className="py-2.5 px-3 text-right">Cálculo (PDV Ref.)</th>
-                      <th className="py-2.5 px-3">Alertas / Detalhe PDVs</th>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-xs font-semibold text-slate-500">
+                      <th className="py-3 px-3.5">Produto</th>
+                      <th className="py-3 px-3 text-right">Capa</th>
+                      <th className="py-3 px-3 text-right">Custo</th>
+                      <th className="py-3 px-3 text-right">Preço Alvo</th>
+                      <th className="py-3 px-3 text-right">Cálculo</th>
+                      <th className="py-3 px-3 text-right">Detalhes</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
                     {sheetData.matched.slice(0, 200).map((row) => {
                       const first = row.per_pdv[0];
                       return (
-                        <tr key={row.cod_item} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                          <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                            <div className="font-semibold text-slate-900 dark:text-slate-100">{row.isbn}</div>
-                            <div className="text-xs text-slate-500">#{row.cod_item}</div>
-                          </td>
-                          <td className="py-2.5 px-3 max-w-[260px]">
+                        <tr key={row.cod_item} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                          <td className="py-2.5 px-3.5 max-w-[320px]">
                             <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">{row.titulo}</div>
-                            <div className="text-xs text-slate-500 truncate">{row.nom_editora}</div>
+                            <div className="text-xs text-slate-500 font-mono">{row.isbn} · {row.nom_editora}</div>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono">{fmtBRL(row.vlr_capa)}</td>
-                          <td className="py-2.5 px-3 text-right font-mono text-slate-600 dark:text-slate-300">
-                            {row.custo_medio ? fmtBRL(row.custo_medio) : '—'}
-                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-slate-500">{row.custo_medio ? fmtBRL(row.custo_medio) : '—'}</td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-indigo-700 dark:text-indigo-300">
                             {fmtBRL(first?.target_price)}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                          <td className="py-2.5 px-3 text-right font-mono">
                             {first?.requires_markup ? (
-                              <span className="px-2 py-0.5 rounded bg-amber-600 text-white text-xs font-bold">
-                                +{fmtPct(first.calc_asc_pct, 4)} Acrésc.
+                              <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-xs font-bold">
+                                +{fmtPct(first.calc_asc_pct, 2)}
                               </span>
                             ) : (
-                              <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-xs font-bold">
-                                -{fmtPct(first?.calc_desc_pct, 4)} Desc.
+                              <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-xs font-bold">
+                                -{fmtPct(first?.calc_desc_pct, 2)}
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-3">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {row.above_base_alert && (
-                                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-xs font-bold">
-                                  Acima da base
-                                </span>
-                              )}
-                              {row.below_cost_alert && (
-                                <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-xs font-bold">
-                                  Abaixo do custo
-                                </span>
-                              )}
-                              {row.has_pdv_diff && (
-                                <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 text-xs font-bold">
-                                  % varia por PDV
-                                </span>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setInspectItemRow(row)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                                Ver {row.per_pdv.length} PDVs
-                              </button>
-                            </div>
+                          <td className="py-2.5 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setInspectItemRow(row)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {row.per_pdv.length} PDV(s)
+                            </button>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
-                {sheetData.matched.length > 200 && (
-                  <div className="p-3 text-center text-xs font-semibold text-slate-500 border-t border-slate-100 dark:border-slate-800">
-                    Exibindo os primeiros 200 de {sheetData.matched.length} itens — todos serão processados ao confirmar.
-                  </div>
-                )}
               </div>
-
-              {sheetData.unmatched.length > 0 && (
-                <div className="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/60 dark:bg-rose-950/20 p-4 space-y-2">
-                  <p className="text-xs font-bold text-rose-800 dark:text-rose-300">
-                    ISBNs / Códigos não encontrados no Horus ({sheetData.unmatched.length}):
-                  </p>
-                  <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
-                    {sheetData.unmatched.map((u, i) => (
-                      <span key={i} className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-mono text-rose-700 dark:text-rose-300">
-                        L{u.line}: {u.isbn}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           )}
         </div>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════════ */}
-      {/* ABA 3: REGRAS POR EDITORA / ASSUNTO (GÊNERO) / GRUPO / TIPO           */}
+      {/* ABA 3: REGRAS POR EDITORA / ASSUNTO / GRUPO / TIPO                    */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {activeTab === 'scope' && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 md:p-5 shadow-sm space-y-5">
-          <div>
-            <h2 className="text-sm md:text-base font-bold text-slate-900 dark:text-slate-100">
-              Precificação em Massa por Editora, Assunto (Gênero), Grupo ou Tipo
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Aplique descontos, acréscimos, preço fixo ou remova políticas rapidamente para uma ou mais Editoras, Assuntos, Grupos ou Tipos nos {selectedPdvsPayload.length} PDV(s) selecionados.
-            </p>
-          </div>
+        <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 space-y-3">
+            <div className="flex items-center gap-2 flex-wrap">
+              {[
+                { id: 'EDIT', label: 'Editora' },
+                { id: 'GENERO', label: 'Assunto' },
+                { id: 'GRUPO', label: 'Grupo' },
+                { id: 'TIPO', label: 'Tipo' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setScopeType(opt.id as any);
+                    setSelectedScopeEntities([]);
+                    setScopeQuery('');
+                  }}
+                  className={`px-3.5 py-1.5 rounded-xl text-[13px] font-semibold border cursor-pointer transition ${
+                    scopeType === opt.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Coluna Esquerda: Seleção de Escopo */}
-            <div className="lg:col-span-7 space-y-3">
-              <div className="flex flex-wrap gap-2">
-                {[
-                  { id: 'EDIT', label: 'Por Editora' },
-                  { id: 'GENERO', label: 'Por Assunto / Gênero' },
-                  { id: 'GRUPO', label: 'Por Grupo' },
-                  { id: 'TIPO', label: 'Por Tipo' },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      setScopeType(opt.id as any);
-                      setSelectedScopeEntities([]);
-                      setScopeQuery('');
-                    }}
-                    className={`px-3.5 py-2 rounded-xl text-[13px] font-bold border cursor-pointer transition-colors ${
-                      scopeType === opt.id
-                        ? 'bg-indigo-600 text-white border-indigo-600'
-                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={scopeQuery}
+                onChange={(e) => setScopeQuery(e.target.value)}
+                placeholder="Pesquisar..."
+                className="w-full h-10 pl-9 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 outline-none"
+              />
+            </div>
+
+            {selectedScopeEntities.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {selectedScopeEntities.map((s) => (
+                  <span key={s.code} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold">
+                    {s.name}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedScopeEntities((p) => p.filter((x) => x.code !== s.code))}
+                      className="cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
                 ))}
               </div>
+            )}
 
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={scopeQuery}
-                  onChange={(e) => setScopeQuery(e.target.value)}
-                  placeholder={`Pesquisar ${scopeType === 'EDIT' ? 'editora' : scopeType === 'GENERO' ? 'assunto/gênero' : scopeType === 'GRUPO' ? 'grupo' : 'tipo'}...`}
-                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] outline-none focus:ring-2 focus:ring-indigo-500"
+            <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+              {loadingScopeOptions ? (
+                <div className="p-6 text-center text-xs text-slate-500">Buscando...</div>
+              ) : scopeSearchOptions.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">Nenhum resultado.</div>
+              ) : (
+                scopeSearchOptions.map((opt) => {
+                  const checked = selectedScopeEntities.some((x) => x.code === opt.code);
+                  return (
+                    <label key={opt.code} className="flex items-center gap-2.5 px-3 py-2 text-[13px] hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedScopeEntities((prev) =>
+                            checked ? prev.filter((x) => x.code !== opt.code) : [...prev, opt]
+                          )
+                        }
+                        className="w-4 h-4 rounded accent-indigo-600"
+                      />
+                      <span className="text-slate-800 dark:text-slate-100">{opt.name}</span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 p-4 space-y-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-500 mb-1.5">Ação</label>
+              <select
+                value={scopeOperation}
+                onChange={(e) => {
+                  setScopeOperation(e.target.value as any);
+                  setScopeValue(0);
+                }}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-medium outline-none"
+              >
+                <option value="DISCOUNT_PCT">Aplicar Desconto (%)</option>
+                <option value="MARKUP_PCT">Aplicar Acréscimo (%)</option>
+                <option value="FIXED_PRICE">Aplicar Preço Fixo (R$)</option>
+                <option value="REMOVE">Remover Regras</option>
+              </select>
+            </div>
+
+            {scopeOperation !== 'REMOVE' && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">
+                  {scopeOperation === 'FIXED_PRICE' ? 'Preço Final (R$)' : 'Percentual (%)'}
+                </label>
+                <CurrencyInput
+                  value={scopeValue}
+                  onChangeValue={setScopeValue}
+                  prefixStr={scopeOperation === 'FIXED_PRICE' ? 'R$ ' : ''}
+                  suffixStr={scopeOperation === 'FIXED_PRICE' ? '' : '%'}
+                  max={scopeOperation === 'DISCOUNT_PCT' ? 99.99 : undefined}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono font-bold outline-none focus:border-indigo-500"
                 />
               </div>
+            )}
 
-              {/* Selecionados */}
-              {selectedScopeEntities.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800">
-                  {selectedScopeEntities.map((s) => (
-                    <span
-                      key={s.code}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-bold"
-                    >
-                      #{s.code} {s.name}
-                      <button
-                        type="button"
-                        onClick={() => setSelectedScopeEntities((prev) => prev.filter((x) => x.code !== s.code))}
-                        className="hover:text-rose-200 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {/* Lista de opções */}
-              <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-                {loadingScopeOptions ? (
-                  <div className="p-6 text-center text-xs text-slate-500">
-                    <Loader2 className="w-4 h-4 animate-spin inline mr-1.5" /> Buscando no Horus...
-                  </div>
-                ) : scopeSearchOptions.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">Nenhum registro encontrado.</div>
-                ) : (
-                  scopeSearchOptions.map((opt) => {
-                    const checked = selectedScopeEntities.some((x) => x.code === opt.code);
-                    return (
-                      <label
-                        key={opt.code}
-                        className="flex items-center gap-2.5 px-3 py-2 text-[13px] hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            if (checked) {
-                              setSelectedScopeEntities((prev) => prev.filter((x) => x.code !== opt.code));
-                            } else {
-                              setSelectedScopeEntities((prev) => [...prev, opt]);
-                            }
-                          }}
-                          className="w-4 h-4 rounded accent-indigo-600"
-                        />
-                        <span className="font-mono text-xs text-slate-400">#{opt.code}</span>
-                        <span className="font-medium text-slate-800 dark:text-slate-100">{opt.name}</span>
-                      </label>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-
-            {/* Coluna Direita: Configuração da Operação */}
-            <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4 space-y-4">
+            {(scopeType === 'EDIT' || scopeType === 'TIPO') && scopeOperation !== 'FIXED_PRICE' && (
               <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                  Ação a Executar
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {[
-                    { id: 'DISCOUNT_PCT', label: 'Desconto (%)' },
-                    { id: 'MARKUP_PCT', label: 'Acréscimo (%)' },
-                    { id: 'FIXED_PRICE', label: 'Preço Fixo (R$)' },
-                    { id: 'REMOVE', label: 'Remover Regras' },
-                  ].map((op) => (
-                    <button
-                      key={op.id}
-                      type="button"
-                      onClick={() => {
-                        setScopeOperation(op.id as any);
-                        setScopeValue(0);
-                      }}
-                      className={`px-3 py-2 rounded-xl text-[13px] font-bold border cursor-pointer ${
-                        scopeOperation === op.id
-                          ? op.id === 'REMOVE'
-                            ? 'bg-rose-600 text-white border-rose-600'
-                            : op.id === 'MARKUP_PCT'
-                            ? 'bg-amber-600 text-white border-amber-600'
-                            : 'bg-indigo-600 text-white border-indigo-600'
-                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      {op.label}
-                    </button>
-                  ))}
-                </div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">Modo no Horus</label>
+                <select
+                  value={scopeApplyMode}
+                  onChange={(e) => setScopeApplyMode(e.target.value as any)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px]"
+                >
+                  <option value="NATIVE_POLICY">Política Nativa (1 regra geral por {scopeType === 'EDIT' ? 'Editora' : 'Tipo'})</option>
+                  <option value="EXPAND_ITEMS">Expandir Item a Item (ajusta acréscimo de cada PDV)</option>
+                </select>
               </div>
+            )}
 
-              {scopeOperation !== 'REMOVE' && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    {scopeOperation === 'FIXED_PRICE'
-                      ? 'Preço Final Fixo (R$) nos PDVs'
-                      : scopeOperation === 'DISCOUNT_PCT'
-                      ? 'Percentual de Desconto (%)'
-                      : 'Percentual de Acréscimo (%)'}
-                  </label>
-                  <CurrencyInput
-                    value={scopeValue}
-                    onChangeValue={setScopeValue}
-                    prefixStr={scopeOperation === 'FIXED_PRICE' ? 'R$ ' : ''}
-                    suffixStr={scopeOperation === 'FIXED_PRICE' ? '' : '%'}
-                    max={scopeOperation === 'DISCOUNT_PCT' ? 99.99 : undefined}
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono font-bold text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-              )}
+            {(scopeType === 'GENERO' || scopeType === 'GRUPO' || scopeOperation === 'FIXED_PRICE' || scopeApplyMode === 'EXPAND_ITEMS') && (
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={scopeOnlyStock}
+                  onChange={(e) => setScopeOnlyStock(e.target.checked)}
+                  className="w-4 h-4 rounded accent-indigo-600"
+                />
+                Apenas itens com saldo na filial
+              </label>
+            )}
 
-              {(scopeType === 'EDIT' || scopeType === 'TIPO') && scopeOperation !== 'FIXED_PRICE' ? (
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300">
-                    Modo de Gravação no Horus
-                  </label>
-                  <div className="grid grid-cols-1 gap-2">
-                    <label className="flex items-start gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 cursor-pointer">
-                      <input
-                        type="radio"
-                        checked={scopeApplyMode === 'NATIVE_POLICY'}
-                        onChange={() => setScopeApplyMode('NATIVE_POLICY')}
-                        className="mt-1 accent-indigo-600"
-                      />
-                      <div className="text-xs">
-                        <p className="font-bold text-slate-800 dark:text-slate-100">
-                          Política Nativa ({scopeType === 'EDIT' ? "STA='EDIT'" : "STA='TIPO'"}) — Recomendado
-                        </p>
-                        <p className="text-slate-500">Grava 1 linha direta por {scopeType === 'EDIT' ? 'editora' : 'tipo'} no PDV (instantâneo e abrange futuros itens).</p>
-                      </div>
-                    </label>
-                    <label className="flex items-start gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 cursor-pointer">
-                      <input
-                        type="radio"
-                        checked={scopeApplyMode === 'EXPAND_ITEMS'}
-                        onChange={() => setScopeApplyMode('EXPAND_ITEMS')}
-                        className="mt-1 accent-indigo-600"
-                      />
-                      <div className="text-xs">
-                        <p className="font-bold text-slate-800 dark:text-slate-100">
-                          Expandir por Item (STA=&apos;ITEM&apos;)
-                        </p>
-                        <p className="text-slate-500">Gera regra individual por item (sobrescreve regras genéricas e ajusta acréscimos de cada PDV).</p>
-                      </div>
-                    </label>
-                  </div>
-                </div>
-              ) : (
-                <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-800 dark:text-indigo-200">
-                  Este escopo será expandido automaticamente para os itens correspondentes (<strong>STA=&apos;ITEM&apos;</strong>) em cada PDV selecionado, com backup automático prévio.
-                </div>
-              )}
-
-              {(scopeType === 'GENERO' || scopeType === 'GRUPO' || scopeOperation === 'FIXED_PRICE' || scopeApplyMode === 'EXPAND_ITEMS') && (
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={scopeOnlyStock}
-                    onChange={(e) => setScopeOnlyStock(e.target.checked)}
-                    className="w-4 h-4 rounded accent-indigo-600"
-                  />
-                  Apenas itens com saldo na filial de referência
-                </label>
-              )}
-
-              <button
-                type="button"
-                disabled={submittingScope || selectedScopeEntities.length === 0}
-                onClick={handleApplyScopeRule}
-                className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-bold text-white shadow-sm cursor-pointer disabled:opacity-50 ${
-                  scopeOperation === 'REMOVE'
-                    ? 'bg-rose-600 hover:bg-rose-700'
-                    : 'bg-indigo-600 hover:bg-indigo-700'
-                }`}
-              >
-                {submittingScope ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                {scopeOperation === 'REMOVE'
-                  ? `Remover nos ${selectedPdvsPayload.length} PDV(s)`
-                  : `Aplicar nos ${selectedPdvsPayload.length} PDV(s) com Backup`}
-              </button>
-            </div>
+            <button
+              type="button"
+              disabled={submittingScope || selectedScopeEntities.length === 0}
+              onClick={handleApplyScopeRule}
+              className={`w-full h-10 inline-flex items-center justify-center gap-2 rounded-xl text-[13px] font-bold text-white cursor-pointer disabled:opacity-50 ${
+                scopeOperation === 'REMOVE' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'
+              }`}
+            >
+              {submittingScope ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+              {scopeOperation === 'REMOVE'
+                ? `Remover em ${selectedPdvsList.length} PDV(s)`
+                : `Aplicar em ${selectedPdvsList.length} PDV(s)`}
+            </button>
           </div>
         </div>
       )}
 
       {/* ══════════════════════════════════════════════════════════════════════ */}
-      {/* ABA 4: POLÍTICAS ATIVAS & HISTÓRICO / BACKUPS (ROLLBACK 1-CLIQUE)     */}
+      {/* ABA 4: HISTÓRICO, BACKUPS & POLÍTICAS ATIVAS                          */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {activeTab === 'history' && (
         <div className="space-y-4">
-          <div className="flex items-center gap-2">
+          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 p-1">
             <button
               type="button"
               onClick={() => setHistorySubTab('batches')}
-              className={`px-4 py-2 rounded-xl text-[13px] font-bold cursor-pointer ${
-                historySubTab === 'batches'
-                  ? 'bg-slate-900 dark:bg-indigo-600 text-white'
-                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'
+              className={`px-3.5 py-1.5 rounded-lg text-[13px] font-semibold cursor-pointer ${
+                historySubTab === 'batches' ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs' : 'text-slate-500'
               }`}
             >
-              <ShieldCheck className="w-4 h-4 inline mr-1.5" />
-              Histórico de Execuções &amp; Backups
+              Backups &amp; Histórico
             </button>
             <button
               type="button"
               onClick={() => setHistorySubTab('policies')}
-              className={`px-4 py-2 rounded-xl text-[13px] font-bold cursor-pointer ${
-                historySubTab === 'policies'
-                  ? 'bg-slate-900 dark:bg-indigo-600 text-white'
-                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'
+              className={`px-3.5 py-1.5 rounded-lg text-[13px] font-semibold cursor-pointer ${
+                historySubTab === 'policies' ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs' : 'text-slate-500'
               }`}
             >
-              <Percent className="w-4 h-4 inline mr-1.5" />
-              Políticas Vigentes no PDV Ref.
+              Regras Vigentes no PDV
             </button>
           </div>
 
-          {historySubTab === 'batches' && (
-            <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
+          {historySubTab === 'batches' ? (
+            <div className="overflow-x-auto rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs">
               <table className="w-full border-collapse text-left">
                 <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">
-                    <th className="py-2.5 px-3">Lote / Data (BRT)</th>
-                    <th className="py-2.5 px-3">Ação / Descrição</th>
-                    <th className="py-2.5 px-3">Usuário</th>
-                    <th className="py-2.5 px-3 text-right">PDVs / Ops</th>
-                    <th className="py-2.5 px-3">Status &amp; Validação Horus</th>
-                    <th className="py-2.5 px-3">Backup Salvo</th>
-                    <th className="py-2.5 px-3 text-right">Reverter</th>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-xs font-semibold text-slate-500">
+                    <th className="py-3 px-3.5">Lote</th>
+                    <th className="py-3 px-3">Operação</th>
+                    <th className="py-3 px-3">Status &amp; Validação</th>
+                    <th className="py-3 px-3">Backup</th>
+                    <th className="py-3 px-3 text-right">Ação</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
                   {loadingBatches ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-slate-500">
-                        <Loader2 className="w-5 h-5 animate-spin inline mr-2" /> Carregando histórico...
-                      </td>
+                      <td colSpan={5} className="py-10 text-center text-slate-500">Carregando...</td>
                     </tr>
                   ) : batches.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-slate-500">
-                        Nenhum lote executado ainda.
-                      </td>
+                      <td colSpan={5} className="py-10 text-center text-slate-500">Nenhum lote executado ainda.</td>
                     </tr>
                   ) : (
                     batches.map((b) => (
-                      <tr key={b.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 whitespace-nowrap font-mono">
+                      <tr key={b.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                        <td className="py-3 px-3.5 font-mono whitespace-nowrap">
                           <div className="font-bold text-slate-900 dark:text-slate-100">#{b.id}</div>
-                          <div className="text-xs text-slate-500">{b.created_at}</div>
+                          <div className="text-xs text-slate-400">{b.created_at}</div>
                         </td>
-                        <td className="py-2.5 px-3 max-w-[300px]">
-                          <span className="inline-block px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 mb-0.5">
-                            {ACTION_LABELS[b.action_type] || b.action_type}
-                          </span>
-                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate" title={b.title}>
-                            {b.title}
-                          </div>
-                          {b.expiration_date && (
-                            <div className="text-xs text-slate-500">Vigência: {fmtDateBR(b.expiration_date)}</div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">{b.created_by_name || '—'}</td>
-                        <td className="py-2.5 px-3 text-right font-mono">
-                          <div className="font-bold">{b.total_pdvs} PDV(s)</div>
+                        <td className="py-3 px-3 max-w-[340px]">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">{b.title}</div>
                           <div className="text-xs text-slate-500">
-                            {b.processed_operations}/{b.total_operations} ops
+                            {ACTION_LABELS[b.action_type] || b.action_type} · {b.total_pdvs} PDV(s) · {b.created_by_name}
                           </div>
                         </td>
-                        <td className="py-2.5 px-3">
+                        <td className="py-3 px-3">
                           {b.status === 'COMPLETED' ? (
-                            <div className="space-y-0.5">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-xs font-bold">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                {b.validation_report?.verified
-                                  ? `Validado (${b.validation_report.matched_ops}/${b.validation_report.checked_ops})`
-                                  : 'Concluído'}
-                              </span>
-                            </div>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-xs font-bold">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              {b.validation_report?.verified ? 'Validado' : 'Concluído'}
+                            </span>
                           ) : b.status === 'FAILED' ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-xs font-bold">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 text-xs font-bold">
                               <XCircle className="w-3.5 h-3.5" /> Falhou
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 text-xs font-bold">
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" /> {b.progress_pct}%
-                            </span>
+                            <span className="text-xs font-semibold text-indigo-600">{b.progress_pct}%</span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap text-xs font-mono">
-                          {b.has_backup ? (
-                            <div>
-                              <span className="font-bold text-slate-800 dark:text-slate-100">
-                                {b.backup_counts?.desc_rows || 0} desc • {b.backup_counts?.asc_rows || 0} acrésc
-                              </span>
-                              <div className="text-slate-500">{b.backup_mode}</div>
-                            </div>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
+                        <td className="py-3 px-3 text-xs font-mono text-slate-600 dark:text-slate-300">
+                          {b.has_backup ? `${b.backup_counts?.desc_rows || 0}D / ${b.backup_counts?.asc_rows || 0}A` : '—'}
                         </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 text-right">
                           {b.has_backup && (
                             <button
                               type="button"
                               onClick={() => handleRestoreBackup(b.id)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-indigo-600 text-white text-xs font-bold transition-colors cursor-pointer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-900 hover:text-white text-xs font-semibold transition cursor-pointer"
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
-                              Restaurar Backup
+                              Restaurar
                             </button>
                           )}
                         </td>
@@ -2384,74 +2266,59 @@ export default function HorusPrecificacaoPdvPage() {
                 </tbody>
               </table>
             </div>
-          )}
-
-          {historySubTab === 'policies' && (
+          ) : (
             <div className="space-y-3">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 flex flex-wrap items-end gap-3">
-                <div className="flex-1 min-w-[200px]">
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    Buscar política no PDV #{refPdv?.cod_pdv} ({refPdv?.desc_pdv})
-                  </label>
-                  <input
-                    type="text"
-                    value={policySearchQ}
-                    onChange={(e) => setPolicySearchQ(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && loadPolicies()}
-                    placeholder="ISBN, título, editora ou código..."
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px] outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Tipo</label>
-                  <select
-                    value={policyKindFilter}
-                    onChange={(e) => setPolicyKindFilter(e.target.value as any)}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px]"
-                  >
-                    <option value="ALL">Descontos e Acréscimos</option>
-                    <option value="DESC">Apenas Descontos</option>
-                    <option value="ASC">Apenas Acréscimos</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Escopo</label>
-                  <select
-                    value={policyScopeFilter}
-                    onChange={(e) => setPolicyScopeFilter(e.target.value as any)}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px]"
-                  >
-                    <option value="ALL">Todos</option>
-                    <option value="ITEM">ITEM</option>
-                    <option value="EDIT">EDITORA</option>
-                    <option value="TIPO">TIPO</option>
-                  </select>
-                </div>
+              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 flex flex-wrap items-center gap-2.5">
+                <input
+                  type="text"
+                  value={policySearchQ}
+                  onChange={(e) => setPolicySearchQ(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && loadPolicies()}
+                  placeholder={`Buscar em #${refPdv?.cod_pdv} ${refPdv?.desc_pdv}...`}
+                  className="flex-1 min-w-[200px] h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800 text-[13px] outline-none focus:border-indigo-500"
+                />
+                <select
+                  value={policyKindFilter}
+                  onChange={(e) => setPolicyKindFilter(e.target.value as any)}
+                  className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px]"
+                >
+                  <option value="ALL">Descontos e Acréscimos</option>
+                  <option value="DESC">Descontos</option>
+                  <option value="ASC">Acréscimos</option>
+                </select>
+                <select
+                  value={policyScopeFilter}
+                  onChange={(e) => setPolicyScopeFilter(e.target.value as any)}
+                  className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[13px]"
+                >
+                  <option value="ALL">Todos escopos</option>
+                  <option value="ITEM">Item</option>
+                  <option value="EDIT">Editora</option>
+                  <option value="TIPO">Tipo</option>
+                </select>
                 <button
                   type="button"
                   onClick={loadPolicies}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold cursor-pointer"
+                  className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold cursor-pointer"
                 >
-                  <Search className="w-4 h-4" />
-                  Consultar
+                  Buscar
                 </button>
                 {checkedPolicyKeys.size > 0 && (
                   <button
                     type="button"
                     onClick={handleRemoveCheckedPolicies}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-bold cursor-pointer"
+                    className="h-9 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-bold cursor-pointer"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    Remover {checkedPolicyKeys.size} nos {selectedPdvsPayload.length} PDVs
+                    Remover ({checkedPolicyKeys.size})
                   </button>
                 )}
               </div>
 
-              <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
+              <div className="overflow-x-auto rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs">
                 <table className="w-full border-collapse text-left">
                   <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 uppercase">
-                      <th className="py-2.5 px-3 w-10">
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-xs font-semibold text-slate-500">
+                      <th className="py-3 px-3.5 w-10">
                         <input
                           type="checkbox"
                           checked={policies.length > 0 && policies.every((p) => checkedPolicyKeys.has(`${p.table}:${p.sta}:${p.codigo}`))}
@@ -2462,75 +2329,54 @@ export default function HorusPrecificacaoPdvPage() {
                           className="w-4 h-4 rounded accent-indigo-600"
                         />
                       </th>
-                      <th className="py-2.5 px-3">Tipo / Escopo</th>
-                      <th className="py-2.5 px-3">Código / ISBN</th>
-                      <th className="py-2.5 px-3">Descrição</th>
-                      <th className="py-2.5 px-3 text-right">Capa</th>
-                      <th className="py-2.5 px-3 text-right">Percentual</th>
-                      <th className="py-2.5 px-3">Vigência</th>
-                      <th className="py-2.5 px-3">Última Atualização</th>
+                      <th className="py-3 px-3">Tipo</th>
+                      <th className="py-3 px-3">Item / Editora</th>
+                      <th className="py-3 px-3 text-right">Percentual</th>
+                      <th className="py-3 px-3">Vigência</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px]">
                     {loadingPolicies ? (
                       <tr>
-                        <td colSpan={8} className="py-10 text-center text-slate-500">
-                          <Loader2 className="w-5 h-5 animate-spin inline mr-2" /> Carregando políticas do Horus...
-                        </td>
+                        <td colSpan={5} className="py-10 text-center text-slate-500">Carregando...</td>
                       </tr>
                     ) : policies.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-10 text-center text-slate-500">
-                          Nenhuma política ativa encontrada para os filtros selecionados.
-                        </td>
+                        <td colSpan={5} className="py-10 text-center text-slate-500">Nenhuma regra ativa encontrada.</td>
                       </tr>
                     ) : (
                       policies.map((p) => {
                         const pk = `${p.table}:${p.sta}:${p.codigo}`;
                         return (
-                          <tr key={pk} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                            <td className="py-2.5 px-3">
+                          <tr key={pk} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                            <td className="py-2.5 px-3.5">
                               <input
                                 type="checkbox"
                                 checked={checkedPolicyKeys.has(pk)}
-                                onChange={(e) => {
+                                onChange={(e) =>
                                   setCheckedPolicyKeys((prev) => {
                                     const next = new Set(prev);
                                     if (e.target.checked) next.add(pk);
                                     else next.delete(pk);
                                     return next;
-                                  });
-                                }}
+                                  })
+                                }
                                 className="w-4 h-4 rounded accent-indigo-600"
                               />
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap">
-                              <span
-                                className={`px-2 py-0.5 rounded text-xs font-bold mr-1 ${
-                                  p.table === 'ASC'
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : 'bg-emerald-100 text-emerald-800'
-                                }`}
-                              >
-                                {p.table === 'ASC' ? 'ACRÉSC' : 'DESC'}
-                              </span>
-                              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-xs font-bold font-mono text-slate-700 dark:text-slate-200">
-                                {p.sta}
+                              <span className={`px-2 py-0.5 rounded-md text-xs font-bold ${p.table === 'ASC' ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700'}`}>
+                                {p.table === 'ASC' ? 'Acréscimo' : 'Desconto'} · {p.sta}
                               </span>
                             </td>
-                            <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                              <div className="font-semibold">{p.isbn || `#${p.codigo}`}</div>
-                              {p.isbn && <div className="text-xs text-slate-500">#{p.codigo}</div>}
+                            <td className="py-2.5 px-3 max-w-[340px]">
+                              <div className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.label}</div>
+                              <div className="text-xs font-mono text-slate-400">{p.isbn || `#${p.codigo}`}</div>
                             </td>
-                            <td className="py-2.5 px-3 max-w-[280px] truncate font-medium">{p.label}</td>
-                            <td className="py-2.5 px-3 text-right font-mono">{p.vlr_capa ? fmtBRL(p.vlr_capa) : '—'}</td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold">
-                              {p.table === 'ASC' ? `+${fmtPct(p.pct, 4)}` : `-${fmtPct(p.pct, 4)}`}
+                              {p.table === 'ASC' ? `+${fmtPct(p.pct, 2)}` : `-${fmtPct(p.pct, 2)}`}
                             </td>
-                            <td className="py-2.5 px-3 whitespace-nowrap text-xs">{fmtDateBR(p.dat_venc)}</td>
-                            <td className="py-2.5 px-3 whitespace-nowrap text-xs text-slate-500">
-                              {p.dat_ult_atl || '—'} {p.nom_usu ? `• ${p.nom_usu}` : ''}
-                            </td>
+                            <td className="py-2.5 px-3 text-xs text-slate-500">{fmtDateBR(p.dat_venc)}</td>
                           </tr>
                         );
                       })
@@ -2543,75 +2389,123 @@ export default function HorusPrecificacaoPdvPage() {
         </div>
       )}
 
-      {/* ── Modal: Simulação Multi-PDV ──────────────────────────────────────── */}
-      {showSimModal && simResult && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-3 md:p-6">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-5xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  Simulação por PDV — Conferência de Descontos &amp; Acréscimos
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {simResult.summary.total_items} item(ns) × {simResult.summary.total_pdvs} PDV(s) = {simResult.summary.total_operations} operações
-                </p>
-              </div>
+      {/* ── Barra Flutuante Inferior (Aparece SOMENTE ao editar/marcar itens) ─ */}
+      {activeTab === 'direct' && (editedList.length > 0 || checkedItemIds.size > 0) && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-1.5rem)] max-w-4xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 flex-wrap text-[13px]">
+            {editedList.length > 0 && (
+              <span className="font-bold text-slate-900 dark:text-slate-100">
+                {editedList.length} alterado(s) → {selectedPdvsList.length} PDV(s)
+              </span>
+            )}
+            {editedAlertsSummary.aboveBase > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-xs font-bold">
+                {editedAlertsSummary.aboveBase} acréscimo(s)
+              </span>
+            )}
+            {editedAlertsSummary.belowCost > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-700 text-xs font-bold">
+                {editedAlertsSummary.belowCost} abaixo custo
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {editedList.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleSimulateDirect}
+                  disabled={simLoading}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 text-[13px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  {simLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Eye className="w-4 h-4" />}
+                  Simular
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReplaceModalConfig({ open: true, source: 'direct', clearMarkups: false, clearNonItem: false })}
+                  className="px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[13px] font-bold cursor-pointer"
+                >
+                  Substituir Tudo
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    launchApplyJob({
+                      action_type: 'APPLY_ITEMS',
+                      itemsPayload: editedList.map((e) => ({ cod_item: e.item.cod_item, target_price: e.target_price })),
+                      allow_markup: true,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  Aplicar
+                </button>
+              </>
+            )}
+            {checkedItemIds.size > 0 && (
               <button
                 type="button"
-                onClick={() => setShowSimModal(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                onClick={() => {
+                  if (!confirm(`Remover regras vigentes dos ${checkedItemIds.size} itens marcados nos ${selectedPdvsList.length} PDVs?`)) return;
+                  launchApplyJob({
+                    action_type: 'REMOVE_ITEMS',
+                    itemsPayload: Array.from(checkedItemIds).map((id) => ({ cod_item: id })),
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-bold cursor-pointer"
               >
+                <Trash2 className="w-4 h-4" />
+                Remover ({checkedItemIds.size})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── Modal: Simulação Multi-PDV ──────────────────────────────────────── */}
+      {showSimModal && simResult && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-3">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-4xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">Simulação por PDV</h3>
+                <p className="text-xs text-slate-500">
+                  {simResult.summary.total_items} item(ns) × {simResult.summary.total_pdvs} PDV(s)
+                </p>
+              </div>
+              <button type="button" onClick={() => setShowSimModal(false)} className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
             <div className="p-4 overflow-y-auto space-y-3 flex-1">
               {simResult.rows.map((r) => (
                 <div key={r.cod_item} className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                  <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-[13px]">
-                    <div>
-                      <span className="font-mono font-bold mr-2">{r.isbn}</span>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">{r.titulo}</span>
-                    </div>
-                    <div className="flex items-center gap-2 font-mono text-xs">
-                      <span>Capa: <strong>{fmtBRL(r.vlr_capa)}</strong></span>
-                      <span>Custo: <strong>{fmtBRL(r.custo_medio)}</strong></span>
-                    </div>
+                  <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between gap-2 text-[13px]">
+                    <span className="font-semibold truncate">{r.titulo}</span>
+                    <span className="font-mono text-xs text-slate-500 shrink-0">Capa {fmtBRL(r.vlr_capa)}</span>
                   </div>
                   <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
+                    <table className="w-full text-left border-collapse text-[13px]">
                       <thead>
-                        <tr className="border-b border-slate-100 dark:border-slate-800 text-xs font-bold text-slate-500">
+                        <tr className="border-b border-slate-100 dark:border-slate-800 text-xs font-semibold text-slate-400">
                           <th className="py-1.5 px-3">PDV</th>
-                          <th className="py-1.5 px-3 text-right">Acrésc. Herdado</th>
                           <th className="py-1.5 px-3 text-right">Base PDV</th>
-                          <th className="py-1.5 px-3 text-right">Gravar no Horus</th>
+                          <th className="py-1.5 px-3 text-right">Regra Horus</th>
                           <th className="py-1.5 px-3 text-right">Preço Final</th>
-                          <th className="py-1.5 px-3 text-right">Margem</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[13px] font-mono">
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
                         {r.per_pdv.map((p) => (
                           <tr key={p.pdv_key}>
-                            <td className="py-1.5 px-3 font-sans font-medium">
-                              #{p.cod_pdv} {p.desc_pdv} <span className="text-xs text-slate-400">({p.nom_filial})</span>
-                            </td>
-                            <td className="py-1.5 px-3 text-right">
-                              {p.inherited_asc_pct ? `+${fmtPct(p.inherited_asc_pct, 2)} (${p.inherited_asc_scope})` : '0%'}
-                            </td>
+                            <td className="py-1.5 px-3 font-sans">#{p.cod_pdv} {p.desc_pdv}</td>
                             <td className="py-1.5 px-3 text-right">{fmtBRL(p.base_pdv)}</td>
                             <td className="py-1.5 px-3 text-right font-bold">
-                              {p.requires_markup ? (
-                                <span className="text-amber-700 dark:text-amber-300">+{fmtPct(p.calc_asc_pct, 4)} (ASC)</span>
-                              ) : (
-                                <span className="text-indigo-700 dark:text-indigo-300">-{fmtPct(p.calc_desc_pct, 4)} (DESC)</span>
-                              )}
+                              {p.requires_markup ? `+${fmtPct(p.calc_asc_pct, 4)} ASC` : `-${fmtPct(p.calc_desc_pct, 4)} DESC`}
                             </td>
-                            <td className="py-1.5 px-3 text-right font-bold text-emerald-700 dark:text-emerald-300">
-                              {fmtBRL(p.simulated_final)}
-                            </td>
-                            <td className={`py-1.5 px-3 text-right font-bold ${p.below_cost_alert ? 'text-rose-600' : 'text-slate-700 dark:text-slate-200'}`}>
-                              {p.margin_pct !== null && p.margin_pct !== undefined ? fmtPct(p.margin_pct, 1) : '—'}
-                            </td>
+                            <td className="py-1.5 px-3 text-right font-bold text-emerald-700">{fmtBRL(p.simulated_final)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -2620,12 +2514,8 @@ export default function HorusPrecificacaoPdvPage() {
                 </div>
               ))}
             </div>
-            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowSimModal(false)}
-                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
-              >
+            <div className="px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
+              <button type="button" onClick={() => setShowSimModal(false)} className="px-4 py-2 rounded-xl border border-slate-200 text-[13px] font-semibold cursor-pointer">
                 Fechar
               </button>
               <button
@@ -2637,28 +2527,23 @@ export default function HorusPrecificacaoPdvPage() {
                     allow_markup: true,
                   })
                 }
-                className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[13px] font-bold cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-bold cursor-pointer"
               >
-                <CheckCircle2 className="w-4 h-4" />
-                Confirmar &amp; Aplicar com Backup
+                Confirmar &amp; Aplicar
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── Modal: Inspeção PDV a PDV de 1 Item da Planilha ─────────────────── */}
+      {/* ── Modal: Inspeção PDV de 1 Item da Planilha ───────────────────────── */}
       {inspectItemRow && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-3xl max-h-[82vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                  {inspectItemRow.isbn} — {inspectItemRow.titulo}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Capa {fmtBRL(inspectItemRow.vlr_capa)} • Custo {fmtBRL(inspectItemRow.custo_medio)}
-                </p>
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-3">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-2xl max-h-[80vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold truncate">{inspectItemRow.titulo}</h3>
+                <p className="text-xs text-slate-500 font-mono">{inspectItemRow.isbn} · Capa {fmtBRL(inspectItemRow.vlr_capa)}</p>
               </div>
               <button type="button" onClick={() => setInspectItemRow(null)} className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer">
                 <X className="w-5 h-5" />
@@ -2667,22 +2552,20 @@ export default function HorusPrecificacaoPdvPage() {
             <div className="p-4 overflow-y-auto">
               <table className="w-full text-left border-collapse text-[13px]">
                 <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-500">
+                  <tr className="border-b border-slate-100 text-xs font-semibold text-slate-400">
                     <th className="py-2 px-2">PDV</th>
-                    <th className="py-2 px-2 text-right">Acrésc. Herdado</th>
-                    <th className="py-2 px-2 text-right">Base PDV</th>
-                    <th className="py-2 px-2 text-right">Regra Calculada</th>
-                    <th className="py-2 px-2 text-right">Preço Final</th>
+                    <th className="py-2 px-2 text-right">Base</th>
+                    <th className="py-2 px-2 text-right">Regra</th>
+                    <th className="py-2 px-2 text-right">Final</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
                   {inspectItemRow.per_pdv.map((p) => (
                     <tr key={p.pdv_key}>
-                      <td className="py-2 px-2 font-sans font-medium">#{p.cod_pdv} {p.desc_pdv}</td>
-                      <td className="py-2 px-2 text-right">{p.inherited_asc_pct ? `+${fmtPct(p.inherited_asc_pct, 2)}` : '0%'}</td>
+                      <td className="py-2 px-2 font-sans">#{p.cod_pdv} {p.desc_pdv}</td>
                       <td className="py-2 px-2 text-right">{fmtBRL(p.base_pdv)}</td>
                       <td className="py-2 px-2 text-right font-bold">
-                        {p.requires_markup ? `+${fmtPct(p.calc_asc_pct, 4)} ASC` : `-${fmtPct(p.calc_desc_pct, 4)} DESC`}
+                        {p.requires_markup ? `+${fmtPct(p.calc_asc_pct, 4)}` : `-${fmtPct(p.calc_desc_pct, 4)}`}
                       </td>
                       <td className="py-2 px-2 text-right font-bold text-emerald-700">{fmtBRL(p.simulated_final)}</td>
                     </tr>
@@ -2694,25 +2577,19 @@ export default function HorusPrecificacaoPdvPage() {
         </div>
       )}
 
-      {/* ── Modal: Confirmação de "Apagar Tudo nos PDVs & Subir Estes" ─────── */}
+      {/* ── Modal: Substituir Tudo nos PDVs ─────────────────────────────────── */}
       {replaceModalConfig.open && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-amber-300 dark:border-amber-800 w-full max-w-lg p-5 space-y-4 shadow-2xl">
-            <div className="flex items-start gap-3">
-              <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  Apagar Tudo nos PDVs Selecionados e Subir Este Lote?
-                </h3>
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
-                  Antes de limpar os <strong>{selectedPdvsPayload.length} PDV(s)</strong>, o Cronuz fará automaticamente um <strong>backup completo</strong> de todos os descontos e acréscimos atuais no PostgreSQL para permitir reversão em 1 clique.
-                </p>
-              </div>
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-3">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md p-5 space-y-4 shadow-2xl">
+            <div className="space-y-1">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                Substituir tudo nos {selectedPdvsList.length} PDV(s)?
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Um backup completo será salvo automaticamente antes de limpar as regras atuais e gravar este lote.
+              </p>
             </div>
-
-            <div className="space-y-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-[13px]">
+            <div className="space-y-2 text-[13px]">
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -2720,7 +2597,7 @@ export default function HorusPrecificacaoPdvPage() {
                   onChange={(e) => setReplaceModalConfig((p) => ({ ...p, clearMarkups: e.target.checked }))}
                   className="w-4 h-4 rounded accent-amber-600"
                 />
-                <span>Limpar também acréscimos de item (NF_SERIEPARAM_ASC)</span>
+                <span>Limpar também acréscimos de item</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
@@ -2729,17 +2606,14 @@ export default function HorusPrecificacaoPdvPage() {
                   onChange={(e) => setReplaceModalConfig((p) => ({ ...p, clearNonItem: e.target.checked }))}
                   className="w-4 h-4 rounded accent-rose-600"
                 />
-                <span className="text-rose-700 dark:text-rose-300 font-semibold">
-                  Limpar também regras por Editora / Tipo (EDIT / TIPO) destes PDVs
-                </span>
+                <span className="text-rose-700 dark:text-rose-400 font-medium">Limpar também regras por Editora/Tipo</span>
               </label>
             </div>
-
-            <div className="flex items-center justify-end gap-2">
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setReplaceModalConfig((p) => ({ ...p, open: false }))}
-                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-[13px] font-bold cursor-pointer"
+                className="px-4 py-2 rounded-xl border border-slate-200 text-[13px] font-semibold cursor-pointer"
               >
                 Cancelar
               </button>
@@ -2752,7 +2626,7 @@ export default function HorusPrecificacaoPdvPage() {
                       : editedList.map((e) => ({ cod_item: e.item.cod_item, target_price: e.target_price }));
                   launchApplyJob({
                     action_type: 'REPLACE_ALL_PDVS',
-                    title: `Substituição Total (${list.length} itens em ${selectedPdvsPayload.length} PDVs)`,
+                    title: `Substituição Total (${list.length} itens em ${selectedPdvsList.length} PDVs)`,
                     itemsPayload: list,
                     allow_markup: true,
                     clear_markups_on_replace: replaceModalConfig.clearMarkups,
@@ -2761,7 +2635,7 @@ export default function HorusPrecificacaoPdvPage() {
                 }}
                 className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[13px] font-bold cursor-pointer"
               >
-                Confirmar Backup &amp; Substituir Tudo
+                Backup &amp; Substituir
               </button>
             </div>
           </div>

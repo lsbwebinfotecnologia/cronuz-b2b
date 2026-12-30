@@ -1045,6 +1045,8 @@ def list_horus_items_for_pricing(
     cod_grupo_item: Optional[int] = Query(None),
     cod_tipo: Optional[int] = Query(None),
     only_with_stock: bool = Query(False),
+    stock_op: str = Query("ANY", description="ANY | GT | GTE | EQ | LTE | ZERO"),
+    stock_qty: Optional[int] = Query(None, ge=0),
     only_with_policy: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=10, le=200),
@@ -1105,15 +1107,45 @@ def list_horus_items_for_pricing(
         where_clauses.append("I.COD_TIPO = %s")
         params.append(int(cod_tipo))
 
-    if only_with_stock:
+    op_u = (stock_op or "ANY").strip().upper()
+    if op_u == "ANY" and only_with_stock:
+        op_u = "GT"
+        stock_qty = 0
+
+    if op_u == "ZERO" or (op_u == "EQ" and stock_qty == 0):
+        where_clauses.append(
+            f"""NOT EXISTS (
+                SELECT 1 FROM TABELA_SALDO_ITENS_GERAL S WITH (NOLOCK)
+                WHERE S.COD_ITEM = I.COD_ITEM
+                  AND S.COD_EMPRESA = {ref_emp}
+                  AND S.COD_FILIAL = {ref_fil}
+                GROUP BY S.COD_ITEM
+                HAVING SUM(ISNULL(S.SALDO_VENDAVEL, 0) - ISNULL(S.SALDO_RESERVADO_VENDA, 0)) > 0
+            )"""
+        )
+    elif op_u in ("GT", "GTE", "EQ") and stock_qty is not None:
+        sql_cmp = { "GT": ">", "GTE": ">=", "EQ": "=" }[op_u]
+        qty_i = int(stock_qty)
         where_clauses.append(
             f"""EXISTS (
                 SELECT 1 FROM TABELA_SALDO_ITENS_GERAL S WITH (NOLOCK)
                 WHERE S.COD_ITEM = I.COD_ITEM
                   AND S.COD_EMPRESA = {ref_emp}
                   AND S.COD_FILIAL = {ref_fil}
-                  AND (ISNULL(S.SALDO_VENDAVEL, 0) - ISNULL(S.SALDO_RESERVADO_VENDA, 0)) > 0
+                GROUP BY S.COD_ITEM
+                HAVING SUM(ISNULL(S.SALDO_VENDAVEL, 0) - ISNULL(S.SALDO_RESERVADO_VENDA, 0)) {sql_cmp} {qty_i}
             )"""
+        )
+    elif op_u == "LTE" and stock_qty is not None:
+        qty_i = int(stock_qty)
+        where_clauses.append(
+            f"""ISNULL((
+                SELECT SUM(ISNULL(S.SALDO_VENDAVEL, 0) - ISNULL(S.SALDO_RESERVADO_VENDA, 0))
+                FROM TABELA_SALDO_ITENS_GERAL S WITH (NOLOCK)
+                WHERE S.COD_ITEM = I.COD_ITEM
+                  AND S.COD_EMPRESA = {ref_emp}
+                  AND S.COD_FILIAL = {ref_fil}
+            ), 0) <= {qty_i}"""
         )
 
     if only_with_policy and cod_pdv is not None:
