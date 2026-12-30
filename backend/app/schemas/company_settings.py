@@ -168,6 +168,7 @@ class CompanySettingsBase(BaseModel):
     horus_sql_feature_consignacao_fornecedores: Optional[bool] = False
     horus_sql_feature_financeiro_dia: Optional[bool] = False
     horus_sql_feature_fechamento_eventos: Optional[bool] = False
+    horus_sql_feature_precificacao_pdv: Optional[bool] = False
     horus_sql_feature_dashboard_vendas: Optional[bool] = False
     horus_sql_feature_dashboard_consig_fornecedores: Optional[bool] = False
     horus_sql_feature_dashboard_consig_clientes: Optional[bool] = False
