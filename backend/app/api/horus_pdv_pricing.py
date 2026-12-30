@@ -1034,6 +1034,224 @@ def search_horus_catalog_entities(
     return {"items": [{"code": int(r["code"]), "name": (r["name"] or "").strip()} for r in rows]}
 
 
+@router.get("/entry-invoices")
+def list_horus_entry_invoices(
+    cod_empresa: Optional[int] = Query(None),
+    cod_filial: Optional[int] = Query(None),
+    q: str = Query(""),
+    entry_date_from: Optional[str] = Query(None),
+    entry_date_to: Optional[str] = Query(None),
+    limit: int = Query(40, ge=5, le=150),
+    company_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Any = Depends(get_current_user),
+):
+    """Lista notas fiscais de entrada (NF_ENTRADA) recentes da filial para seleção/filtro na precificação."""
+    cid = _resolve_company_id(current_user, company_id)
+    settings = _ensure_feature_enabled(db, current_user, cid)
+    _, branch_pairs = _get_allowed_branch_pairs(db, cid, settings)
+
+    if cod_empresa is not None and cod_filial is not None:
+        if (int(cod_empresa), int(cod_filial)) not in branch_pairs:
+            raise HTTPException(status_code=403, detail="Empresa/Filial não autorizada para este seller.")
+        ref_emp, ref_fil = int(cod_empresa), int(cod_filial)
+    elif branch_pairs:
+        ref_emp, ref_fil = branch_pairs[0]
+    else:
+        ref_emp, ref_fil = 1, 1
+
+    where_parts = [
+        f"NE.COD_EMPRESA = {ref_emp}",
+        f"NE.COD_FILIAL = {ref_fil}",
+        "ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')",
+    ]
+    params: List[Any] = []
+
+    if entry_date_from and entry_date_from.strip():
+        try:
+            d_from = datetime.strptime(entry_date_from.strip()[:10], "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="entry_date_from inválida (use YYYY-MM-DD).")
+        where_parts.append("ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) >= CONVERT(DATETIME, %s, 120)")
+        params.append(d_from.strftime("%Y-%m-%d 00:00:00"))
+
+    if entry_date_to and entry_date_to.strip():
+        try:
+            d_to = datetime.strptime(entry_date_to.strip()[:10], "%Y-%m-%d") + timedelta(days=1)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="entry_date_to inválida (use YYYY-MM-DD).")
+        where_parts.append("ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) < CONVERT(DATETIME, %s, 120)")
+        params.append(d_to.strftime("%Y-%m-%d 00:00:00"))
+
+    q_clean = (q or "").strip()
+    if q_clean:
+        where_parts.append(
+            "(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)) LIKE %s OR CAST(NE.COD_NF_ENTRADA AS VARCHAR(40)) LIKE %s OR ISNULL(F.NOM_FORNECEDOR, '') LIKE %s)"
+        )
+        params.extend([f"%{q_clean}%", f"%{q_clean}%", f"%{q_clean}%"])
+
+    try:
+        client = HorusSQLClient(db, cid, pool_slot="pdv_pricing_read")
+        rows = client.query(
+            f"""
+            SELECT TOP {int(limit)}
+                NE.COD_NF_ENTRADA AS cod_nf_entrada,
+                RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS nro_nota_fiscal,
+                ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS dat_entrada,
+                RTRIM(LTRIM(ISNULL(NE.COD_NATUREZA, ''))) AS cod_natureza,
+                ISNULL(NE.VLR_LIQUIDO_NF, 0) AS vlr_liquido_nf,
+                ISNULL(F.NOM_FORNECEDOR, '') AS nom_fornecedor,
+                ISNULL(IT.qtd_itens, 0) AS qtd_itens,
+                ISNULL(IT.qtd_unidades, 0) AS qtd_unidades
+            FROM NF_ENTRADA NE WITH (NOLOCK)
+            OUTER APPLY (
+                SELECT TOP 1
+                    CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.NOM_FANTASIA, ''), ISNULL(FG.NOM_FORNECEDOR, '')))) AS NVARCHAR(200)) AS NOM_FORNECEDOR
+                FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+                WHERE FG.COD_FORNECEDOR = NE.COD_FORNECEDOR
+            ) F
+            OUTER APPLY (
+                SELECT
+                    COUNT(DISTINCT INF.COD_ITEM) AS qtd_itens,
+                    SUM(ISNULL(INF.QTD_ITENS, 0)) AS qtd_unidades
+                FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+                WHERE INF.COD_EMPRESA = NE.COD_EMPRESA
+                  AND INF.COD_FILIAL = NE.COD_FILIAL
+                  AND INF.COD_NF_ENTRADA = NE.COD_NF_ENTRADA
+            ) IT
+            WHERE {' AND '.join(where_parts)}
+            ORDER BY ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) DESC, NE.COD_NF_ENTRADA DESC
+            """,
+            tuple(params) if params else None,
+            max_rows=limit,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=_format_horus_error("consultar notas de entrada (NF_ENTRADA) no Horus", exc, wrote_to_horus=False),
+        )
+
+    return {
+        "invoices": [
+            {
+                "cod_nf_entrada": int(r["cod_nf_entrada"]),
+                "nro_nota_fiscal": (r.get("nro_nota_fiscal") or str(r["cod_nf_entrada"])).strip(),
+                "dat_entrada": _fmt_date_iso(r.get("dat_entrada")),
+                "nom_fornecedor": (r.get("nom_fornecedor") or "").strip(),
+                "cod_natureza": (r.get("cod_natureza") or "").strip(),
+                "vlr_liquido_nf": round(_to_float(r.get("vlr_liquido_nf")), 2),
+                "qtd_itens": int(_to_float(r.get("qtd_itens"))),
+                "qtd_unidades": int(_to_float(r.get("qtd_unidades"))),
+            }
+            for r in rows
+        ]
+    }
+
+
+def _fetch_items_entry_invoices_batch(
+    client: HorusSQLClient,
+    cod_items: List[int],
+    ref_emp: int,
+    ref_fil: int,
+    nf_tokens: Optional[List[str]] = None,
+    entry_from_sql: Optional[str] = None,
+    entry_to_excl_sql: Optional[str] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Enriquece os itens da página com os dados da Nota de Entrada (NF_ENTRADA + ITENS_NOTAS_FISCAIS):
+    número da nota, data de entrada, quantidade entrada, fornecedor e custo unitário da entrada.
+    """
+    if not cod_items:
+        return {}
+    in_str = ",".join(str(int(c)) for c in sorted(set(cod_items)))
+    extra_where = [
+        f"INF.COD_EMPRESA = {int(ref_emp)}",
+        f"INF.COD_FILIAL = {int(ref_fil)}",
+        f"INF.COD_ITEM IN ({in_str})",
+        "ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')",
+    ]
+    params: List[Any] = []
+
+    if nf_tokens:
+        nf_conds = []
+        for tk in nf_tokens:
+            tk_clean = tk.strip()
+            tk_no_zero = tk_clean.lstrip("0") or tk_clean
+            nf_conds.append(
+                "(RTRIM(LTRIM(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)))) IN (%s, %s) OR CAST(NE.COD_NF_ENTRADA AS VARCHAR(40)) IN (%s, %s))"
+            )
+            params.extend([tk_clean, tk_no_zero, tk_clean, tk_no_zero])
+        extra_where.append("(" + " OR ".join(nf_conds) + ")")
+
+    if entry_from_sql:
+        extra_where.append("ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) >= CONVERT(DATETIME, %s, 120)")
+        params.append(entry_from_sql)
+    if entry_to_excl_sql:
+        extra_where.append("ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) < CONVERT(DATETIME, %s, 120)")
+        params.append(entry_to_excl_sql)
+
+    try:
+        rows = client.query(
+            f"""
+            WITH RankedEntries AS (
+                SELECT
+                    INF.COD_ITEM AS cod_item,
+                    NE.COD_NF_ENTRADA AS cod_nf_entrada,
+                    RTRIM(LTRIM(ISNULL(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)), CAST(NE.COD_NF_ENTRADA AS VARCHAR(40))))) AS nro_nf,
+                    ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) AS dat_entrada,
+                    ISNULL(INF.QTD_ITENS, 0) AS qtd_entrada,
+                    CASE
+                        WHEN ISNULL(INF.VLR_CUSTO_CALCULADO, 0) > 0 THEN INF.VLR_CUSTO_CALCULADO
+                        WHEN ISNULL(INF.VLR_LIQUIDO_ITEM, 0) > 0 THEN INF.VLR_LIQUIDO_ITEM
+                        ELSE ISNULL(INF.VLR_BRUTO_ITEM, 0)
+                    END AS custo_entrada,
+                    RTRIM(LTRIM(ISNULL(INF.COD_NATUREZA, ISNULL(NE.COD_NATUREZA, '')))) AS cfop,
+                    ISNULL(F.NOM_FORNECEDOR, '') AS nom_fornecedor,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY INF.COD_ITEM
+                        ORDER BY ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) DESC, NE.COD_NF_ENTRADA DESC
+                    ) AS rn
+                FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+                INNER JOIN NF_ENTRADA NE WITH (NOLOCK)
+                    ON NE.COD_NF_ENTRADA = INF.COD_NF_ENTRADA
+                   AND NE.COD_FILIAL = INF.COD_FILIAL
+                   AND NE.COD_EMPRESA = INF.COD_EMPRESA
+                OUTER APPLY (
+                    SELECT TOP 1
+                        CAST(RTRIM(LTRIM(ISNULL(NULLIF(FG.NOM_FANTASIA, ''), ISNULL(FG.NOM_FORNECEDOR, '')))) AS NVARCHAR(200)) AS NOM_FORNECEDOR
+                    FROM FORNECEDORES_GERAL FG WITH (NOLOCK)
+                    WHERE FG.COD_FORNECEDOR = NE.COD_FORNECEDOR
+                ) F
+                WHERE {' AND '.join(extra_where)}
+            )
+            SELECT cod_item, cod_nf_entrada, nro_nf, dat_entrada, qtd_entrada, custo_entrada, cfop, nom_fornecedor
+            FROM RankedEntries
+            WHERE rn = 1
+            """,
+            tuple(params) if params else None,
+            max_rows=len(cod_items) + 20,
+        )
+    except Exception as exc:
+        log.warning("[HorusPdvPricing] Aviso ao enriquecer NF_ENTRADA: %s", exc)
+        return {}
+
+    out: Dict[int, Dict[str, Any]] = {}
+    for r in rows:
+        ci = int(r["cod_item"])
+        out[ci] = {
+            "nf_entrada_cod": int(r["cod_nf_entrada"]),
+            "nf_entrada_nro": (r.get("nro_nf") or str(r["cod_nf_entrada"])).strip(),
+            "nf_entrada_data": _fmt_date_iso(r.get("dat_entrada")),
+            "nf_entrada_qtd": int(_to_float(r.get("qtd_entrada"))),
+            "nf_entrada_custo": round(_to_float(r.get("custo_entrada")), 2),
+            "nf_entrada_cfop": (r.get("cfop") or "").strip(),
+            "nf_entrada_fornecedor": (r.get("nom_fornecedor") or "").strip(),
+        }
+    return out
+
+
 @router.get("/items")
 def list_horus_items_for_pricing(
     q: str = Query(""),
@@ -1047,6 +1265,10 @@ def list_horus_items_for_pricing(
     only_with_stock: bool = Query(False),
     stock_op: str = Query("ANY", description="ANY | GT | GTE | EQ | LTE | ZERO"),
     stock_qty: Optional[int] = Query(None, ge=0),
+    nf_entrada: Optional[str] = Query(None, description="Número(s) da nota de entrada (NRO_NOTA_FISCAL ou COD_NF_ENTRADA)"),
+    entry_date_from: Optional[str] = Query(None, description="Data inicial de entrada da NF (YYYY-MM-DD)"),
+    entry_date_to: Optional[str] = Query(None, description="Data final de entrada da NF (YYYY-MM-DD)"),
+    only_last_entry_in_period: bool = Query(False, description="Quando True, considera apenas itens cuja ÚLTIMA nota de entrada esteja no período"),
     only_with_policy: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=10, le=200),
@@ -1136,7 +1358,7 @@ def list_horus_items_for_pricing(
                 HAVING SUM(ISNULL(S.SALDO_VENDAVEL, 0) - ISNULL(S.SALDO_RESERVADO_VENDA, 0)) {sql_cmp} {qty_i}
             )"""
         )
-    elif op_u == "LTE" and stock_qty is not None:
+    if op_u == "LTE" and stock_qty is not None:
         qty_i = int(stock_qty)
         where_clauses.append(
             f"""ISNULL((
@@ -1147,6 +1369,87 @@ def list_horus_items_for_pricing(
                   AND S.COD_FILIAL = {ref_fil}
             ), 0) <= {qty_i}"""
         )
+
+    # ── Filtro por Nota de Entrada (NF_ENTRADA) e/ou Data de Entrada / Última Entrada ──
+    nf_tokens: List[str] = []
+    if nf_entrada and nf_entrada.strip():
+        nf_tokens = [t.strip() for t in re.split(r"[\s,;]+", nf_entrada.strip()) if t.strip()]
+
+    entry_from_sql: Optional[str] = None
+    entry_to_excl_sql: Optional[str] = None
+    if entry_date_from and entry_date_from.strip():
+        try:
+            d_from = datetime.strptime(entry_date_from.strip()[:10], "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Data inicial de entrada inválida (use YYYY-MM-DD).")
+        entry_from_sql = d_from.strftime("%Y-%m-%d 00:00:00")
+    if entry_date_to and entry_date_to.strip():
+        try:
+            d_to = datetime.strptime(entry_date_to.strip()[:10], "%Y-%m-%d") + timedelta(days=1)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Data final de entrada inválida (use YYYY-MM-DD).")
+        entry_to_excl_sql = d_to.strftime("%Y-%m-%d 00:00:00")
+
+    has_entry_filter = bool(nf_tokens or entry_from_sql or entry_to_excl_sql)
+    if has_entry_filter:
+        if only_last_entry_in_period and not nf_tokens and (entry_from_sql or entry_to_excl_sql):
+            having_parts = []
+            if entry_from_sql:
+                having_parts.append("MAX(ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF)) >= CONVERT(DATETIME, %s, 120)")
+                params.append(entry_from_sql)
+            if entry_to_excl_sql:
+                having_parts.append("MAX(ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF)) < CONVERT(DATETIME, %s, 120)")
+                params.append(entry_to_excl_sql)
+            where_clauses.append(
+                f"""EXISTS (
+                    SELECT 1
+                    FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+                    INNER JOIN NF_ENTRADA NE WITH (NOLOCK)
+                        ON NE.COD_NF_ENTRADA = INF.COD_NF_ENTRADA
+                       AND NE.COD_FILIAL = INF.COD_FILIAL
+                       AND NE.COD_EMPRESA = INF.COD_EMPRESA
+                    WHERE INF.COD_ITEM = I.COD_ITEM
+                      AND INF.COD_EMPRESA = {ref_emp}
+                      AND INF.COD_FILIAL = {ref_fil}
+                      AND ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')
+                    GROUP BY INF.COD_ITEM
+                    HAVING {' AND '.join(having_parts)}
+                )"""
+            )
+        else:
+            nf_sub_conds = [
+                "INF.COD_ITEM = I.COD_ITEM",
+                f"INF.COD_EMPRESA = {ref_emp}",
+                f"INF.COD_FILIAL = {ref_fil}",
+                "ISNULL(NE.SIT_NF, '') NOT IN ('C', 'CAN')",
+            ]
+            if nf_tokens:
+                tk_conds = []
+                for tk in nf_tokens:
+                    tk_clean = tk.strip()
+                    tk_no_zero = tk_clean.lstrip("0") or tk_clean
+                    tk_conds.append(
+                        "(RTRIM(LTRIM(CAST(NE.NRO_NOTA_FISCAL AS VARCHAR(40)))) IN (%s, %s) OR CAST(NE.COD_NF_ENTRADA AS VARCHAR(40)) IN (%s, %s))"
+                    )
+                    params.extend([tk_clean, tk_no_zero, tk_clean, tk_no_zero])
+                nf_sub_conds.append("(" + " OR ".join(tk_conds) + ")")
+            if entry_from_sql:
+                nf_sub_conds.append("ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) >= CONVERT(DATETIME, %s, 120)")
+                params.append(entry_from_sql)
+            if entry_to_excl_sql:
+                nf_sub_conds.append("ISNULL(NE.DAT_RECEPCAO_NF, NE.DAT_EMISSAO_NF) < CONVERT(DATETIME, %s, 120)")
+                params.append(entry_to_excl_sql)
+            where_clauses.append(
+                f"""EXISTS (
+                    SELECT 1
+                    FROM ITENS_NOTAS_FISCAIS INF WITH (NOLOCK)
+                    INNER JOIN NF_ENTRADA NE WITH (NOLOCK)
+                        ON NE.COD_NF_ENTRADA = INF.COD_NF_ENTRADA
+                       AND NE.COD_FILIAL = INF.COD_FILIAL
+                       AND NE.COD_EMPRESA = INF.COD_EMPRESA
+                    WHERE {' AND '.join(nf_sub_conds)}
+                )"""
+            )
 
     if only_with_policy and cod_pdv is not None:
         pdv_i = int(cod_pdv)
@@ -1206,6 +1509,15 @@ def list_horus_items_for_pricing(
         )
         cod_items = [int(r["COD_ITEM"]) for r in page_rows]
         meta_map = _fetch_items_metadata_by_codes(client, cod_items, branch_pairs, ref_emp, ref_fil)
+        entry_map = _fetch_items_entry_invoices_batch(
+            client,
+            cod_items,
+            ref_emp,
+            ref_fil,
+            nf_tokens=nf_tokens if nf_tokens else None,
+            entry_from_sql=entry_from_sql if has_entry_filter else None,
+            entry_to_excl_sql=entry_to_excl_sql if has_entry_filter else None,
+        )
 
         desc_map: Dict[Tuple[int, int, int], Dict[str, Dict[int, Dict[str, Any]]]] = {}
         asc_map: Dict[Tuple[int, int, int], Dict[str, Dict[int, Dict[str, Any]]]] = {}
@@ -1223,8 +1535,13 @@ def list_horus_items_for_pricing(
             m = meta_map.get(ci)
             if not m:
                 continue
+            ent = entry_map.get(ci) or {}
             vlr_capa = _to_dec(m["vlr_capa"])
-            custo = _to_dec(m["custo_medio"])
+            custo_medio_val = _to_float(m["custo_medio"])
+            custo_nf_val = _to_float(ent.get("nf_entrada_custo"))
+            # Quando filtrado por NF/entrada (ou se custo médio for 0), prioriza o custo da NF na margem
+            custo_ref = custo_nf_val if (has_entry_filter and custo_nf_val > 0) or (custo_medio_val <= 0 and custo_nf_val > 0) else custo_medio_val
+            custo = _to_dec(custo_ref)
             if ref_pdv_key:
                 rules = _resolve_item_rules_on_pdv(
                     ref_pdv_key, ci, m["cod_tipo"], m["cod_editora"], desc_map, asc_map
@@ -1254,6 +1571,14 @@ def list_horus_items_for_pricing(
 
             out_items.append({
                 **m,
+                "nf_entrada_cod": ent.get("nf_entrada_cod"),
+                "nf_entrada_nro": ent.get("nf_entrada_nro"),
+                "nf_entrada_data": ent.get("nf_entrada_data"),
+                "nf_entrada_qtd": ent.get("nf_entrada_qtd"),
+                "nf_entrada_custo": custo_nf_val if custo_nf_val > 0 else None,
+                "nf_entrada_cfop": ent.get("nf_entrada_cfop"),
+                "nf_entrada_fornecedor": ent.get("nf_entrada_fornecedor"),
+                "custo_efetivo": round(custo_ref, 2),
                 "active_asc_pct": float(rules["eff_asc_pct"]),
                 "active_asc_scope": rules["eff_asc_scope"],
                 "active_asc_venc": rules["eff_asc_venc"],
