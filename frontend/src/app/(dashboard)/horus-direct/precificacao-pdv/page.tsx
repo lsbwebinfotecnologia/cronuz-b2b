@@ -26,6 +26,7 @@ import {
   TrendingUp,
   X,
   SlidersHorizontal,
+  FileText,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getToken } from '@/lib/auth';
@@ -68,6 +69,17 @@ interface CatalogOption {
   name: string;
 }
 
+interface EntryInvoiceOption {
+  cod_nf_entrada: number;
+  nro_nota_fiscal: string;
+  dat_entrada: string | null;
+  nom_fornecedor: string;
+  cod_natureza: string;
+  vlr_liquido_nf: number;
+  qtd_itens: number;
+  qtd_unidades: number;
+}
+
 interface HorusPricingItem {
   cod_item: number;
   isbn: string;
@@ -81,6 +93,14 @@ interface HorusPricingItem {
   cod_tipo: number | null;
   vlr_capa: number;
   custo_medio: number;
+  custo_efetivo?: number;
+  nf_entrada_cod?: number | null;
+  nf_entrada_nro?: string | null;
+  nf_entrada_data?: string | null;
+  nf_entrada_qtd?: number | null;
+  nf_entrada_custo?: number | null;
+  nf_entrada_cfop?: string | null;
+  nf_entrada_fornecedor?: string | null;
   saldo_filial: number;
   saldo_geral: number;
   active_asc_pct: number;
@@ -256,6 +276,16 @@ export default function HorusPrecificacaoPdvPage() {
   const [stockQtyInput, setStockQtyInput] = useState<string>('5');
   const [onlyWithPolicy, setOnlyWithPolicy] = useState<boolean>(false);
 
+  // Filtro NF_ENTRADA e Data de Última Entrada
+  const [nfEntradaInput, setNfEntradaInput] = useState<string>('');
+  const [entryDateFrom, setEntryDateFrom] = useState<string>('');
+  const [entryDateTo, setEntryDateTo] = useState<string>('');
+  const [onlyLastEntryInPeriod, setOnlyLastEntryInPeriod] = useState<boolean>(true);
+  const [showNfDrop, setShowNfDrop] = useState<boolean>(false);
+  const [nfOptions, setNfOptions] = useState<EntryInvoiceOption[]>([]);
+  const [loadingNfOptions, setLoadingNfOptions] = useState<boolean>(false);
+  const nfBoxRef = useRef<HTMLDivElement | null>(null);
+
   const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [page, setPage] = useState<number>(1);
   const [pageSize] = useState<number>(50);
@@ -330,11 +360,15 @@ export default function HorusPrecificacaoPdvPage() {
       if (editoraBoxRef.current && !editoraBoxRef.current.contains(e.target as Node)) {
         setShowEditoraDrop(false);
       }
+      if (nfBoxRef.current && !nfBoxRef.current.contains(e.target as Node)) {
+        setShowNfDrop(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPdvComboOpen(false);
         setShowEditoraDrop(false);
+        setShowNfDrop(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -440,7 +474,8 @@ export default function HorusPrecificacaoPdvPage() {
       if (target_price <= 0) continue;
       const baseInherited = Number((item.vlr_capa * (1 + (item.inherited_asc_pct || 0) / 100)).toFixed(2));
       if (target_price > baseInherited) aboveBase++;
-      if (item.custo_medio > 0 && target_price < item.custo_medio) belowCost++;
+      const effCost = item.custo_efetivo || item.custo_medio || 0;
+      if (effCost > 0 && target_price < effCost) belowCost++;
     }
     return { aboveBase, belowCost };
   }, [editedList]);
@@ -570,15 +605,68 @@ export default function HorusPrecificacaoPdvPage() {
     return () => clearTimeout(t);
   }, [editoraQuery, showEditoraDrop, authHeaders]);
 
+  // ── Autocomplete de Notas de Entrada (NF_ENTRADA) ───────────────────────────
+  useEffect(() => {
+    if (!showNfDrop || !selectedBranchParts) return;
+    const t = setTimeout(async () => {
+      setLoadingNfOptions(true);
+      try {
+        const params = new URLSearchParams({
+          cod_empresa: String(selectedBranchParts.cod_empresa),
+          cod_filial: String(selectedBranchParts.cod_filial),
+          limit: '30',
+        });
+        if (nfEntradaInput.trim()) params.set('q', nfEntradaInput.trim());
+        if (entryDateFrom) params.set('entry_date_from', entryDateFrom);
+        if (entryDateTo) params.set('entry_date_to', entryDateTo);
+        const res = await fetch(`${API_URL}/horus-pdv-pricing/entry-invoices?${params.toString()}`, {
+          headers: authHeaders(),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setNfOptions(data.invoices || []);
+        }
+      } catch {
+        // ignore
+      } finally {
+        setLoadingNfOptions(false);
+      }
+    }, 220);
+    return () => clearTimeout(t);
+  }, [showNfDrop, nfEntradaInput, entryDateFrom, entryDateTo, selectedBranchParts, authHeaders]);
+
+  const applyEntryDatePreset = (daysBack: number) => {
+    const today = new Date();
+    const start = new Date();
+    start.setDate(today.getDate() - daysBack);
+    const fmtIso = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const dFrom = fmtIso(start);
+    const dTo = fmtIso(today);
+    setEntryDateFrom(dFrom);
+    setEntryDateTo(dTo);
+    setStockOp('ANY');
+    fetchItems(1, { stockOp: 'ANY', entryDateFrom: dFrom, entryDateTo: dTo });
+  };
+
   // ── Carregar Itens (Tab 1) ──────────────────────────────────────────────────
   const fetchItems = useCallback(
     async (
       targetPage = 1,
-      overrides?: { stockOp?: StockOperator; onlyWithPolicy?: boolean }
+      overrides?: {
+        stockOp?: StockOperator;
+        onlyWithPolicy?: boolean;
+        nfEntrada?: string;
+        entryDateFrom?: string;
+        entryDateTo?: string;
+      }
     ) => {
       if (!selectedBranchParts) return;
       const effStockOp = overrides?.stockOp ?? stockOp;
       const effPolicy = overrides?.onlyWithPolicy ?? onlyWithPolicy;
+      const effNf = overrides?.nfEntrada !== undefined ? overrides.nfEntrada : nfEntradaInput;
+      const effFrom = overrides?.entryDateFrom !== undefined ? overrides.entryDateFrom : entryDateFrom;
+      const effTo = overrides?.entryDateTo !== undefined ? overrides.entryDateTo : entryDateTo;
 
       setLoadingItems(true);
       setHasLoadedOnce(true);
@@ -591,6 +679,12 @@ export default function HorusPrecificacaoPdvPage() {
         if (filterEditora) params.set('cod_editora', String(filterEditora.code));
         if (filterGenero) params.set('cod_genero', filterGenero);
         if (effPolicy) params.set('only_with_policy', 'true');
+        if (effNf.trim()) params.set('nf_entrada', effNf.trim());
+        if (effFrom) params.set('entry_date_from', effFrom);
+        if (effTo) params.set('entry_date_to', effTo);
+        if ((effFrom || effTo) && onlyLastEntryInPeriod && !effNf.trim()) {
+          params.set('only_last_entry_in_period', 'true');
+        }
 
         if (effStockOp === 'GT_ZERO') {
           params.set('stock_op', 'GT');
@@ -622,7 +716,22 @@ export default function HorusPrecificacaoPdvPage() {
         setLoadingItems(false);
       }
     },
-    [selectedBranchParts, refPdv, searchQ, filterEditora, filterGenero, stockOp, stockQtyInput, onlyWithPolicy, pageSize, authHeaders]
+    [
+      selectedBranchParts,
+      refPdv,
+      searchQ,
+      filterEditora,
+      filterGenero,
+      stockOp,
+      stockQtyInput,
+      onlyWithPolicy,
+      nfEntradaInput,
+      entryDateFrom,
+      entryDateTo,
+      onlyLastEntryInPeriod,
+      pageSize,
+      authHeaders,
+    ]
   );
 
   // Quick Fill para itens marcados na grade
@@ -1462,6 +1571,142 @@ export default function HorusPrecificacaoPdvPage() {
               </div>
             </div>
 
+            {/* Linha 2 de Filtros: Nota de Entrada (NF_ENTRADA) & Data de Última Entrada */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end pt-2 border-t border-slate-100 dark:border-slate-800">
+              {/* Nota de Entrada Combo / Busca */}
+              <div className="lg:col-span-4 relative" ref={nfBoxRef}>
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  <FileText className="w-3.5 h-3.5 inline mr-1 text-slate-400" />
+                  Nota de Entrada (NF_ENTRADA)
+                </label>
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={nfEntradaInput}
+                    onFocus={() => setShowNfDrop(true)}
+                    onChange={(e) => {
+                      setNfEntradaInput(e.target.value);
+                      setShowNfDrop(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        setShowNfDrop(false);
+                        fetchItems(1, { stockOp: 'ANY' });
+                      }
+                    }}
+                    placeholder="Nº da NF (ou selecione recentes)..."
+                    className="w-full h-10 px-3 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none"
+                  />
+                  {nfEntradaInput && (
+                    <button
+                      type="button"
+                      onClick={() => setNfEntradaInput('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {showNfDrop && (
+                  <div className="absolute z-30 mt-1 w-full sm:min-w-[380px] max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
+                    {loadingNfOptions ? (
+                      <div className="p-3 text-center text-xs text-slate-500">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin inline mr-1.5" />
+                        Buscando notas de entrada...
+                      </div>
+                    ) : nfOptions.length === 0 ? (
+                      <div className="p-3 text-center text-xs text-slate-500">
+                        Nenhuma NF de entrada encontrada nesta filial.
+                      </div>
+                    ) : (
+                      nfOptions.map((nf) => (
+                        <button
+                          key={nf.cod_nf_entrada}
+                          type="button"
+                          onClick={() => {
+                            setNfEntradaInput(nf.nro_nota_fiscal);
+                            setStockOp('ANY');
+                            setShowNfDrop(false);
+                            fetchItems(1, { stockOp: 'ANY', nfEntrada: nf.nro_nota_fiscal });
+                          }}
+                          className="w-full text-left px-3 py-2 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[13px]">
+                            <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                              NF {nf.nro_nota_fiscal}
+                            </span>
+                            <span className="text-xs font-mono text-slate-500">
+                              {fmtDateBR(nf.dat_entrada)} · {nf.qtd_itens} itens
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-500 truncate mt-0.5">
+                            {nf.nom_fornecedor || 'Fornecedor N/D'}
+                            {nf.vlr_liquido_nf > 0 ? ` · ${fmtBRL(nf.vlr_liquido_nf)}` : ''}
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Data de Última Entrada: De */}
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Entrada — De
+                </label>
+                <input
+                  type="date"
+                  value={entryDateFrom}
+                  onChange={(e) => setEntryDateFrom(e.target.value)}
+                  className="w-full h-10 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 outline-none"
+                />
+              </div>
+
+              {/* Data de Última Entrada: Até */}
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Entrada — Até
+                </label>
+                <input
+                  type="date"
+                  value={entryDateTo}
+                  onChange={(e) => setEntryDateTo(e.target.value)}
+                  className="w-full h-10 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/60 text-[13px] focus:bg-white focus:border-indigo-500 outline-none"
+                />
+              </div>
+
+              {/* Atalhos de Período + Modo Última Entrada */}
+              <div className="lg:col-span-4 flex flex-wrap items-center justify-between gap-2 pb-1">
+                <div className="flex items-center gap-1">
+                  {[
+                    { label: 'Hoje', days: 0 },
+                    { label: '7d', days: 7 },
+                    { label: '30d', days: 30 },
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => applyEntryDatePreset(p.days)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyLastEntryInPeriod}
+                    onChange={(e) => setOnlyLastEntryInPeriod(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded accent-indigo-600"
+                  />
+                  Última entrada no período
+                </label>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-4 text-[13px]">
                 <label className="inline-flex items-center gap-2 cursor-pointer text-slate-600 dark:text-slate-300">
@@ -1473,7 +1718,7 @@ export default function HorusPrecificacaoPdvPage() {
                   />
                   Somente itens com regra ativa
                 </label>
-                {(searchQ || filterEditora || filterGenero || onlyWithPolicy || stockOp !== 'GT_ZERO') && (
+                {(searchQ || filterEditora || filterGenero || onlyWithPolicy || stockOp !== 'GT_ZERO' || nfEntradaInput || entryDateFrom || entryDateTo) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1484,6 +1729,10 @@ export default function HorusPrecificacaoPdvPage() {
                       setStockOp('GT_ZERO');
                       setStockQtyInput('5');
                       setOnlyWithPolicy(false);
+                      setNfEntradaInput('');
+                      setEntryDateFrom('');
+                      setEntryDateTo('');
+                      setOnlyLastEntryInPeriod(true);
                     }}
                     className="text-xs font-semibold text-slate-400 hover:text-indigo-600 cursor-pointer"
                   >
@@ -1510,10 +1759,17 @@ export default function HorusPrecificacaoPdvPage() {
                   Filtre os produtos para iniciar a precificação
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Escolha Editora, Assunto, ISBN ou a quantidade em estoque desejada acima e clique em <strong>Carregar Itens</strong>.
+                  Escolha Editora, Assunto, Quantidade em estoque, <strong>Nota de Entrada (NF)</strong> ou <strong>Data de Última Entrada</strong> e clique em <strong>Carregar Itens</strong>.
                 </p>
               </div>
               <div className="flex items-center justify-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => applyEntryDatePreset(7)}
+                  className="px-3.5 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-[13px] font-semibold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                >
+                  Entradas dos últimos 7 dias
+                </button>
                 <button
                   type="button"
                   onClick={() => fetchItems(1, { stockOp: 'GT_ZERO', onlyWithPolicy: false })}
@@ -1606,7 +1862,7 @@ export default function HorusPrecificacaoPdvPage() {
                       <th className="py-3 px-3">Produto</th>
                       <th className="py-3 px-3 text-right">Saldo</th>
                       <th className="py-3 px-3 text-right">Capa</th>
-                      <th className="py-3 px-3 text-right">Custo</th>
+                      <th className="py-3 px-3 text-right">Custo / NF Entrada</th>
                       <th className="py-3 px-3 text-right">Atual no PDV</th>
                       <th className="py-3 px-3 w-40">Novo Preço</th>
                       <th className="py-3 px-3 text-right">Desconto / Margem</th>
@@ -1633,7 +1889,8 @@ export default function HorusPrecificacaoPdvPage() {
                         const isEdited = newPrice > 0;
                         const baseInherited = Number((it.vlr_capa * (1 + (it.inherited_asc_pct || 0) / 100)).toFixed(2));
                         const isAboveBase = isEdited && newPrice > baseInherited;
-                        const isBelowCost = isEdited && it.custo_medio > 0 && newPrice < it.custo_medio;
+                        const effCost = it.custo_efetivo || it.nf_entrada_custo || it.custo_medio || 0;
+                        const isBelowCost = isEdited && effCost > 0 && newPrice < effCost;
                         const calcDescPct =
                           isEdited && !isAboveBase && baseInherited > 0
                             ? Number((((baseInherited - newPrice) / baseInherited) * 100).toFixed(4))
@@ -1643,8 +1900,8 @@ export default function HorusPrecificacaoPdvPage() {
                             ? Number((((newPrice / it.vlr_capa) - 1) * 100).toFixed(4))
                             : 0;
                         const projMargin =
-                          isEdited && it.custo_medio > 0
-                            ? Number((((newPrice - it.custo_medio) / newPrice) * 100).toFixed(1))
+                          isEdited && effCost > 0
+                            ? Number((((newPrice - effCost) / newPrice) * 100).toFixed(1))
                             : null;
 
                         return (
@@ -1690,8 +1947,38 @@ export default function HorusPrecificacaoPdvPage() {
                             <td className="py-3 px-3 text-right font-mono text-slate-800 dark:text-slate-100">
                               {fmtBRL(it.vlr_capa)}
                             </td>
-                            <td className="py-3 px-3 text-right font-mono text-slate-500 dark:text-slate-400">
-                              {it.custo_medio > 0 ? fmtBRL(it.custo_medio) : '—'}
+                            <td
+                              className="py-3 px-3 text-right font-mono whitespace-nowrap"
+                              title={
+                                it.nf_entrada_nro
+                                  ? `NF ${it.nf_entrada_nro} (${fmtDateBR(it.nf_entrada_data)}) • Qtd entrada: ${it.nf_entrada_qtd ?? 0} • Fornecedor: ${it.nf_entrada_fornecedor || 'N/D'} • Custo Médio: ${fmtBRL(it.custo_medio)}`
+                                  : undefined
+                              }
+                            >
+                              {it.nf_entrada_custo && it.nf_entrada_custo > 0 ? (
+                                <div className="flex flex-col items-end">
+                                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                    {fmtBRL(it.nf_entrada_custo)}
+                                  </span>
+                                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                                    NF {it.nf_entrada_nro} · {fmtDateBR(it.nf_entrada_data)}
+                                  </span>
+                                  {it.custo_medio > 0 && Math.abs(it.custo_medio - it.nf_entrada_custo) >= 0.01 && (
+                                    <span className="text-xs text-slate-400">Méd. {fmtBRL(it.custo_medio)}</span>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="flex flex-col items-end">
+                                  <span className="text-slate-600 dark:text-slate-300">
+                                    {it.custo_medio > 0 ? fmtBRL(it.custo_medio) : '—'}
+                                  </span>
+                                  {it.nf_entrada_nro && (
+                                    <span className="text-xs text-slate-400">
+                                      NF {it.nf_entrada_nro} · {fmtDateBR(it.nf_entrada_data)}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </td>
                             <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
                               <div className="font-semibold text-slate-900 dark:text-slate-100">{fmtBRL(it.preco_atual_pdv)}</div>
