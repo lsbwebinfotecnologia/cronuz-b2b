@@ -86,6 +86,7 @@ export default function CompanyModulesPage() {
     consignacao_fornecedores?: boolean;
     financeiro_dia?: boolean;
     fechamento_eventos?: boolean;
+    precificacao_pdv?: boolean;
     dashboard_vendas?: boolean;
     dashboard_consig_fornecedores?: boolean;
     dashboard_consig_clientes?: boolean;
@@ -1451,6 +1452,28 @@ export default function CompanyModulesPage() {
                                     onClick={() => handleToggleHorusSQLFeature('fechamento_eventos')}
                                     disabled={togglingHorusFeature !== null}
                                     colorClass="bg-emerald-600"
+                                  />
+                                </div>
+
+                                <div className="p-4 flex items-center justify-between gap-3 bg-amber-50/30 dark:bg-amber-950/20">
+                                  <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-xs font-bold text-amber-900 dark:text-amber-300">
+                                        Horus Direct — Precificação Direta de PDV (Descontos &amp; Acréscimos)
+                                      </p>
+                                      <span className="px-2 py-0.5 text-xs font-bold uppercase rounded bg-amber-600 text-white">
+                                        PDV HORUS
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                      Precificação direta de PDVs do Horus (NF_SERIEPARAM_DESC e NF_SERIEPARAM_ASC) via grade estilo Excel, importação de planilhas ou regras por Editora/Assunto/Tipo, respeitando o valor final mesmo em PDVs com acréscimo ativo, com barra de progresso, validação pós-gravação e backup automático com restauração em 1 clique.
+                                    </p>
+                                  </div>
+                                  <Switch
+                                    active={horusSQLData?.features.precificacao_pdv ?? false}
+                                    onClick={() => handleToggleHorusSQLFeature('precificacao_pdv')}
+                                    disabled={togglingHorusFeature !== null}
+                                    colorClass="bg-amber-600"
                                   />
                                 </div>
 

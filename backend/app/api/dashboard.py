@@ -114,6 +114,7 @@ def get_dashboard_metrics(
     horus_sql_feature_consignacao_fornecedores = getattr(settings, "horus_sql_feature_consignacao_fornecedores", False) if settings else False
     horus_sql_feature_financeiro_dia = getattr(settings, "horus_sql_feature_financeiro_dia", False) if settings else False
     horus_sql_feature_fechamento_eventos = getattr(settings, "horus_sql_feature_fechamento_eventos", False) if settings else False
+    horus_sql_feature_precificacao_pdv = getattr(settings, "horus_sql_feature_precificacao_pdv", False) if settings else False
     horus_sql_feature_dashboard_vendas = getattr(settings, "horus_sql_feature_dashboard_vendas", False) if settings else False
     horus_sql_feature_dashboard_consig_fornecedores = getattr(settings, "horus_sql_feature_dashboard_consig_fornecedores", False) if settings else False
     horus_sql_feature_dashboard_consig_clientes = getattr(settings, "horus_sql_feature_dashboard_consig_clientes", False) if settings else False
@@ -459,6 +460,7 @@ def get_dashboard_metrics(
         "horus_sql_feature_consignacao_fornecedores": horus_sql_feature_consignacao_fornecedores,
         "horus_sql_feature_financeiro_dia": horus_sql_feature_financeiro_dia,
         "horus_sql_feature_fechamento_eventos": horus_sql_feature_fechamento_eventos,
+        "horus_sql_feature_precificacao_pdv": horus_sql_feature_precificacao_pdv,
         "horus_sql_feature_dashboard_vendas": horus_sql_feature_dashboard_vendas,
         "horus_sql_feature_dashboard_consig_fornecedores": horus_sql_feature_dashboard_consig_fornecedores,
         "horus_sql_feature_dashboard_consig_clientes": horus_sql_feature_dashboard_consig_clientes,

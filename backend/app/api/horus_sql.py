@@ -427,6 +427,7 @@ class HorusSQLFeaturesUpdate(BaseModel):
     horus_sql_feature_consignacao_fornecedores: Optional[bool] = None
     horus_sql_feature_financeiro_dia: Optional[bool] = None
     horus_sql_feature_fechamento_eventos: Optional[bool] = None
+    horus_sql_feature_precificacao_pdv: Optional[bool] = None
     horus_sql_feature_dashboard_vendas: Optional[bool] = None
     horus_sql_feature_dashboard_consig_fornecedores: Optional[bool] = None
     horus_sql_feature_dashboard_consig_clientes: Optional[bool] = None
@@ -468,6 +469,7 @@ def get_horus_sql_features(
             "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
             "financeiro_dia": getattr(settings, "horus_sql_feature_financeiro_dia", False),
             "fechamento_eventos": getattr(settings, "horus_sql_feature_fechamento_eventos", False),
+            "precificacao_pdv": getattr(settings, "horus_sql_feature_precificacao_pdv", False),
             "dashboard_vendas": getattr(settings, "horus_sql_feature_dashboard_vendas", False),
             "dashboard_consig_fornecedores": getattr(settings, "horus_sql_feature_dashboard_consig_fornecedores", False),
             "dashboard_consig_clientes": getattr(settings, "horus_sql_feature_dashboard_consig_clientes", False),
@@ -547,6 +549,10 @@ def update_horus_sql_features(
         settings.horus_sql_feature_fechamento_eventos = payload.horus_sql_feature_fechamento_eventos
         changed = True
 
+    if payload.horus_sql_feature_precificacao_pdv is not None:
+        settings.horus_sql_feature_precificacao_pdv = payload.horus_sql_feature_precificacao_pdv
+        changed = True
+
     if payload.horus_sql_feature_dashboard_vendas is not None:
         settings.horus_sql_feature_dashboard_vendas = payload.horus_sql_feature_dashboard_vendas
         changed = True
@@ -576,6 +582,7 @@ def update_horus_sql_features(
             or payload.horus_sql_feature_consignacao_fornecedores is True
             or payload.horus_sql_feature_financeiro_dia is True
             or payload.horus_sql_feature_fechamento_eventos is True
+            or payload.horus_sql_feature_precificacao_pdv is True
             or payload.horus_sql_feature_dashboard_vendas is True
             or payload.horus_sql_feature_dashboard_consig_fornecedores is True
             or payload.horus_sql_feature_dashboard_consig_clientes is True
@@ -600,6 +607,8 @@ def update_horus_sql_features(
             perms_to_add.append("horus_financeiro_dia")
         if payload.horus_sql_feature_fechamento_eventos is True:
             perms_to_add.append("horus_fechamento_eventos")
+        if payload.horus_sql_feature_precificacao_pdv is True:
+            perms_to_add.append("horus_precificacao_pdv")
         if payload.horus_sql_feature_dashboard_vendas is True:
             perms_to_add.append("horus_dashboard_vendas")
         if payload.horus_sql_feature_dashboard_consig_fornecedores is True:
@@ -644,6 +653,7 @@ def update_horus_sql_features(
             "consignacao_fornecedores": getattr(settings, "horus_sql_feature_consignacao_fornecedores", False),
             "financeiro_dia": getattr(settings, "horus_sql_feature_financeiro_dia", False),
             "fechamento_eventos": getattr(settings, "horus_sql_feature_fechamento_eventos", False),
+            "precificacao_pdv": getattr(settings, "horus_sql_feature_precificacao_pdv", False),
             "dashboard_vendas": getattr(settings, "horus_sql_feature_dashboard_vendas", False),
             "dashboard_consig_fornecedores": getattr(settings, "horus_sql_feature_dashboard_consig_fornecedores", False),
             "dashboard_consig_clientes": getattr(settings, "horus_sql_feature_dashboard_consig_clientes", False),

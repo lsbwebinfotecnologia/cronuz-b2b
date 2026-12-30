@@ -154,6 +154,7 @@ class CompanySettings(Base):
     horus_sql_feature_consignacao_fornecedores = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Acertos de Consignação com Fornecedores (Cálculo SPA Multi-Filial/Local)
     horus_sql_feature_financeiro_dia = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Financeiro do Dia (Contas a Receber × Contas a Pagar em Tela Única)
     horus_sql_feature_fechamento_eventos = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Fechamento de Eventos (Pré-Venda NFC-e/PDV no Horus Direct)
+    horus_sql_feature_precificacao_pdv = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Precificação Direta de PDV (Descontos/Acréscimos em NF_SERIEPARAM_DESC/ASC com Backup)
     horus_sql_feature_dashboard_vendas = Column(Boolean, nullable=False, default=False, server_default="false")  # Módulo Dashboard de Vendas Horus Direct (Rankings Multi-Loja, Metas & Margem)
     horus_sql_feature_dashboard_consig_fornecedores = Column(Boolean, nullable=False, default=False, server_default="false")  # Dash Consignação: Fornecedores (Contratos de Compra 'C')
     horus_sql_feature_dashboard_consig_clientes = Column(Boolean, nullable=False, default=False, server_default="false")  # Dash Consignação: Clientes (Contratos de Venda 'V')

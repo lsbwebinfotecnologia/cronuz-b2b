@@ -38,7 +38,8 @@ import {
   MapPin,
   CreditCard,
   ClipboardList,
-  Plug
+  Plug,
+  Tag
 } from 'lucide-react';
 
 export interface InitialPageOption {
@@ -80,6 +81,7 @@ export const INITIAL_PAGE_OPTIONS: InitialPageOption[] = [
   { value: '/horus-direct/consignacao-fornecedores', label: 'Horus Direct — Acertos de Consignação (Fornecedores)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/financeiro-dia', label: 'Horus Direct — Financeiro do Dia (Receber × Pagar)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-direct/fechamento-eventos', label: 'Horus Direct — Fechamento de Eventos (PDV / NFC-e)', group: 'Horus, Logística & Estoque' },
+  { value: '/horus-direct/precificacao-pdv', label: 'Horus Direct — Precificação Direta de PDV', group: 'Horus, Logística & Estoque' },
   { value: '/dbm', label: 'DBM (Catálogo & Metadados)', group: 'Horus, Logística & Estoque' },
   { value: '/horus-api-docs', label: 'API Horus Complementar / Bridge', group: 'Horus, Logística & Estoque' },
   { value: '/products', label: 'Catálogo de Produtos', group: 'CRM, Catálogo & Comercial' },
@@ -393,6 +395,14 @@ export const MODULE_PERMISSIONS_LIST: ModulePermissionItem[] = [
     category: 'horus_logistics',
     icon: Ticket,
     companyCheck: (c) => Boolean(c?.horus_sql_feature_fechamento_eventos || c?.module_horus_sql),
+  },
+  {
+    id: 'horus_precificacao_pdv',
+    label: 'Horus Direct — Precificação Direta de PDV',
+    description: 'Aplicação direta ou via planilha de descontos e acréscimos nos PDVs do Horus (por item, editora, assunto ou tipo) com validação e backup/restauração',
+    category: 'horus_logistics',
+    icon: Tag,
+    companyCheck: (c) => Boolean(c?.horus_sql_feature_precificacao_pdv || c?.module_horus_sql),
   },
   {
     id: 'horus_dashboard_vendas',
